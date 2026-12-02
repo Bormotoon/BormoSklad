@@ -1,0 +1,68 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: bormosklad
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    command:
+      - "postgres"
+      - "-c"
+      - "jit=off"
+      - "-c"
+      - "max_connections=100"
+      - "-c"
+      - "shared_buffers=256MB"
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d bormosklad"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://bormosklad_app@postgres:5432/bormosklad
+      MALLOC_ARENA_MAX: "2"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["procrastinate", "--app=bormosklad.workers.app.worker_app", "worker"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://bormosklad_app@postgres:5432/bormosklad
+      MALLOC_ARENA_MAX: "2"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Optional profile for legacy .xlsx/.docx customtemplate rendering (Phase 3)
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    profiles: ["office"]
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:

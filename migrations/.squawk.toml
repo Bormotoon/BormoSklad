@@ -1,0 +1,6 @@
+# Squawk PostgreSQL migration linter configuration
+# https://squawkhq.com/docs/rules
+pg_version = "18.0"
+excluded_rules = [
+    # Initial bootstrap files use CREATE TABLE IF NOT EXISTS before production traffic.
+]

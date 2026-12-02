@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-core:
+    name: Rust Core (clippy + proptest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  python-and-arch:
+    name: Python (ruff + basedpyright + import-linter + pytest + PG18)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: bormosklad
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: 
+        options: >-
+          --health-cmd "pg_isready -U postgres -d bormosklad"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Python deps & build bormosklad-core
+        run: |
+          uv sync --group dev
+          uv run maturin develop -m crates/bormosklad-core/Cargo.toml
+      - name: Ruff lint & format
+        run: |
+          uv run ruff check backend crates/bormosklad-core/python
+          uv run ruff format --check backend crates/bormosklad-core/python
+      - name: Strict static typecheck (basedpyright)
+        run: uv run basedpyright
+      - name: Modular monolith boundary check (import-linter)
+        run: uv run lint-imports
+      - name: Apply initial SQL schema to PG18
+        env:
+          PGPASSWORD: 
+        run: |
+          psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -f migrations/sql/0000_bootstrap_roles.sql
+          psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -f migrations/sql/0001_initial_core_schema.sql
+      - name: Run pytest suite
+        env:
+          DATABASE_URL: postgresql://bormosklad_app@localhost:5432/bormosklad
+        run: uv run pytest

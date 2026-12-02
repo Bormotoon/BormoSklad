@@ -1,0 +1,149 @@
+[project]
+name = "bormosklad"
+version = "0.1.0"
+description = "BormoSklad — self-hosted open-source MoySklad-compatible inventory, trade, retail, and light MRP platform (Python + Rust + PostgreSQL 18+)"
+readme = "README.md"
+requires-python = ">=3.13,<3.15"
+license = { text = "AGPL-3.0-only" }
+dependencies = [
+    "fastapi>=0.115.0",
+    "granian>=2.0.0",
+    "orjson>=3.10.0",
+    "procrastinate>=3.0.0",
+    "psycopg[binary,pool]>=3.2.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "sqlalchemy>=2.0.36",
+    "structlog>=24.4.0",
+    "bormosklad-core",
+]
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.28.0",
+    "httpx>=0.28.0",
+    "hypothesis>=6.124.0",
+    "import-linter>=2.1.0",
+    "maturin>=1.8.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.9.0",
+]
+
+[tool.uv.sources]
+bormosklad-core = { path = "crates/bormosklad-core", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend/bormosklad"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# =============================================================================
+# Ruff (Linter + Formatter)
+# =============================================================================
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["backend"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "SIM",  # flake8-simplify
+    "ASYNC",# flake8-async
+    "S",    # flake8-bandit (security)
+    "DTZ",  # flake8-datetimez (enforce UTC / tz-aware datetimes)
+    "RUF",  # ruff-specific rules
+    "TCH",  # flake8-type-checking
+    "ARG",  # flake8-unused-arguments
+    "PIE",  # flake8-pie
+    "PT",   # flake8-pytest-style
+]
+ignore = [
+    "S101",   # assert allowed (used in tests and invariants)
+    "RUF001", # Cyrillic characters in Russian domain strings (e.g. labels, UPD, MoySklad tests)
+    "RUF002", # Cyrillic characters in docstrings
+    "RUF003", # Cyrillic characters in comments
+]
+
+[tool.ruff.lint.per-file-ignores]
+"backend/tests/**/*.py" = ["S105", "S106", "ARG001", "ARG002"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+# =============================================================================
+# basedpyright (Strict Static Type Checking)
+# =============================================================================
+[tool.basedpyright]
+pythonVersion = "3.13"
+typeCheckingMode = "strict"
+include = ["backend/bormosklad", "backend/tests"]
+extraPaths = ["backend", "crates/bormosklad-core/python"]
+reportMissingTypeStubs = false
+reportUnknownMemberType = "warning"
+reportUnusedCallResult = false
+
+# =============================================================================
+# Pytest
+# =============================================================================
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["backend/tests"]
+pythonpath = ["backend"]
+markers = [
+    "unit: fast pure-Python / Rust unit and property-based tests (no DB)",
+    "integration: requires running PostgreSQL 18 instance with FORCE RLS",
+    "contract: Remap 1.2 protocol compatibility tests",
+]
+
+# =============================================================================
+# import-linter (Modular Monolith Domain Isolation)
+# =============================================================================
+[tool.importlinter]
+root_packages = ["bormosklad"]
+
+[[tool.importlinter.contracts]]
+name = "Core must not depend on business modules, API, or workers"
+type = "forbidden"
+source_modules = ["bormosklad.core"]
+forbidden_modules = [
+    "bormosklad.modules",
+    "bormosklad.api",
+    "bormosklad.workers",
+]
+
+[[tool.importlinter.contracts]]
+name = "Domain modules must not depend on API or workers"
+type = "forbidden"
+source_modules = ["bormosklad.modules"]
+forbidden_modules = [
+    "bormosklad.api",
+    "bormosklad.workers",
+]
+
+[[tool.importlinter.contracts]]
+name = "Bounded contexts are independent (no direct cross-module internal imports)"
+type = "independence"
+modules = [
+    "bormosklad.modules.iam",
+    "bormosklad.modules.catalog",
+    "bormosklad.modules.docs",
+    "bormosklad.modules.inventory",
+    "bormosklad.modules.costing",
+    "bormosklad.modules.finance",
+    "bormosklad.modules.mrp",
+    "bormosklad.modules.retail",
+    "bormosklad.modules.reporting",
+    "bormosklad.modules.printing",
+    "bormosklad.modules.integrations",
+]

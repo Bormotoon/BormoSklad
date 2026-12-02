@@ -1,0 +1,24 @@
+[package]
+name = "bormosklad-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust computational core for BormoSklad (FIFO/AVCO/FEFO replay, Remap 1.2 filter AST, Typst/ZPL printing)"
+
+[lib]
+name = "bormosklad_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = "0.24"
+thiserror = "2.0"
+
+[dev-dependencies]
+proptest = "1.6"
+
+[lints]
+workspace = true

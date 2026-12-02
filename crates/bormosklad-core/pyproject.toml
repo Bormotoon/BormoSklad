@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "bormosklad-core"
+version = "0.1.0"
+requires-python = ">=3.13"
+description = "Native Rust computational core for BormoSklad"
+
+[tool.maturin]
+python-source = "python"
+module-name = "bormosklad_core._native"
+features = ["pyo3/extension-module"]
