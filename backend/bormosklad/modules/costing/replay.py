@@ -1,0 +1,272 @@
+"""Batch Rust replay service for backdated `costing.repost_sku`."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from typing import TYPE_CHECKING
+
+import bormosklad_core
+from psycopg.rows import dict_row
+
+from bormosklad.core.money import MinorMoney, qty_to_scaled_int, scaled_int_to_qty
+from bormosklad.core.uuid7 import uuid7
+from bormosklad.modules.costing.checkpoints import find_clean_checkpoint_before
+
+if TYPE_CHECKING:
+    from uuid import UUID
+
+    from psycopg import AsyncConnection
+
+_EPOCH_DATE = date(1970, 1, 1)
+
+
+def _dt_to_micros(dt: datetime) -> int:
+    return int(dt.astimezone(UTC).timestamp() * 1_000_000)
+
+
+def _micros_to_dt(micros: int) -> datetime:
+    return datetime.fromtimestamp(0, tz=UTC) + timedelta(microseconds=micros)
+
+
+async def replay_sku_from_checkpoint(
+    conn: AsyncConnection,
+    *,
+    tenant_id: UUID,
+    warehouse_id: UUID,
+    assortment_id: UUID,
+) -> int:
+    """Replay active `stock_ledger` movements via `bormosklad_core` and batch-update PG18.
+
+    Caller MUST hold `tenant_tx` and `FOR UPDATE` on `(warehouse_id, assortment_id)`
+    in `stock_balances`. Returns number of replayed ledger rows.
+    """
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT t.costing_method, a.tracking_type, sb.recalc_from
+            FROM tenants AS t
+            JOIN assortment AS a ON a.tenant_id = t.id AND a.id = %s
+            JOIN stock_balances AS sb
+              ON sb.tenant_id = t.id
+             AND sb.warehouse_id = %s
+             AND sb.assortment_id = a.id
+            WHERE t.id = %s
+            """,
+            (assortment_id, warehouse_id, tenant_id),
+        )
+        meta = await cur.fetchone()
+        if meta is None:
+            return 0
+
+        costing_method: str = meta["costing_method"]
+        tracking_type: str = meta["tracking_type"]
+        recalc_from: datetime | None = meta["recalc_from"]
+
+        checkpoint = (
+            await find_clean_checkpoint_before(
+                conn, tenant_id, warehouse_id, assortment_id, recalc_from
+            )
+            if recalc_from is not None
+            else None
+        )
+
+        since_ts = (
+            datetime(
+                checkpoint.checkpoint_month.year,
+                checkpoint.checkpoint_month.month,
+                1,
+                tzinfo=UTC,
+            )
+            if checkpoint is not None
+            else datetime(1970, 1, 1, tzinfo=UTC)
+        )
+
+        await cur.execute(
+            """
+            SELECT
+                sl.seq_id,
+                sl.doc_line_id,
+                sl.doc_type,
+                sl.moment,
+                sl.direction,
+                sl.qty_delta,
+                sl.inward_unit_cost_minor,
+                lot.expiry_date
+            FROM stock_ledger AS sl
+            LEFT JOIN assortment AS lot
+              ON lot.tenant_id = sl.tenant_id AND lot.id = sl.lot_id
+            WHERE sl.tenant_id = %s
+              AND sl.warehouse_id = %s
+              AND sl.assortment_id = %s
+              AND sl.is_active = TRUE
+              AND sl.moment >= %s
+            ORDER BY sl.moment ASC, sl.seq_id ASC
+            """,
+            (tenant_id, warehouse_id, assortment_id, since_ts),
+        )
+        ledger_rows = await cur.fetchall()
+
+    if not ledger_rows:
+        return 0
+
+    initial_layers: list[bormosklad_core.CostLayerInput] = []
+    if checkpoint is not None:
+        for layer in checkpoint.open_layers_state:
+            initial_layers.append(
+                bormosklad_core.CostLayerInput(
+                    layer_seq=int(layer["layer_seq"]),
+                    receipt_ts_micros=int(layer["receipt_ts_micros"]),
+                    remaining_qty_scaled=int(layer["remaining_qty_scaled"]),
+                    unit_cost_minor=int(layer["unit_cost_minor"]),
+                    expiry_date_days=(
+                        int(layer["expiry_date_days"])
+                        if layer.get("expiry_date_days") is not None
+                        else None
+                    ),
+                )
+            )
+
+    moves: list[bormosklad_core.LedgerMoveInput] = []
+    line_ids_by_seq: dict[int, UUID] = {}
+    net_qty_delta = Decimal("0")
+
+    for r in ledger_rows:
+        seq_id = int(r["seq_id"])
+        line_ids_by_seq[seq_id] = r["doc_line_id"]
+        qty = Decimal(r["qty_delta"])
+        direction = int(r["direction"])
+        net_qty_delta += qty if direction == 1 else -qty
+        exp_date: date | None = r["expiry_date"]
+        exp_days = (exp_date - _EPOCH_DATE).days if exp_date is not None else None
+        moves.append(
+            bormosklad_core.LedgerMoveInput(
+                seq_id=seq_id,
+                moment_micros=_dt_to_micros(r["moment"]),
+                direction=direction,
+                qty_scaled=qty_to_scaled_int(qty),
+                inward_unit_cost_minor=(
+                    int(r["inward_unit_cost_minor"])
+                    if r["inward_unit_cost_minor"] is not None
+                    else None
+                ),
+                is_sales_return=(r["doc_type"] == "salesreturn"),
+                expiry_date_days=exp_days,
+            )
+        )
+
+    # Single batch call into Rust (GIL released).
+    if costing_method == "AVCO":
+        init_qty = qty_to_scaled_int(checkpoint.balance_qty) if checkpoint is not None else 0
+        init_cost = int(checkpoint.balance_cost_minor) if checkpoint is not None else 0
+        replay = bormosklad_core.replay_avco_batch(init_qty, init_cost, moves)
+    elif tracking_type == "LOT":
+        replay = bormosklad_core.replay_fefo_batch(initial_layers, moves)
+    else:
+        replay = bormosklad_core.replay_fifo_batch(initial_layers, moves)
+
+    seq_ids = [seq for seq, _, _ in replay.line_costs]
+    costs = [cost for _, cost, _ in replay.line_costs]
+    neg_flags = [neg for _, _, neg in replay.line_costs]
+    doc_line_ids = [line_ids_by_seq[seq] for seq in seq_ids]
+
+    # Batch-update stock_ledger and document_lines via UNNEST.
+    await conn.execute(
+        """
+        UPDATE stock_ledger AS sl
+        SET computed_cost_minor = v.cost_minor
+        FROM unnest(%s::bigint[], %s::bigint[]) AS v(seq_id, cost_minor)
+        WHERE sl.tenant_id = %s AND sl.seq_id = v.seq_id
+        """,
+        (seq_ids, costs, tenant_id),
+    )
+    await conn.execute(
+        """
+        UPDATE document_lines AS dl
+        SET
+            computed_cost_minor = v.cost_minor,
+            has_negative_cost = v.has_neg
+        FROM unnest(%s::uuid[], %s::bigint[], %s::boolean[]) AS v(line_id, cost_minor, has_neg)
+        WHERE dl.tenant_id = %s AND dl.id = v.line_id
+        """,
+        (doc_line_ids, costs, neg_flags, tenant_id),
+    )
+
+    # Rebuild open FIFO/FEFO layers from Rust replay output.
+    await conn.execute(
+        """
+        DELETE FROM fifo_cost_layers
+        WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+        """,
+        (tenant_id, warehouse_id, assortment_id),
+    )
+    if replay.remaining_layers:
+        layer_ids = [uuid7() for _ in replay.remaining_layers]
+        layer_seqs = [layer.layer_seq for layer in replay.remaining_layers]
+        layer_moments = [
+            _micros_to_dt(layer.receipt_ts_micros) for layer in replay.remaining_layers
+        ]
+        layer_qtys = [
+            scaled_int_to_qty(layer.remaining_qty_scaled) for layer in replay.remaining_layers
+        ]
+        layer_costs = [layer.unit_cost_minor for layer in replay.remaining_layers]
+        layer_expiries = [
+            (_EPOCH_DATE + timedelta(days=layer.expiry_date_days))
+            if layer.expiry_date_days is not None
+            else None
+            for layer in replay.remaining_layers
+        ]
+        await conn.execute(
+            """
+            INSERT INTO fifo_cost_layers (
+                id, tenant_id, warehouse_id, assortment_id, expiry_date,
+                source_ledger_seq, receipt_moment, initial_qty, remaining_qty, unit_cost_minor
+            )
+            SELECT
+                v.id, %s, %s, %s, v.expiry_date,
+                v.seq_id, v.moment, v.qty, v.qty, v.unit_cost
+            FROM unnest(
+                %s::uuid[], %s::date[], %s::bigint[], %s::timestamptz[],
+                %s::numeric(18,6)[], %s::bigint[]
+            ) AS v(id, expiry_date, seq_id, moment, qty, unit_cost)
+            """,
+            (
+                tenant_id,
+                warehouse_id,
+                assortment_id,
+                layer_ids,
+                layer_expiries,
+                layer_seqs,
+                layer_moments,
+                layer_qtys,
+                layer_costs,
+            ),
+        )
+
+    final_qty = (checkpoint.balance_qty if checkpoint is not None else Decimal("0")) + net_qty_delta
+    final_cost = MinorMoney(replay.final_cost_minor)
+    await conn.execute(
+        """
+        UPDATE stock_balances
+        SET
+            stock_qty = %s,
+            total_cost_minor = %s,
+            recalc_from = NULL
+        WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+        """,
+        (final_qty, final_cost, tenant_id, warehouse_id, assortment_id),
+    )
+
+    # Clear dirty flags on checkpoints that have now been replayed past.
+    await conn.execute(
+        """
+        DELETE FROM monthly_cost_checkpoints
+        WHERE tenant_id = %s
+          AND warehouse_id = %s
+          AND assortment_id = %s
+          AND is_dirty = TRUE
+        """,
+        (tenant_id, warehouse_id, assortment_id),
+    )
+
+    return len(ledger_rows)

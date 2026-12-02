@@ -1,4 +1,4 @@
-.PHONY: help setup rust-dev lint format typecheck arch-check test-rust test-python test-integration test-all check db-up db-down run-api run-worker
+.PHONY: help setup rust-dev lint format typecheck arch-check test-rust test-python test-integration test-all check db-up db-down migrate-lint migrate-status migrate-up run-api run-worker
 
 UV ?= uv
 CARGO ?= cargo
@@ -49,6 +49,28 @@ db-up: ## Start local PostgreSQL 18 dev container
 
 db-down: ## Stop local PostgreSQL 18 dev container
 	docker compose -f docker-compose.dev.yml down
+
+migrate-lint: ## Lint SQL migrations via Squawk (if installed) and offline safety checks
+	@if command -v squawk >/dev/null 2>&1; then \
+		squawk --config migrations/.squawk.toml migrations/sql/*.sql; \
+	fi
+	$(UV) run python migrations/lint_sql.py
+
+migrate-status: ## Show PostgreSQL 18 schema & pgroll migration status
+	@PGPASSWORD= psql -h localhost -U postgres -d bormosklad -c "\dt"
+	@if command -v pgroll >/dev/null 2>&1; then \
+		pgroll status --postgres-url "postgres://postgres:@localhost:5432/bormosklad?sslmode=disable"; \
+	fi
+
+migrate-up: ## Apply SQL bootstrap/incremental migrations and Procrastinate schema
+	@for f in migrations/sql/*.sql; do \
+		echo "Applying $$f..."; \
+		PGPASSWORD= psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -f "$$f"; \
+	done
+	@if command -v pgroll >/dev/null 2>&1; then \
+		pgroll init --postgres-url "postgres://postgres:@localhost:5432/bormosklad?sslmode=disable" || true; \
+		pgroll migrate migrations/pgroll --complete --postgres-url "postgres://postgres:@localhost:5432/bormosklad?sslmode=disable"; \
+	fi
 
 run-api: ## Run BormoSklad API locally via Granian
 	MALLOC_ARENA_MAX=2 $(UV) run granian --interface asgi bormosklad.api.app:app --host 0.0.0.0 --port 8000 --reload

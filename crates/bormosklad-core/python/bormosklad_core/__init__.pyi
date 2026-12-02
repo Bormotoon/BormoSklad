@@ -6,6 +6,7 @@ class CostLayerInput:
     receipt_ts_micros: int
     remaining_qty_scaled: int
     unit_cost_minor: int
+    expiry_date_days: int | None
 
     def __init__(
         self,
@@ -13,6 +14,7 @@ class CostLayerInput:
         receipt_ts_micros: int,
         remaining_qty_scaled: int,
         unit_cost_minor: int,
+        expiry_date_days: int | None = None,
     ) -> None: ...
 
 class LedgerMoveInput:
@@ -22,6 +24,7 @@ class LedgerMoveInput:
     qty_scaled: int
     inward_unit_cost_minor: int | None
     is_sales_return: bool
+    expiry_date_days: int | None
 
     def __init__(
         self,
@@ -31,6 +34,7 @@ class LedgerMoveInput:
         qty_scaled: int,
         inward_unit_cost_minor: int | None = None,
         is_sales_return: bool = False,
+        expiry_date_days: int | None = None,
     ) -> None: ...
 
 class ReplayResult:
@@ -46,6 +50,15 @@ class FilterClause:
 
 def replay_fifo_batch(
     initial_layers: list[CostLayerInput],
+    moves: list[LedgerMoveInput],
+) -> ReplayResult: ...
+def replay_fefo_batch(
+    initial_layers: list[CostLayerInput],
+    moves: list[LedgerMoveInput],
+) -> ReplayResult: ...
+def replay_avco_batch(
+    initial_qty_scaled: int,
+    initial_cost_minor: int,
     moves: list[LedgerMoveInput],
 ) -> ReplayResult: ...
 def allocate_overhead_largest_remainder(

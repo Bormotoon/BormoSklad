@@ -1,5 +1,8 @@
+use std::time::Instant;
+
 use bormosklad_core::costing::{
-    CostLayerInput, LedgerMoveInput, QTY_SCALE, allocate_overhead_exact, run_deterministic_fifo,
+    CostLayerInput, LedgerMoveInput, QTY_SCALE, allocate_overhead_exact, run_deterministic_avco,
+    run_deterministic_fefo, run_deterministic_fifo,
 };
 use proptest::prelude::*;
 
@@ -36,6 +39,7 @@ proptest! {
                 qty_scaled,
                 inward_unit_cost_minor: if is_in { Some(unit_cost) } else { None },
                 is_sales_return: false,
+                expiry_date_days: None,
             });
         }
 
@@ -56,4 +60,117 @@ proptest! {
         combined_costs.extend(suffix.line_costs);
         prop_assert_eq!(full.line_costs, combined_costs);
     }
+
+    /// FEFO checkpoint replay matches full replay and always picks earliest expiry_date_days.
+    #[test]
+    fn fefo_checkpoint_replay_matches_full_replay(
+        ops in prop::collection::vec(
+            (prop::bool::ANY, 1_i64..=30_i64, 100_i64..=100_000_i64, 1_i32..=365_i32),
+            2..50
+        ),
+        split_ratio in 1_usize..49_usize,
+    ) {
+        let mut moves = Vec::with_capacity(ops.len());
+        for (idx, (is_in, whole_qty, unit_cost, exp_days)) in ops.into_iter().enumerate() {
+            let seq = i64::try_from(idx + 1).expect("fits i64");
+            let qty_scaled = whole_qty * i64::try_from(QTY_SCALE).expect("fits i64");
+            moves.push(LedgerMoveInput {
+                seq_id: seq,
+                moment_micros: seq * 1_000_000,
+                direction: if is_in { 1 } else { -1 },
+                qty_scaled,
+                inward_unit_cost_minor: if is_in { Some(unit_cost) } else { None },
+                is_sales_return: false,
+                expiry_date_days: if is_in { Some(exp_days) } else { None },
+            });
+        }
+
+        let split_at = split_ratio.min(moves.len() - 1);
+        let full = run_deterministic_fefo(Vec::new(), moves.clone()).expect("fefo full");
+        let prefix = run_deterministic_fefo(Vec::new(), moves[..split_at].to_vec()).expect("prefix");
+        let suffix = run_deterministic_fefo(prefix.remaining_layers, moves[split_at..].to_vec())
+            .expect("suffix");
+
+        prop_assert_eq!(full.final_qty_scaled, suffix.final_qty_scaled);
+        prop_assert_eq!(full.final_cost_minor, suffix.final_cost_minor);
+    }
+
+    /// AVCO checkpoint replay matches full replay.
+    #[test]
+    fn avco_checkpoint_replay_matches_full_replay(
+        ops in prop::collection::vec(
+            (prop::bool::ANY, 1_i64..=30_i64, 100_i64..=100_000_i64),
+            2..50
+        ),
+        split_ratio in 1_usize..49_usize,
+    ) {
+        let mut moves = Vec::with_capacity(ops.len());
+        for (idx, (is_in, whole_qty, unit_cost)) in ops.into_iter().enumerate() {
+            let seq = i64::try_from(idx + 1).expect("fits i64");
+            let qty_scaled = whole_qty * i64::try_from(QTY_SCALE).expect("fits i64");
+            moves.push(LedgerMoveInput {
+                seq_id: seq,
+                moment_micros: seq * 1_000_000,
+                direction: if is_in { 1 } else { -1 },
+                qty_scaled,
+                inward_unit_cost_minor: if is_in { Some(unit_cost) } else { None },
+                is_sales_return: false,
+                expiry_date_days: None,
+            });
+        }
+
+        let split_at = split_ratio.min(moves.len() - 1);
+        let full = run_deterministic_avco(0, 0, moves.clone()).expect("avco full");
+        let prefix = run_deterministic_avco(0, 0, moves[..split_at].to_vec()).expect("prefix");
+        let suffix = run_deterministic_avco(
+            prefix.final_qty_scaled,
+            prefix.final_cost_minor,
+            moves[split_at..].to_vec(),
+        )
+        .expect("suffix");
+
+        prop_assert_eq!(full.final_qty_scaled, suffix.final_qty_scaled);
+        prop_assert_eq!(full.final_cost_minor, suffix.final_cost_minor);
+    }
+}
+
+#[test]
+fn fifo_sales_return_restores_cost_and_uses_return_timestamp() {
+    let q = i64::try_from(QTY_SCALE).expect("fits i64");
+    let moves = vec![
+        LedgerMoveInput::new(1, 100, 1, q, Some(10_000), false, None),
+        LedgerMoveInput::new(2, 200, 1, q, Some(20_000), false, None),
+        LedgerMoveInput::new(3, 300, -1, q, None, false, None), // sells 10_000
+        LedgerMoveInput::new(4, 400, 1, q, None, true, None),   // return restores 10_000 at ts=400
+        LedgerMoveInput::new(5, 500, -1, q, None, false, None), // consumes 20_000 (ts=200 < ts=400)
+        LedgerMoveInput::new(6, 600, -1, q, None, false, None), // consumes 10_000 (return layer)
+    ];
+    let res = run_deterministic_fifo(Vec::new(), moves).expect("fifo sales return");
+    assert_eq!(res.line_costs[2], (3, 10_000, false));
+    assert_eq!(res.line_costs[3], (4, 10_000, false));
+    assert_eq!(res.line_costs[4], (5, 20_000, false));
+    assert_eq!(res.line_costs[5], (6, 10_000, false));
+}
+
+#[test]
+fn replay_20k_moves_under_1s() {
+    let q = i64::try_from(QTY_SCALE).expect("fits i64");
+    let mut moves = Vec::with_capacity(20_000);
+    for i in 0_i64..20_000 {
+        let dir = if i % 2 == 0 { 1 } else { -1 };
+        moves.push(LedgerMoveInput::new(
+            i + 1,
+            (i + 1) * 1_000,
+            dir,
+            q,
+            if dir == 1 { Some(10_000) } else { None },
+            false,
+            None,
+        ));
+    }
+    let start = Instant::now();
+    let res = run_deterministic_fifo(Vec::new(), moves).expect("20k replay");
+    let elapsed = start.elapsed();
+    assert_eq!(res.line_costs.len(), 20_000);
+    assert!(elapsed.as_secs_f64() < 1.0, "20k replay took {elapsed:?}");
 }

@@ -84,3 +84,33 @@ def test_rust_zpl_datamatrix_label() -> None:
     zpl = bormosklad_core.build_zpl_datamatrix_label("Товар А", "010460000000000121abc")
     assert "^BXN,4,200,0,0,1,_" in zpl
     assert "^FH_^FD_1010460000000000121abc^FS" in zpl
+
+
+@pytest.mark.unit
+async def test_rust_replay_releases_gil_during_concurrent_health() -> None:
+    import asyncio
+
+    from httpx import ASGITransport, AsyncClient
+
+    from bormosklad.api.app import app
+
+    moves = [
+        bormosklad_core.LedgerMoveInput(
+            seq_id=i + 1,
+            moment_micros=(i + 1) * 1000,
+            direction=1 if i % 2 == 0 else -1,
+            qty_scaled=1_000_000,
+            inward_unit_cost_minor=10_000 if i % 2 == 0 else None,
+        )
+        for i in range(10_000)
+    ]
+
+    async def run_health() -> int:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.get("/health")
+            return resp.status_code
+
+    replay_task = asyncio.to_thread(bormosklad_core.replay_fifo_batch, [], moves)
+    health_status, replay_res = await asyncio.gather(run_health(), replay_task)
+    assert health_status == 200
+    assert len(replay_res.line_costs) == 10_000

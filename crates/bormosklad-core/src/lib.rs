@@ -24,6 +24,8 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<costing::LedgerMoveInput>()?;
     m.add_class::<costing::ReplayResult>()?;
     m.add_function(wrap_pyfunction!(costing::replay_fifo_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(costing::replay_fefo_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(costing::replay_avco_batch, m)?)?;
     m.add_function(wrap_pyfunction!(
         costing::allocate_overhead_largest_remainder,
         m

@@ -8,13 +8,13 @@
 ## Phase 0: Foundation & Accounting Core *(Months 1–1.5)*
 
 - [x] **P0-01** Monorepo scaffolding (`uv` + `Cargo` workspace), `import-linter`, `basedpyright --strict`, `ruff`, `cargo clippy`, Docker Compose PG 18, CI workflow, AI-agent rules/skills.
-- [ ] **P0-02** PostgreSQL 18+ bootstrap & `FORCE RLS` integration test suite (`backend/tests/integration/test_rls_isolation.py` verifying Tenant A vs Tenant B isolation and `SET LOCAL` behavior under `bormosklad_app`).
-- [ ] **P0-03** UUIDv7 generator (`bormosklad/core/uuid7.py`) & tenant/department/warehouse CRUD repositories (`modules/iam`, `modules/catalog`).
-- [ ] **P0-04** Immutable `stock_ledger` + `stock_balances` + deterministic `(warehouse_id, assortment_id)` `FOR UPDATE` locking (`modules/inventory`).
-- [ ] **P0-05** Fast-path FIFO/AVCO/FEFO posting + `STRICT_BLOCK` vs `PERMISSIVE` negative-stock policy (`modules/costing` + `modules/inventory`).
-- [ ] **P0-06** `monthly_cost_checkpoints` snapshotter + Procrastinate deduplicated `costing.repost_sku` backdated replay calling `bormosklad_core.replay_fifo_batch` + batched `UNNEST` writeback.
-- [ ] **P0-07** Extend `crates/bormosklad-core` costing engine: AVCO, FEFO (`expiry_date ASC`), sales returns (restored cost with new receipt timestamp), and 100,000+ `proptest` + `Hypothesis` verification (< 1s for 20k rows from checkpoint).
-- [ ] **P0-08** `pgroll` + `Squawk` migration pipeline integration in CI and local `Makefile`.
+- [x] **P0-02** PostgreSQL 18+ bootstrap & `FORCE RLS` integration test suite (`backend/tests/integration/test_rls_isolation.py` verifying Tenant A vs Tenant B isolation and `SET LOCAL` behavior under `bormosklad_app`).
+- [x] **P0-03** UUIDv7 generator (`bormosklad/core/uuid7.py`) & tenant/department/warehouse CRUD repositories (`modules/iam`, `modules/catalog`).
+- [x] **P0-04** Immutable `stock_ledger` + `stock_balances` + deterministic `(warehouse_id, assortment_id)` `FOR UPDATE` locking (`modules/inventory`).
+- [x] **P0-05** Fast-path FIFO/AVCO/FEFO posting + `STRICT_BLOCK` vs `PERMISSIVE` negative-stock policy (`modules/costing` + `modules/inventory`).
+- [x] **P0-06** `monthly_cost_checkpoints` snapshotter + Procrastinate deduplicated `costing.repost_sku` backdated replay calling `bormosklad_core.replay_fifo_batch` + batched `UNNEST` writeback.
+- [x] **P0-07** Extend `crates/bormosklad-core` costing engine: AVCO, FEFO (`expiry_date ASC`), sales returns (restored cost with new receipt timestamp), and 100,000+ `proptest` + `Hypothesis` verification (< 1s for 20k rows from checkpoint).
+- [x] **P0-08** `pgroll` + `Squawk` migration pipeline integration in CI and local `Makefile`.
 
 ## Phase 1: Working MVP — Inventory, Trade & Remap 1.2 Core *(Months 2–4)*
 

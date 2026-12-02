@@ -62,6 +62,10 @@ jobs:
         run: uv run basedpyright
       - name: Modular monolith boundary check (import-linter)
         run: uv run lint-imports
+      - name: Lint SQL migrations (Squawk)
+        run: |
+          npx --yes squawk-cli --config migrations/.squawk.toml migrations/sql/*.sql
+          uv run python migrations/lint_sql.py
       - name: Apply initial SQL schema to PG18
         env:
           PGPASSWORD: 

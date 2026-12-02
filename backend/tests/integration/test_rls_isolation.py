@@ -1,0 +1,501 @@
+"""PostgreSQL 18+ FORCE ROW LEVEL SECURITY integration tests (P0-02).
+
+Verifies:
+1. `bormosklad_app` is non-superuser, non-BYPASSRLS, and all 15 tenant tables have
+   BOTH `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
+2. Queries without `SET LOCAL app.tenant_id` return 0 rows.
+3. Tenant A cannot read, update, or delete Tenant B's rows in ANY of the 15 tenant tables.
+4. `INSERT` with a foreign `tenant_id` inside `tenant_tx` is rejected by `WITH CHECK`.
+5. `tenant_tx` resets `app.tenant_id` after commit and rollback (PgBouncer pooling safe).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
+
+import psycopg
+import pytest
+from psycopg import sql
+
+from bormosklad.core.db import create_db_pool, tenant_tx
+from tests.conftest import APP_DATABASE_URL
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from psycopg import AsyncConnection
+    from psycopg_pool import AsyncConnectionPool
+
+pytestmark = pytest.mark.integration
+
+ALL_TENANT_TABLES: tuple[str, ...] = (
+    "departments",
+    "assortment",
+    "bundle_components",
+    "warehouses",
+    "warehouse_slots",
+    "documents",
+    "document_lines",
+    "document_links",
+    "stock_ledger",
+    "fifo_cost_layers",
+    "monthly_cost_checkpoints",
+    "stock_balances",
+    "stock_lot_slot_balances",
+    "stock_sync_state",
+    "entity_attribute_index",
+)
+
+CORE_TABLES_WITHOUT_CONTEXT: tuple[str, ...] = (
+    "departments",
+    "warehouses",
+    "assortment",
+    "documents",
+    "stock_ledger",
+    "stock_balances",
+)
+
+
+@dataclass(frozen=True)
+class SeededTenants:
+    tenant_a: UUID
+    tenant_b: UUID
+    dept_a: UUID
+    dept_b: UUID
+    wh_a: UUID
+    wh_b: UUID
+    item_a: UUID
+    item_b: UUID
+    doc_a1: UUID
+    doc_b1: UUID
+
+
+async def _seed_tenant_data(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    slug: str,
+) -> tuple[UUID, UUID, UUID, UUID]:
+    """Seed one complete row graph across all 15 tenant tables using superuser conn."""
+    now = datetime.now(UTC)
+    dept_id = uuid4()
+    wh_id = uuid4()
+    slot_id = uuid4()
+    item_id = uuid4()
+    bundle_id = uuid4()
+    doc1_id = uuid4()
+    doc2_id = uuid4()
+    line_id = uuid4()
+    layer_id = uuid4()
+    channel_id = uuid4()
+    attr_id = uuid4()
+    org_id = uuid4()
+
+    await conn.execute(
+        "INSERT INTO tenants (id, slug, name) VALUES (%s, %s, %s)",
+        (tenant_id, slug, f"Tenant {slug}"),
+    )
+    await conn.execute(
+        "INSERT INTO departments (id, tenant_id, name) VALUES (%s, %s, %s)",
+        (dept_id, tenant_id, f"Dept {slug}"),
+    )
+    await conn.execute(
+        "INSERT INTO warehouses (id, tenant_id, name, code) VALUES (%s, %s, %s, %s)",
+        (wh_id, tenant_id, f"WH {slug}", f"WH-{slug[:8]}"),
+    )
+    await conn.execute(
+        """
+        INSERT INTO warehouse_slots (id, tenant_id, warehouse_id, zone_name, name)
+        VALUES (%s, %s, %s, %s, %s)
+        """,
+        (slot_id, tenant_id, wh_id, "A", f"A-01-{slug[:6]}"),
+    )
+    await conn.execute(
+        """
+        INSERT INTO assortment (id, tenant_id, kind, name, code, buy_price_minor)
+        VALUES (%s, %s, 'product', %s, %s, 1000000)
+        """,
+        (item_id, tenant_id, f"Product {slug}", f"SKU-{slug[:8]}"),
+    )
+    await conn.execute(
+        """
+        INSERT INTO assortment (id, tenant_id, kind, name, code)
+        VALUES (%s, %s, 'bundle', %s, %s)
+        """,
+        (bundle_id, tenant_id, f"Bundle {slug}", f"BND-{slug[:8]}"),
+    )
+    await conn.execute(
+        """
+        INSERT INTO bundle_components (tenant_id, bundle_id, component_id, quantity)
+        VALUES (%s, %s, %s, %s)
+        """,
+        (tenant_id, bundle_id, item_id, Decimal("2.000000")),
+    )
+    await conn.execute(
+        """
+        INSERT INTO documents (
+            id, tenant_id, doc_type, doc_number, moment, applicable, organization_id, warehouse_id
+        )
+        VALUES (%s, %s, 'supply', %s, %s, TRUE, %s, %s)
+        """,
+        (doc1_id, tenant_id, f"SUP-{slug[:8]}-1", now, org_id, wh_id),
+    )
+    await conn.execute(
+        """
+        INSERT INTO documents (
+            id, tenant_id, doc_type, doc_number, moment, applicable, organization_id, warehouse_id
+        )
+        VALUES (%s, %s, 'demand', %s, %s, FALSE, %s, %s)
+        """,
+        (doc2_id, tenant_id, f"DEM-{slug[:8]}-2", now, org_id, wh_id),
+    )
+    await conn.execute(
+        """
+        INSERT INTO document_lines (
+            id, tenant_id, document_id, line_no, assortment_id, slot_id, quantity, price_minor
+        )
+        VALUES (%s, %s, %s, 1, %s, %s, %s, 1000000)
+        """,
+        (line_id, tenant_id, doc1_id, item_id, slot_id, Decimal("5.000000")),
+    )
+    await conn.execute(
+        """
+        INSERT INTO document_links (tenant_id, parent_doc_id, child_doc_id, link_type)
+        VALUES (%s, %s, %s, 'supply_to_demand')
+        """,
+        (tenant_id, doc1_id, doc2_id),
+    )
+    seq_row = await (
+        await conn.execute(
+            """
+            INSERT INTO stock_ledger (
+                tenant_id, warehouse_id, slot_id, assortment_id, document_id, doc_line_id,
+                doc_revision, doc_type, moment, direction, qty_delta,
+                inward_unit_cost_minor, computed_cost_minor
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, 1, 'supply', %s, 1, %s, 1000000, 5000000)
+            RETURNING seq_id
+            """,
+            (tenant_id, wh_id, slot_id, item_id, doc1_id, line_id, now, Decimal("5.000000")),
+        )
+    ).fetchone()
+    assert seq_row is not None
+    seq_id = int(seq_row[0])
+
+    await conn.execute(
+        """
+        INSERT INTO fifo_cost_layers (
+            id, tenant_id, warehouse_id, assortment_id, source_ledger_seq,
+            receipt_moment, initial_qty, remaining_qty, unit_cost_minor
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1000000)
+        """,
+        (
+            layer_id,
+            tenant_id,
+            wh_id,
+            item_id,
+            seq_id,
+            now,
+            Decimal("5.000000"),
+            Decimal("5.000000"),
+        ),
+    )
+    await conn.execute(
+        """
+        INSERT INTO monthly_cost_checkpoints (
+            tenant_id, warehouse_id, assortment_id, checkpoint_month,
+            balance_qty, balance_cost_minor, open_layers_state
+        )
+        VALUES (%s, %s, %s, %s, %s, 5000000, '[]'::jsonb)
+        """,
+        (tenant_id, wh_id, item_id, date(now.year, now.month, 1), Decimal("5.000000")),
+    )
+    await conn.execute(
+        """
+        INSERT INTO stock_balances (
+            tenant_id, warehouse_id, assortment_id, stock_qty, total_cost_minor, last_moment
+        )
+        VALUES (%s, %s, %s, %s, 5000000, %s)
+        """,
+        (tenant_id, wh_id, item_id, Decimal("5.000000"), now),
+    )
+    await conn.execute(
+        """
+        INSERT INTO stock_lot_slot_balances (
+            tenant_id, warehouse_id, assortment_id, slot_id, stock_qty
+        )
+        VALUES (%s, %s, %s, %s, %s)
+        """,
+        (tenant_id, wh_id, item_id, slot_id, Decimal("5.000000")),
+    )
+    await conn.execute(
+        """
+        INSERT INTO stock_sync_state (
+            tenant_id, channel_id, warehouse_id, assortment_id, external_sku, target_qty
+        )
+        VALUES (%s, %s, %s, %s, %s, 5)
+        """,
+        (tenant_id, channel_id, wh_id, item_id, f"MP-{slug[:8]}"),
+    )
+    await conn.execute(
+        """
+        INSERT INTO entity_attribute_index (
+            tenant_id, entity_type, entity_id, attribute_id, val_text
+        )
+        VALUES (%s, 'product', %s, %s, %s)
+        """,
+        (tenant_id, item_id, attr_id, f"attr-{slug}"),
+    )
+
+    return dept_id, wh_id, item_id, doc1_id
+
+
+async def _cleanup_tenants(conn: AsyncConnection, tenant_ids: tuple[UUID, UUID]) -> None:
+    """Delete seeded test data in reverse FK order using superuser conn."""
+    tables_in_delete_order = (
+        "entity_attribute_index",
+        "stock_sync_state",
+        "stock_lot_slot_balances",
+        "stock_balances",
+        "monthly_cost_checkpoints",
+        "fifo_cost_layers",
+        "stock_ledger",
+        "document_links",
+        "document_lines",
+        "documents",
+        "bundle_components",
+        "assortment",
+        "warehouse_slots",
+        "warehouses",
+        "departments",
+    )
+    for table in tables_in_delete_order:
+        await conn.execute(
+            sql.SQL("DELETE FROM {} WHERE tenant_id = ANY(%s)").format(sql.Identifier(table)),
+            (list(tenant_ids),),
+        )
+    await conn.execute("DELETE FROM tenants WHERE id = ANY(%s)", (list(tenant_ids),))
+
+
+@pytest.fixture
+async def seeded_two_tenants(
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+) -> AsyncGenerator[SeededTenants]:
+    """Seed Tenant A and Tenant B across all 15 tenant tables and clean up afterwards."""
+    tenant_a = uuid4()
+    tenant_b = uuid4()
+    slug_a = f"a-{tenant_a.hex[:12]}"
+    slug_b = f"b-{tenant_b.hex[:12]}"
+
+    async with admin_pool.connection() as conn, conn.transaction():
+        dept_a, wh_a, item_a, doc_a1 = await _seed_tenant_data(conn, tenant_a, slug_a)
+        dept_b, wh_b, item_b, doc_b1 = await _seed_tenant_data(conn, tenant_b, slug_b)
+
+    try:
+        yield SeededTenants(
+            tenant_a=tenant_a,
+            tenant_b=tenant_b,
+            dept_a=dept_a,
+            dept_b=dept_b,
+            wh_a=wh_a,
+            wh_b=wh_b,
+            item_a=item_a,
+            item_b=item_b,
+            doc_a1=doc_a1,
+            doc_b1=doc_b1,
+        )
+    finally:
+        async with admin_pool.connection() as conn, conn.transaction():
+            await _cleanup_tenants(conn, (tenant_a, tenant_b))
+
+
+async def test_rls_enabled_and_forced_on_all_tenant_tables(
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    """Verify PG18 bootstrap: `bormosklad_app` is non-superuser and all 15 tables have FORCE RLS."""
+    async with admin_pool.connection() as conn:
+        role_row = await (
+            await conn.execute(
+                "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'bormosklad_app'"
+            )
+        ).fetchone()
+        assert role_row is not None
+        assert role_row == (False, False)
+
+        rows = await (
+            await conn.execute(
+                """
+                SELECT relname, relrowsecurity, relforcerowsecurity
+                FROM pg_class
+                WHERE relnamespace = 'public'::regnamespace
+                  AND relname = ANY(%s)
+                """,
+                (list(ALL_TENANT_TABLES),),
+            )
+        ).fetchall()
+
+    by_table = {str(name): (bool(rls), bool(force)) for name, rls, force in rows}
+    assert set(by_table) == set(ALL_TENANT_TABLES)
+    for table, (rls_enabled, force_rls) in by_table.items():
+        assert rls_enabled, f"{table} missing ENABLE ROW LEVEL SECURITY"
+        assert force_rls, f"{table} missing FORCE ROW LEVEL SECURITY"
+
+
+async def test_query_without_tenant_context_returns_zero_rows(
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    seeded_two_tenants: SeededTenants,
+) -> None:
+    """Querying under `bormosklad_app` without `SET LOCAL app.tenant_id` MUST return 0 rows."""
+    async with app_pool.connection() as conn:
+        for table in (*CORE_TABLES_WITHOUT_CONTEXT, *ALL_TENANT_TABLES):
+            row = await (
+                await conn.execute(sql.SQL("SELECT COUNT(*) FROM {}").format(sql.Identifier(table)))
+            ).fetchone()
+            assert row is not None
+            assert row[0] == 0, f"Expected 0 rows without tenant context in {table}, got {row[0]}"
+
+
+async def test_tenant_a_cannot_read_update_or_delete_tenant_b_in_all_15_tables(
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+    seeded_two_tenants: SeededTenants,
+) -> None:
+    """Tenant A cannot SELECT, UPDATE, or DELETE Tenant B rows in any of the 15 tenant tables."""
+    async with tenant_tx(app_pool, seeded_two_tenants.tenant_a) as conn:
+        for table in ALL_TENANT_TABLES:
+            ident = sql.Identifier(table)
+
+            # 1. Explicit filter for Tenant B returns 0 rows
+            b_count_row = await (
+                await conn.execute(
+                    sql.SQL("SELECT COUNT(*) FROM {} WHERE tenant_id = %s").format(ident),
+                    (seeded_two_tenants.tenant_b,),
+                )
+            ).fetchone()
+            assert b_count_row is not None
+            assert b_count_row[0] == 0, f"Tenant A read Tenant B rows in {table}"
+
+            # 2. Unfiltered SELECT only returns Tenant A's rows
+            visible_tenants = await (
+                await conn.execute(sql.SQL("SELECT DISTINCT tenant_id FROM {}").format(ident))
+            ).fetchall()
+            assert visible_tenants == [(seeded_two_tenants.tenant_a,)], (
+                f"Unexpected tenant rows visible in {table}: {visible_tenants}"
+            )
+
+            # 3. UPDATE targeting Tenant B affects 0 rows
+            upd_cur = await conn.execute(
+                sql.SQL("UPDATE {} SET tenant_id = tenant_id WHERE tenant_id = %s").format(ident),
+                (seeded_two_tenants.tenant_b,),
+            )
+            assert upd_cur.rowcount == 0, f"Tenant A updated Tenant B rows in {table}"
+
+            # 4. DELETE targeting Tenant B affects 0 rows
+            del_cur = await conn.execute(
+                sql.SQL("DELETE FROM {} WHERE tenant_id = %s").format(ident),
+                (seeded_two_tenants.tenant_b,),
+            )
+            assert del_cur.rowcount == 0, f"Tenant A deleted Tenant B rows in {table}"
+
+    # Verify Tenant B's rows are completely intact via superuser
+    async with admin_pool.connection() as admin_conn:
+        for table in ALL_TENANT_TABLES:
+            row = await (
+                await admin_conn.execute(
+                    sql.SQL("SELECT COUNT(*) FROM {} WHERE tenant_id = %s").format(
+                        sql.Identifier(table)
+                    ),
+                    (seeded_two_tenants.tenant_b,),
+                )
+            ).fetchone()
+            assert row is not None
+            assert row[0] >= 1, f"Tenant B row missing in {table}"
+
+
+async def test_insert_with_foreign_tenant_id_rejected_by_with_check(
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    seeded_two_tenants: SeededTenants,
+) -> None:
+    """INSERT with Tenant B's `tenant_id` inside `tenant_tx(pool, tenant_a)` fails WITH CHECK."""
+    async with tenant_tx(app_pool, seeded_two_tenants.tenant_a) as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            await conn.execute(
+                "INSERT INTO departments (id, tenant_id, name) VALUES (%s, %s, 'Spoofed Dept')",
+                (uuid4(), seeded_two_tenants.tenant_b),
+            )
+
+    async with tenant_tx(app_pool, seeded_two_tenants.tenant_a) as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            await conn.execute(
+                "INSERT INTO warehouses (id, tenant_id, name) VALUES (%s, %s, 'Spoofed WH')",
+                (uuid4(), seeded_two_tenants.tenant_b),
+            )
+
+    async with tenant_tx(app_pool, seeded_two_tenants.tenant_a) as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            await conn.execute(
+                """
+                INSERT INTO assortment (id, tenant_id, kind, name)
+                VALUES (%s, %s, 'product', 'Spoofed')
+                """,
+                (uuid4(), seeded_two_tenants.tenant_b),
+            )
+
+
+async def test_tenant_tx_resets_context_after_commit_and_rollback(
+    seeded_two_tenants: SeededTenants,
+) -> None:
+    """Verify `SET LOCAL` resets `app.tenant_id` after transaction end (PgBouncer pooling)."""
+    single_conn_pool = create_db_pool(APP_DATABASE_URL, min_size=1, max_size=1)
+    async with single_conn_pool:
+        # 1. Commit under Tenant A
+        async with tenant_tx(single_conn_pool, seeded_two_tenants.tenant_a) as conn:
+            pid_row = await (await conn.execute("SELECT pg_backend_pid()")).fetchone()
+            assert pid_row is not None
+            pid_a = pid_row[0]
+
+            setting_row = await (
+                await conn.execute("SELECT current_setting('app.tenant_id', true)")
+            ).fetchone()
+            assert setting_row == (str(seeded_two_tenants.tenant_a),)
+
+        # 2. Reuse the exact same backend connection without tenant_tx -> context MUST be cleared
+        async with single_conn_pool.connection() as conn:
+            pid_row = await (await conn.execute("SELECT pg_backend_pid()")).fetchone()
+            assert pid_row == (pid_a,)
+
+            setting_row = await (
+                await conn.execute("SELECT current_setting('app.tenant_id', true)")
+            ).fetchone()
+            assert setting_row is not None
+            assert setting_row[0] in (None, "")
+
+            count_row = await (await conn.execute("SELECT COUNT(*) FROM departments")).fetchone()
+            assert count_row == (0,)
+
+        # 3. Rollback under Tenant B -> context MUST still be cleared on reuse
+        async def _rollback_tenant_b() -> None:
+            async with tenant_tx(single_conn_pool, seeded_two_tenants.tenant_b) as conn:
+                count_b = await (await conn.execute("SELECT COUNT(*) FROM departments")).fetchone()
+                assert count_b == (1,)
+                raise RuntimeError("force rollback")
+
+        with pytest.raises(RuntimeError, match="force rollback"):
+            await _rollback_tenant_b()
+
+        async with single_conn_pool.connection() as conn:
+            pid_row = await (await conn.execute("SELECT pg_backend_pid()")).fetchone()
+            assert pid_row == (pid_a,)
+
+            setting_row = await (
+                await conn.execute("SELECT current_setting('app.tenant_id', true)")
+            ).fetchone()
+            assert setting_row is not None
+            assert setting_row[0] in (None, "")
+
+            count_row = await (await conn.execute("SELECT COUNT(*) FROM departments")).fetchone()
+            assert count_row == (0,)

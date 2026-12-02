@@ -3,15 +3,50 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, LiteralString, cast
 
+from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+from sqlalchemy.dialects import postgresql
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from uuid import UUID
 
     from psycopg import AsyncConnection
+    from sqlalchemy.sql.elements import ClauseElement
+
+_PG_DIALECT = postgresql.dialect(paramstyle="pyformat")
+
+
+def compile_sa(stmt: ClauseElement) -> tuple[LiteralString, dict[str, Any]]:
+    """Compile a SQLAlchemy Core statement into psycopg3 pyformat SQL + params."""
+    compiled = stmt.compile(dialect=_PG_DIALECT)
+    params: dict[str, Any] = dict(compiled.params or {})
+    return cast("LiteralString", str(compiled)), params
+
+
+async def execute_sa(conn: AsyncConnection, stmt: ClauseElement) -> int:
+    """Execute a SQLAlchemy Core statement and return affected row count."""
+    sql, params = compile_sa(stmt)
+    cur = await conn.execute(sql, params)
+    return cur.rowcount
+
+
+async def fetch_one_sa(conn: AsyncConnection, stmt: ClauseElement) -> dict[str, Any] | None:
+    """Execute a SQLAlchemy Core statement and return a single dict row or None."""
+    sql, params = compile_sa(stmt)
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(sql, params)
+        return await cur.fetchone()
+
+
+async def fetch_all_sa(conn: AsyncConnection, stmt: ClauseElement) -> list[dict[str, Any]]:
+    """Execute a SQLAlchemy Core statement and return all rows as dicts."""
+    sql, params = compile_sa(stmt)
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(sql, params)
+        return await cur.fetchall()
 
 
 def create_db_pool(

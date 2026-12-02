@@ -50,3 +50,7 @@ logs/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+
+
+# TODO files
+TODO.md

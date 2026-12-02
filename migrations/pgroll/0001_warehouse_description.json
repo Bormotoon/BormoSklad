@@ -1,0 +1,15 @@
+{
+  "name": "0001_warehouse_description",
+  "operations": [
+    {
+      "add_column": {
+        "table": "warehouses",
+        "column": {
+          "name": "description",
+          "type": "text",
+          "nullable": true
+        }
+      }
+    }
+  ]
+}
