@@ -98,7 +98,7 @@ pub enum CostingError {
 
 /// Deterministic chronological FIFO replay in pure integer arithmetic (`i64`/`i128`).
 ///
-/// Matches `MoySklad` / `BormoSklad` invariants:
+/// Core `BormoSklad` costing invariants (compatible with Remap 1.2 semantics):
 /// - Inward moves (`direction == 1`) push a new layer at the back of the chronological queue.
 /// - Outward moves (`direction == -1`) consume oldest open layers first.
 /// - Uncovered outward quantity ("selling into negative") gets 0 cost and sets `has_negative_cost = true`.
