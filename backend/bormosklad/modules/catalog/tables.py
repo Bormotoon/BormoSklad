@@ -57,3 +57,99 @@ bundle_components_table = sa.Table(
     sa.Column("component_id", postgresql.UUID(as_uuid=True), primary_key=True),
     sa.Column("quantity", sa.Numeric(18, 6), nullable=False),
 )
+
+product_folders_table = sa.Table(
+    "product_folders",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("parent_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("code", sa.Text, nullable=True),
+    sa.Column("external_code", sa.Text, nullable=True),
+    sa.Column("archived", sa.Boolean, nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+price_types_table = sa.Table(
+    "price_types",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("external_code", sa.Text, nullable=True),
+)
+
+counterparties_table = sa.Table(
+    "counterparties",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("company_type", sa.Text, nullable=False),
+    sa.Column("inn", sa.Text, nullable=True),
+    sa.Column("kpp", sa.Text, nullable=True),
+    sa.Column("ogrn", sa.Text, nullable=True),
+    sa.Column("email", sa.Text, nullable=True),
+    sa.Column("phone", sa.Text, nullable=True),
+    sa.Column("legal_address", sa.Text, nullable=True),
+    sa.Column("actual_address", sa.Text, nullable=True),
+    sa.Column("code", sa.Text, nullable=True),
+    sa.Column("external_code", sa.Text, nullable=True),
+    sa.Column("sync_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("attributes_json", postgresql.JSONB, nullable=False),
+    sa.Column("owner_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("department_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("shared", sa.Boolean, nullable=False),
+    sa.Column("archived", sa.Boolean, nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+organizations_table = sa.Table(
+    "organizations",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("legal_title", sa.Text, nullable=True),
+    sa.Column("inn", sa.Text, nullable=True),
+    sa.Column("kpp", sa.Text, nullable=True),
+    sa.Column("ogrn", sa.Text, nullable=True),
+    sa.Column("legal_address", sa.Text, nullable=True),
+    sa.Column("email", sa.Text, nullable=True),
+    sa.Column("phone", sa.Text, nullable=True),
+    sa.Column("code", sa.Text, nullable=True),
+    sa.Column("external_code", sa.Text, nullable=True),
+    sa.Column("sync_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("archived", sa.Boolean, nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+contracts_table = sa.Table(
+    "contracts",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("code", sa.Text, nullable=True),
+    sa.Column("contract_type", sa.Text, nullable=False),
+    sa.Column("organization_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("counterparty_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("moment", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("sum_minor", sa.BigInteger, nullable=False),
+    sa.Column("sync_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("archived", sa.Boolean, nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+projects_table = sa.Table(
+    "projects",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("code", sa.Text, nullable=True),
+    sa.Column("description", sa.Text, nullable=True),
+    sa.Column("archived", sa.Boolean, nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)

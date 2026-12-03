@@ -6,19 +6,27 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from bormosklad.core.db import fetch_all_sa, fetch_one_sa
+from bormosklad.core.db import execute_sa, fetch_all_sa, fetch_one_sa
+from bormosklad.core.errors import BormoSkladError
 from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.catalog.schemas import (
     AssortmentCreate,
     AssortmentRead,
     AssortmentUpdate,
+    BundleComponentInput,
+    BundleComponentRead,
     WarehouseCreate,
     WarehouseRead,
     WarehouseUpdate,
 )
-from bormosklad.modules.catalog.tables import assortment_table, warehouses_table
+from bormosklad.modules.catalog.tables import (
+    assortment_table,
+    bundle_components_table,
+    warehouses_table,
+)
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -234,3 +242,124 @@ async def update_assortment(
     )
     row = await fetch_one_sa(conn, stmt)
     return AssortmentRead.model_validate(row) if row is not None else None
+
+
+async def find_assortment_by_barcode(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    barcode: str,
+) -> list[AssortmentRead]:
+    """Search assortment items matching a barcode value (EAN-13, Code128, GS1)."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT *
+            FROM assortment
+            WHERE tenant_id = %s
+              AND archived = FALSE
+              AND EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(barcodes) AS bc
+                  WHERE bc->>'value' = %s
+                     OR bc->>'ean13' = %s
+                     OR bc->>'code128' = %s
+                     OR bc->>'gtin' = %s
+              )
+            ORDER BY id
+            """,
+            (tenant_id, barcode, barcode, barcode, barcode),
+        )
+        rows = await cur.fetchall()
+    return [AssortmentRead.model_validate(r) for r in rows]
+
+
+async def get_bundle_components(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    bundle_id: UUID,
+) -> list[BundleComponentRead]:
+    """Fetch components of a bundle."""
+    stmt = (
+        sa.select(bundle_components_table)
+        .where(
+            bundle_components_table.c.tenant_id == tenant_id,
+            bundle_components_table.c.bundle_id == bundle_id,
+        )
+        .order_by(bundle_components_table.c.component_id)
+    )
+    rows = await fetch_all_sa(conn, stmt)
+    return [BundleComponentRead.model_validate(r) for r in rows]
+
+
+async def set_bundle_components(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    bundle_id: UUID,
+    components: list[BundleComponentInput],
+) -> list[BundleComponentRead]:
+    """Replace bundle components enforcing max-50, no SERIAL/MARKING, and post-movement lock."""
+    if len(components) > 50:
+        raise BormoSkladError("Bundle cannot contain more than 50 components", code=3010)
+
+    bundle = await get_assortment_by_id(conn, tenant_id, bundle_id)
+    if bundle is None or bundle.kind != "bundle":
+        raise BormoSkladError(f"Assortment {bundle_id} is not a bundle", code=3012)
+
+    cur = await conn.execute(
+        "SELECT 1 FROM stock_ledger WHERE tenant_id = %s AND assortment_id = %s LIMIT 1",
+        (tenant_id, bundle_id),
+    )
+    if await cur.fetchone() is not None:
+        raise BormoSkladError(
+            "Bundle composition is locked after the first warehouse operation",
+            code=3011,
+        )
+
+    if components:
+        comp_ids = [c.component_id for c in components]
+        async with conn.cursor(row_factory=dict_row) as ccur:
+            await ccur.execute(
+                """
+                SELECT id, tracking_type
+                FROM assortment
+                WHERE tenant_id = %s AND id = ANY(%s)
+                """,
+                (tenant_id, comp_ids),
+            )
+            found = {row["id"]: row["tracking_type"] for row in await ccur.fetchall()}
+        for comp in components:
+            if comp.component_id not in found:
+                raise BormoSkladError(f"Component {comp.component_id} not found", code=3012)
+            if found[comp.component_id] in ("SERIAL", "MARKING"):
+                raise BormoSkladError(
+                    f"Component {comp.component_id} has forbidden tracking_type "
+                    f"{found[comp.component_id]} for bundles",
+                    code=3013,
+                )
+
+    del_stmt = sa.delete(bundle_components_table).where(
+        bundle_components_table.c.tenant_id == tenant_id,
+        bundle_components_table.c.bundle_id == bundle_id,
+    )
+    await execute_sa(conn, del_stmt)
+
+    if not components:
+        return []
+
+    ins_stmt = (
+        sa.insert(bundle_components_table)
+        .values(
+            [
+                {
+                    "tenant_id": tenant_id,
+                    "bundle_id": bundle_id,
+                    "component_id": c.component_id,
+                    "quantity": c.quantity,
+                }
+                for c in components
+            ]
+        )
+        .returning(*bundle_components_table.c)
+    )
+    rows = await fetch_all_sa(conn, ins_stmt)
+    return [BundleComponentRead.model_validate(r) for r in rows]

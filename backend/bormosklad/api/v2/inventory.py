@@ -1,0 +1,79 @@
+"""/api/v2/inventory router: stock_balances and stock_ledger."""
+
+from __future__ import annotations
+
+from typing import Annotated
+from uuid import UUID
+
+import sqlalchemy as sa
+from fastapi import APIRouter, Query
+from pydantic import BaseModel
+
+from bormosklad.api.v2.deps import AuthDep, DbPoolDep
+from bormosklad.core.db import fetch_all_sa, tenant_tx
+from bormosklad.modules.inventory.schemas import LedgerEntryRead, StockBalanceRead
+from bormosklad.modules.inventory.tables import stock_balances_table, stock_ledger_table
+
+router = APIRouter(prefix="/inventory", tags=["inventory"])
+
+
+class LedgerCursorPage(BaseModel):
+    items: list[LedgerEntryRead]
+    next_cursor: int | None = None
+
+
+@router.get("/balances", response_model=list[StockBalanceRead])
+async def api_list_balances(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    warehouse_id: Annotated[UUID | None, Query()] = None,
+    assortment_id: Annotated[UUID | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[StockBalanceRead]:
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        stmt = sa.select(stock_balances_table).where(
+            stock_balances_table.c.tenant_id == auth.tenant_id
+        )
+        if warehouse_id is not None:
+            stmt = stmt.where(stock_balances_table.c.warehouse_id == warehouse_id)
+        if assortment_id is not None:
+            stmt = stmt.where(stock_balances_table.c.assortment_id == assortment_id)
+        stmt = (
+            stmt.order_by(
+                stock_balances_table.c.warehouse_id.asc(),
+                stock_balances_table.c.assortment_id.asc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = await fetch_all_sa(conn, stmt)
+    return [StockBalanceRead.model_validate(r) for r in rows]
+
+
+@router.get("/ledger", response_model=LedgerCursorPage)
+async def api_list_ledger(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    warehouse_id: Annotated[UUID | None, Query()] = None,
+    assortment_id: Annotated[UUID | None, Query()] = None,
+    after_seq_id: Annotated[int | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> LedgerCursorPage:
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        stmt = sa.select(stock_ledger_table).where(
+            stock_ledger_table.c.tenant_id == auth.tenant_id,
+            stock_ledger_table.c.is_active.is_(True),
+        )
+        if warehouse_id is not None:
+            stmt = stmt.where(stock_ledger_table.c.warehouse_id == warehouse_id)
+        if assortment_id is not None:
+            stmt = stmt.where(stock_ledger_table.c.assortment_id == assortment_id)
+        if after_seq_id is not None:
+            stmt = stmt.where(stock_ledger_table.c.seq_id > after_seq_id)
+        stmt = stmt.order_by(stock_ledger_table.c.seq_id.asc()).limit(limit + 1)
+        rows = await fetch_all_sa(conn, stmt)
+
+    items = [LedgerEntryRead.model_validate(r) for r in rows[:limit]]
+    next_cursor = items[-1].seq_id if len(rows) > limit and items else None
+    return LedgerCursorPage(items=items, next_cursor=next_cursor)

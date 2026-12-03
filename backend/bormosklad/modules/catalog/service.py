@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from bormosklad.core.db import tenant_tx
-from bormosklad.modules.catalog import repository
+from bormosklad.modules.catalog import entities_repo, repository
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -17,6 +17,21 @@ if TYPE_CHECKING:
         AssortmentCreate,
         AssortmentRead,
         AssortmentUpdate,
+        BundleComponentInput,
+        BundleComponentRead,
+        ContractCreate,
+        ContractRead,
+        CounterpartyCreate,
+        CounterpartyRead,
+        CounterpartyUpdate,
+        OrganizationCreate,
+        OrganizationRead,
+        PriceTypeCreate,
+        PriceTypeRead,
+        ProductFolderCreate,
+        ProductFolderRead,
+        ProjectCreate,
+        ProjectRead,
         WarehouseCreate,
         WarehouseRead,
         WarehouseUpdate,
@@ -111,3 +126,148 @@ async def update_assortment(
 ) -> AssortmentRead | None:
     async with tenant_tx(pool, tenant_id) as conn:
         return await repository.update_assortment(conn, tenant_id, assortment_id, payload)
+
+
+async def find_assortment_by_barcode(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    barcode: str,
+) -> list[AssortmentRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await repository.find_assortment_by_barcode(conn, tenant_id, barcode)
+
+
+async def set_bundle_components(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    bundle_id: UUID,
+    components: list[BundleComponentInput],
+) -> list[BundleComponentRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await repository.set_bundle_components(conn, tenant_id, bundle_id, components)
+
+
+async def get_bundle_components(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    bundle_id: UUID,
+) -> list[BundleComponentRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await repository.get_bundle_components(conn, tenant_id, bundle_id)
+
+
+async def create_product_folder(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    payload: ProductFolderCreate,
+) -> ProductFolderRead:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.insert_product_folder(conn, tenant_id, payload)
+
+
+async def list_product_folders(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+) -> list[ProductFolderRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.list_product_folders(conn, tenant_id)
+
+
+async def create_price_type(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    payload: PriceTypeCreate,
+) -> PriceTypeRead:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.insert_price_type(conn, tenant_id, payload)
+
+
+async def list_price_types(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+) -> list[PriceTypeRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.list_price_types(conn, tenant_id)
+
+
+async def create_counterparty(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    payload: CounterpartyCreate,
+) -> CounterpartyRead:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.insert_counterparty(conn, tenant_id, payload)
+
+
+async def get_counterparty(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    counterparty_id: UUID,
+) -> CounterpartyRead | None:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.get_counterparty_by_id(conn, tenant_id, counterparty_id)
+
+
+async def list_counterparties(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[CounterpartyRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.list_counterparties(conn, tenant_id, limit=limit, offset=offset)
+
+
+async def update_counterparty(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    counterparty_id: UUID,
+    payload: CounterpartyUpdate,
+) -> CounterpartyRead | None:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.update_counterparty(conn, tenant_id, counterparty_id, payload)
+
+
+async def create_organization(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    payload: OrganizationCreate,
+) -> OrganizationRead:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.insert_organization(conn, tenant_id, payload)
+
+
+async def get_organization(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    organization_id: UUID,
+) -> OrganizationRead | None:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.get_organization_by_id(conn, tenant_id, organization_id)
+
+
+async def list_organizations(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+) -> list[OrganizationRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.list_organizations(conn, tenant_id)
+
+
+async def create_contract(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    payload: ContractCreate,
+) -> ContractRead:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.insert_contract(conn, tenant_id, payload)
+
+
+async def create_project(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    payload: ProjectCreate,
+) -> ProjectRead:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await entities_repo.insert_project(conn, tenant_id, payload)

@@ -1,0 +1,206 @@
+"""Contract tests for MoySklad Remap 1.2 compatibility (/api/remap/1.2/)."""
+
+from __future__ import annotations
+
+import base64
+from typing import TYPE_CHECKING
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from bormosklad.api.app import create_app
+from bormosklad.api.auth import issue_scoped_token
+from bormosklad.core.db import create_db_pool
+from bormosklad.core.uuid7 import uuid7
+from bormosklad.modules.iam.schemas import TenantCreate
+from bormosklad.modules.iam.service import create_tenant
+from tests.conftest import APP_DATABASE_URL
+
+if TYPE_CHECKING:
+    from uuid import UUID
+
+    from psycopg import AsyncConnection
+    from psycopg_pool import AsyncConnectionPool
+
+
+@pytest.mark.contract
+@pytest.mark.integration
+async def test_remap12_full_contract_flow(
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    app = create_app()
+    pool = create_db_pool(APP_DATABASE_URL, min_size=1, max_size=4)
+    slug = f"remap-{uuid7().hex[:8]}"
+    tenant_id: UUID | None = None
+
+    async with pool:
+        app.state.db_pool = pool
+        tenant = await create_tenant(pool, TenantCreate(slug=slug, name="Remap Tenant"))
+        tenant_id = tenant.id
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Basic Auth -> /security/token
+            basic_b64 = base64.b64encode(f"admin@{slug}:secret".encode()).decode()
+            tok_r = await client.post(
+                "/api/remap/1.2/security/token",
+                headers={"Authorization": f"Basic {basic_b64}"},
+            )
+            assert tok_r.status_code == 200
+            token = tok_r.json()["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+
+            # 2. Create organization, store, counterparty, product (with syncId)
+            org = (
+                await client.post(
+                    "/api/remap/1.2/entity/organization",
+                    json={"name": "OOO Remap"},
+                    headers=headers,
+                )
+            ).json()
+            store = (
+                await client.post(
+                    "/api/remap/1.2/entity/store",
+                    json={"name": "Main Store"},
+                    headers=headers,
+                )
+            ).json()
+            agent = (
+                await client.post(
+                    "/api/remap/1.2/entity/counterparty",
+                    json={"name": "Buyer 1", "inn": "7700112233", "phone": "+79991112233"},
+                    headers=headers,
+                )
+            ).json()
+            prod_sync = str(uuid7())
+            prod = (
+                await client.post(
+                    "/api/remap/1.2/entity/product",
+                    json={
+                        "name": "Coffee Beans",
+                        "code": "CB-01",
+                        "buyPrice": {"value": 50_000},  # 500.00 RUB
+                        "syncId": prod_sync,
+                    },
+                    headers=headers,
+                )
+            ).json()
+            assert prod["buyPrice"]["value"] == 50_000
+
+            # syncId idempotency
+            prod_dup = (
+                await client.post(
+                    "/api/remap/1.2/entity/product",
+                    json={"name": "Ignored", "syncId": prod_sync},
+                    headers=headers,
+                )
+            ).json()
+            assert prod_dup["id"] == prod["id"]
+
+            # 3. PUT omitted vs explicit null
+            cp_upd = (
+                await client.put(
+                    f"/api/remap/1.2/entity/counterparty/{agent['id']}",
+                    json={"phone": None},
+                    headers=headers,
+                )
+            ).json()
+            assert cp_upd["phone"] is None
+            assert cp_upd["inn"] == "7700112233"
+
+            # 4. Bulk POST (2 items)
+            bulk_r = await client.post(
+                "/api/remap/1.2/entity/product",
+                json=[{"name": "Bulk A"}, {"name": "Bulk B"}],
+                headers=headers,
+            )
+            assert bulk_r.status_code == 200
+            assert len(bulk_r.json()) == 2
+
+            # 5. Supply + Demand with expand & filter
+            sup_r = await client.post(
+                "/api/remap/1.2/entity/supply",
+                json={
+                    "name": "SUP-R1",
+                    "moment": "2026-05-01 10:00:00",
+                    "applicable": True,
+                    "organization": {"meta": org["meta"]},
+                    "agent": {"meta": agent["meta"]},
+                    "store": {"meta": store["meta"]},
+                    "positions": [
+                        {
+                            "quantity": "10",
+                            "price": 50_000,
+                            "assortment": {"meta": prod["meta"]},
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+            assert sup_r.status_code == 200
+            assert "X-RateLimit-Remaining" in sup_r.headers
+
+            dem_r = await client.post(
+                "/api/remap/1.2/entity/demand",
+                json={
+                    "name": "DEM-R1",
+                    "moment": "2026-05-01 12:00:00",
+                    "applicable": True,
+                    "organization": {"meta": org["meta"]},
+                    "agent": {"meta": agent["meta"]},
+                    "store": {"meta": store["meta"]},
+                    "positions": [
+                        {
+                            "quantity": "3",
+                            "price": 90_000,
+                            "assortment": {"meta": prod["meta"]},
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+            assert dem_r.status_code == 200
+            assert dem_r.json()["positions"]["rows"][0]["cost"] == 150_000  # 3 * 500 RUB
+
+            # Filter + expand
+            list_dem = await client.get(
+                "/api/remap/1.2/entity/demand",
+                params={"filter": "name=DEM-R1;applicable=true", "expand": "agent,store"},
+                headers=headers,
+            )
+            assert list_dem.status_code == 200
+            rows = list_dem.json()["rows"]
+            assert len(rows) == 1
+            assert rows[0]["agent"]["name"] == "Buyer 1"
+            assert rows[0]["store"]["name"] == "Main Store"
+
+            # fields=stock
+            list_prod = await client.get(
+                "/api/remap/1.2/entity/product",
+                params={"filter": "code~=CB", "fields": "stock"},
+                headers=headers,
+            )
+            assert list_prod.status_code == 200
+            assert list_prod.json()["rows"][0]["stock"] == "7.000000"
+
+            # 6. Cost masking when can_view_cost=False
+            restricted_token = issue_scoped_token(tenant_id=tenant.id, can_view_cost=False)
+            masked_r = await client.get(
+                "/api/remap/1.2/entity/demand",
+                params={"expand": "agent"},
+                headers={"Authorization": f"Bearer {restricted_token}"},
+            )
+            assert masked_r.status_code == 200
+            masked_row = masked_r.json()["rows"][0]
+            assert "cost" not in masked_row["positions"]["rows"][0]
+
+    async with admin_pool.connection() as conn, conn.transaction():
+        await conn.execute("DELETE FROM fifo_cost_layers WHERE tenant_id = %s", (tenant_id,))
+        await conn.execute("DELETE FROM stock_ledger WHERE tenant_id = %s", (tenant_id,))
+        await conn.execute("DELETE FROM stock_balances WHERE tenant_id = %s", (tenant_id,))
+        await conn.execute("DELETE FROM document_lines WHERE tenant_id = %s", (tenant_id,))
+        await conn.execute("DELETE FROM documents WHERE tenant_id = %s", (tenant_id,))
+        await conn.execute("DELETE FROM assortment WHERE tenant_id = %s", (tenant_id,))
+        await conn.execute("DELETE FROM counterparties WHERE tenant_id = %s", (tenant_id,))
+        await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant_id,))
+        await conn.execute("DELETE FROM warehouses WHERE tenant_id = %s", (tenant_id,))
+        await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant_id,))

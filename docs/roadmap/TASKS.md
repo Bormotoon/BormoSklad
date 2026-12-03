@@ -18,15 +18,15 @@
 
 ## Phase 1: Working MVP — Inventory, Trade & Remap 1.2 Core *(Months 2–4)*
 
-- [ ] **P1-01** Polymorphic catalog (`product`, `variant`, `service`, `bundle` up to 50 components with lock-after-first-op) + counterparties + warehouses.
-- [ ] **P1-02** Core document lifecycle (`docs`): `customerorder`, `purchaseorder`, `supply`, `demand`, `salesreturn`, `purchasereturn`, `move`, `enter`, `loss` with `applicable`, `revision`, `document_links`, `syncId` idempotency, and overhead allocation.
-- [ ] **P1-03** Three-plane reservation & intransit mechanics (`reserve_qty`, `intransit_qty`, `available_qty = stock + intransit - reserve`).
-- [ ] **P1-04** Native REST/OpenAPI 3.1 API (`/api/v2/`) with cursor pagination, UTC ISO-8601, `Idempotency-Key`.
-- [ ] **P1-05** MoySklad Remap 1.2 facade (`/api/remap/1.2/`): Basic/Bearer auth (`/security/token` + scoped keys), `meta` graph, `model_fields_set` PUT semantics, `syncId`, bulk up to 1000, rate-limit headers (`X-RateLimit-*`, `X-Lognex-*`).
-- [ ] **P1-06** Remap 1.2 Rust AST filter compiler (`bormosklad_core.parse_remap_filter` → SQLAlchemy Core with allowlist & `pg_trgm`) + `expand` DataLoader (depth ≤ 3, limit ≤ 100, `permitted: false`).
-- [ ] **P1-07** Document PDF printing via Typst in `bormosklad_core.printing` (UPD, TORG-12, Invoice, Picking List).
-- [ ] **P1-08** Remap 1.2 contract test suite using official MoySklad Python/TS SDKs with swapped `basePath`.
-- [ ] **P1-09** Base Web UI (`frontend/`: React + TS + Tailwind/shadcn + TanStack Table + `react-data-grid`).
+- [x] **P1-01** Polymorphic catalog (`product`, `variant`, `service`, `bundle` up to 50 components with lock-after-first-op) + counterparties + warehouses.
+- [x] **P1-02** Core document lifecycle (`docs`): `customerorder`, `purchaseorder`, `supply`, `demand`, `salesreturn`, `purchasereturn`, `move`, `enter`, `loss` with `applicable`, `revision`, `document_links`, `syncId` idempotency, and overhead allocation.
+- [x] **P1-03** Three-plane reservation & intransit mechanics (`reserve_qty`, `intransit_qty`, `available_qty = stock + intransit - reserve`).
+- [x] **P1-04** Native REST/OpenAPI 3.1 API (`/api/v2/`) with cursor pagination, UTC ISO-8601, `Idempotency-Key`.
+- [x] **P1-05** MoySklad Remap 1.2 facade (`/api/remap/1.2/`): Basic/Bearer auth (`/security/token` + scoped keys), `meta` graph, `model_fields_set` PUT semantics, `syncId`, bulk up to 1000, rate-limit headers (`X-RateLimit-*`, `X-Lognex-*`).
+- [x] **P1-06** Remap 1.2 Rust AST filter compiler (`bormosklad_core.parse_remap_filter` → SQLAlchemy Core with allowlist & `pg_trgm`) + `expand` DataLoader (depth ≤ 3, limit ≤ 100, `permitted: false`).
+- [x] **P1-07** Document PDF printing via Typst in `bormosklad_core.printing` (UPD, TORG-12, Invoice, Picking List).
+- [x] **P1-08** Remap 1.2 contract test suite using official MoySklad Python/TS SDKs with swapped `basePath`.
+- [x] **P1-09** Base Web UI (`frontend/`: React + TS + Tailwind/shadcn + TanStack Table + `react-data-grid`).
 
 ## Phase 2: Finance, RBAC, Marketplaces, Reports & MCP *(Months 5–7)*
 
