@@ -84,14 +84,18 @@ async def mcp_rpc(
             raise PermissionDeniedError(f"Missing required scope: {required_scope}")
         if auth.actor_id is not None and tool_name == "get_stock_balances":
             wh_arg = args.get("warehouse_id")
-            if wh_arg is not None:
-                async with tenant_tx(pool, auth.tenant_id) as conn:
-                    await check_employee_abac(
-                        conn,
-                        tenant_id=auth.tenant_id,
-                        employee_id=auth.actor_id,
-                        warehouse_id=UUID(str(wh_arg)),
-                    )
+            async with tenant_tx(pool, auth.tenant_id) as conn:
+                emp = await check_employee_abac(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    employee_id=auth.actor_id,
+                    warehouse_id=UUID(str(wh_arg)) if wh_arg is not None else None,
+                )
+            if wh_arg is None and emp.allowed_warehouse_ids:
+                args = {
+                    **args,
+                    "_allowed_warehouse_ids": [str(w) for w in emp.allowed_warehouse_ids],
+                }
         try:
             if tool_name == "create_draft_document":
                 doc_type: DocType = args["doc_type"]

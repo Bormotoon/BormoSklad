@@ -15,8 +15,12 @@ from bormosklad.api.remap12.serializers import (
     minor_to_kopeks,
     remap_json_response,
 )
-from bormosklad.modules.finance.service import list_counterparty_balances
+from bormosklad.api.v2.deps import has_scope
+from bormosklad.core.db import tenant_tx
+from bormosklad.core.errors import PermissionDeniedError
+from bormosklad.modules.iam.rbac import check_employee_abac
 from bormosklad.modules.reporting.service import (
+    get_counterparty_settlements_report,
     get_profitability_report,
     get_stock_report,
     get_turnover_report,
@@ -49,14 +53,41 @@ def parse_range(
 _parse_range = parse_range
 
 
+def _require_reporting_scope(auth: AuthContext) -> None:
+    if not has_scope(auth, "reporting:read"):
+        raise PermissionDeniedError("Missing required scope: reporting:read")
+
+
+async def _get_allowed_warehouses(
+    pool: object, auth: AuthContext, warehouse_id: UUID | None = None
+) -> list[UUID] | None:
+    if auth.actor_id is None:
+        return None
+    from typing import Any, cast
+
+    async with tenant_tx(cast("Any", pool), auth.tenant_id) as conn:
+        emp = await check_employee_abac(
+            conn,
+            tenant_id=auth.tenant_id,
+            employee_id=auth.actor_id,
+            warehouse_id=warehouse_id,
+        )
+        return emp.allowed_warehouse_ids or None
+
+
 @reports_router.get("/stock/all")
 async def report_stock_all(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> Response:
+    _require_reporting_scope(auth)
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
+    allowed_wh = await _get_allowed_warehouses(pool, auth)
     rows = await get_stock_report(pool, auth.tenant_id, can_view_cost=auth.can_view_cost)
+    if allowed_wh is not None:
+        allowed_set = set(allowed_wh)
+        rows = [r for r in rows if r.warehouse_id in allowed_set]
     out = [
         {
             "assortmentId": str(r.assortment_id),
@@ -86,11 +117,16 @@ async def report_stock_bystore(
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
     store_id: Annotated[UUID | None, Query()] = None,
 ) -> Response:
+    _require_reporting_scope(auth)
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
+    allowed_wh = await _get_allowed_warehouses(pool, auth, warehouse_id=store_id)
     rows = await get_stock_report(
         pool, auth.tenant_id, warehouse_id=store_id, can_view_cost=auth.can_view_cost
     )
+    if allowed_wh is not None:
+        allowed_set = set(allowed_wh)
+        rows = [r for r in rows if r.warehouse_id in allowed_set]
     out = [
         {
             "storeId": str(r.warehouse_id),
@@ -122,14 +158,21 @@ async def report_turnover_all(
     moment_from: Annotated[str | None, Query(alias="momentFrom")] = None,
     moment_to: Annotated[str | None, Query(alias="momentTo")] = None,
 ) -> Response:
+    _require_reporting_scope(auth)
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
+    allowed_wh = await _get_allowed_warehouses(pool, auth)
     from bormosklad.api.remap12.router import get_tenant_tz
 
     tz_name = await get_tenant_tz(pool, auth.tenant_id)
     dt_from, dt_to = _parse_range(moment_from, moment_to, tz_name=tz_name)
     rows = await get_turnover_report(
-        pool, auth.tenant_id, dt_from, dt_to, can_view_cost=auth.can_view_cost
+        pool,
+        auth.tenant_id,
+        dt_from,
+        dt_to,
+        allowed_warehouse_ids=allowed_wh,
+        can_view_cost=auth.can_view_cost,
     )
     out = [
         {
@@ -151,6 +194,7 @@ async def report_profit(
     moment_from: Annotated[str | None, Query(alias="momentFrom")] = None,
     moment_to: Annotated[str | None, Query(alias="momentTo")] = None,
 ) -> Response:
+    _require_reporting_scope(auth)
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     from bormosklad.api.remap12.router import get_tenant_tz
@@ -200,17 +244,23 @@ async def report_counterparty_settlements(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> Response:
+    _require_reporting_scope(auth)
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
-    bals = await list_counterparty_balances(pool, auth.tenant_id)
+    rows = await get_counterparty_settlements_report(pool, auth.tenant_id)
     return remap_json_response(
         {
             "rows": [
                 {
-                    "counterpartyId": str(b.counterparty_id),
-                    "balance": minor_to_kopeks(b.balance_minor),
+                    "counterpartyId": str(r.counterparty_id),
+                    "counterpartyName": r.counterparty_name,
+                    "demandsSum": minor_to_kopeks(r.demands_minor),
+                    "suppliesSum": minor_to_kopeks(r.supplies_minor),
+                    "incomingPaymentsSum": minor_to_kopeks(r.payments_in_minor),
+                    "outgoingPaymentsSum": minor_to_kopeks(r.payments_out_minor),
+                    "balance": minor_to_kopeks(r.balance_minor),
                 }
-                for b in bals
+                for r in rows
             ]
         },
         headers=rl_headers,

@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
-from bormosklad.api.v2.deps import AuthDep, DbPoolDep, require_scope
+from bormosklad.api.v2.deps import AuthDep, DbPoolDep, require_scope, strip_v2_cost_fields
 from bormosklad.core.config import get_settings
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.money import MinorMoney, Qty
@@ -32,6 +32,7 @@ from bormosklad.modules.retail.service import (
     record_fiscal_receipt,
     record_fiscal_receipt_in_tx,
     require_open_shift,
+    require_open_shift_context,
 )
 from bormosklad.services.posting import create_document_in_tx
 
@@ -162,7 +163,15 @@ async def pos_retail_demand(
                 employee_id=auth.actor_id,
                 warehouse_id=payload.warehouse_id,
             )
-    await require_open_shift(pool, auth.tenant_id, payload.retail_shift_id)
+    shift_ctx = await require_open_shift_context(pool, auth.tenant_id, payload.retail_shift_id)
+    if (
+        payload.warehouse_id != shift_ctx.warehouse_id
+        or payload.organization_id != shift_ctx.organization_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="POS sale warehouse/organization does not match retail store of shift",
+        )
     online_client, local_client = marking_clients
     marking_results: list[dict[str, Any]] = []
     doc_lines: list[DocumentLineCreate] = []
@@ -189,6 +198,30 @@ async def pos_retail_demand(
         )
 
     async with tenant_tx(pool, auth.tenant_id) as conn:
+        if not shift_ctx.allow_negative_stock and doc_lines:
+            req_qty_by_sku: dict[UUID, Decimal] = {}
+            for dl in doc_lines:
+                req_qty_by_sku[dl.assortment_id] = (
+                    req_qty_by_sku.get(dl.assortment_id, Decimal("0")) + dl.quantity
+                )
+            sorted_skus = sorted(req_qty_by_sku.keys())
+            cur = await conn.execute(
+                """
+                SELECT assortment_id, available_qty
+                FROM stock_balances
+                WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = ANY(%s)
+                ORDER BY assortment_id ASC
+                FOR UPDATE
+                """,
+                (auth.tenant_id, payload.warehouse_id, sorted_skus),
+            )
+            avail_map = {r[0]: Decimal(r[1]) for r in await cur.fetchall()}
+            for sku_id, needed in req_qty_by_sku.items():
+                if avail_map.get(sku_id, Decimal("0")) < needed:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Insufficient stock for assortment {sku_id} in retail store",
+                    )
         doc = await create_document_in_tx(
             conn,
             auth.tenant_id,
@@ -211,8 +244,11 @@ async def pos_retail_demand(
             total_minor=doc.sum_minor,
             marking_check_result={"checks": marking_results},
         )
+    doc_dict = doc.model_dump(mode="json")
+    if not auth.can_view_cost:
+        doc_dict = strip_v2_cost_fields(doc_dict)
     return {
-        "document": doc.model_dump(mode="json"),
+        "document": doc_dict,
         "fiscal_receipt": receipt.model_dump(mode="json"),
     }
 
@@ -234,7 +270,15 @@ async def pos_retail_return(
                 employee_id=auth.actor_id,
                 warehouse_id=payload.warehouse_id,
             )
-    await require_open_shift(pool, auth.tenant_id, payload.retail_shift_id)
+    shift_ctx = await require_open_shift_context(pool, auth.tenant_id, payload.retail_shift_id)
+    if (
+        payload.warehouse_id != shift_ctx.warehouse_id
+        or payload.organization_id != shift_ctx.organization_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="POS return warehouse/organization does not match retail store of shift",
+        )
     doc_lines = [
         DocumentLineCreate(
             assortment_id=ln.assortment_id,
@@ -245,6 +289,30 @@ async def pos_retail_return(
         for ln in payload.lines
     ]
     async with tenant_tx(pool, auth.tenant_id) as conn:
+        if not shift_ctx.allow_negative_stock and doc_lines:
+            req_qty_by_sku: dict[UUID, Decimal] = {}
+            for dl in doc_lines:
+                req_qty_by_sku[dl.assortment_id] = (
+                    req_qty_by_sku.get(dl.assortment_id, Decimal("0")) + dl.quantity
+                )
+            sorted_skus = sorted(req_qty_by_sku.keys())
+            cur = await conn.execute(
+                """
+                SELECT assortment_id, available_qty
+                FROM stock_balances
+                WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = ANY(%s)
+                ORDER BY assortment_id ASC
+                FOR UPDATE
+                """,
+                (auth.tenant_id, payload.warehouse_id, sorted_skus),
+            )
+            avail_map = {r[0]: Decimal(r[1]) for r in await cur.fetchall()}
+            for sku_id, needed in req_qty_by_sku.items():
+                if avail_map.get(sku_id, Decimal("0")) < needed:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Insufficient stock for assortment {sku_id} in retail store",
+                    )
         doc = await create_document_in_tx(
             conn,
             auth.tenant_id,
@@ -266,8 +334,11 @@ async def pos_retail_return(
             receipt_type="RETURN",
             total_minor=doc.sum_minor,
         )
+    doc_dict = doc.model_dump(mode="json")
+    if not auth.can_view_cost:
+        doc_dict = strip_v2_cost_fields(doc_dict)
     return {
-        "document": doc.model_dump(mode="json"),
+        "document": doc_dict,
         "fiscal_receipt": receipt.model_dump(mode="json"),
     }
 

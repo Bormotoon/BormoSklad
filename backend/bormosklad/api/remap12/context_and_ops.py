@@ -10,10 +10,23 @@ from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from bormosklad.api.auth import AuthContext
-from bormosklad.api.remap12.router import check_rate_limit, get_remap_auth, remap_error_response
+from bormosklad.api.remap12.router import (
+    DOC_TYPES,
+    check_rate_limit,
+    get_remap_auth,
+    remap_error_response,
+)
+from bormosklad.api.v2.deps import has_scope
 from bormosklad.core.db import tenant_tx
+from bormosklad.core.errors import BormoSkladError, PermissionDeniedError
+from bormosklad.modules.docs import repository as docs_repo
 from bormosklad.modules.iam import repository as iam_repo
-from bormosklad.modules.iam.rbac import get_async_task, list_audit_events, record_audit_event
+from bormosklad.modules.iam.rbac import (
+    check_employee_abac,
+    get_async_task,
+    list_audit_events,
+    record_audit_event,
+)
 from bormosklad.modules.integrations.webhooks import WebhookCreate, create_webhook, list_webhooks
 from bormosklad.services.posting import delete_document_in_tx
 
@@ -27,9 +40,26 @@ async def remap_trash_entity(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> Response:
+    req_scope = f"{'docs' if entity_type in DOC_TYPES else 'catalog'}:delete"
+    if not has_scope(auth, req_scope):
+        raise PermissionDeniedError(f"Missing required scope: {req_scope}")
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     async with tenant_tx(pool, auth.tenant_id) as conn:
+        tenant = await iam_repo.get_tenant_by_id(conn, auth.tenant_id)
+        if tenant is not None and not tenant.trash_enabled:
+            raise BormoSkladError("Trash is disabled for this tenant", code=1051)
+        if auth.actor_id is not None:
+            existing = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
+            if existing is not None:
+                await check_employee_abac(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    employee_id=auth.actor_id,
+                    warehouse_id=existing.warehouse_id,
+                    entity_department_id=existing.department_id,
+                    shared=existing.shared,
+                )
         ok = await delete_document_in_tx(conn, auth.tenant_id, entity_id)
         if not ok:
             return remap_error_response(
@@ -55,12 +85,15 @@ async def remap_restore_entity(
 ) -> Response:
     from bormosklad.modules.iam.rbac import enforce_closed_period
 
+    req_scope = f"{'docs' if entity_type in DOC_TYPES else 'catalog'}:write"
+    if not has_scope(auth, req_scope):
+        raise PermissionDeniedError(f"Missing required scope: {req_scope}")
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     async with tenant_tx(pool, auth.tenant_id) as conn:
         doc_cur = await conn.execute(
             """
-            SELECT doc_type, moment
+            SELECT doc_type, moment, warehouse_id, department_id, shared
             FROM documents
             WHERE tenant_id = %s AND id = %s AND deleted_at IS NOT NULL
             """,
@@ -70,6 +103,15 @@ async def remap_restore_entity(
         if doc_row is None:
             return remap_error_response(
                 status.HTTP_404_NOT_FOUND, "Not found in trash", code=1021, headers=rl_headers
+            )
+        if auth.actor_id is not None:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=doc_row[2],
+                entity_department_id=doc_row[3],
+                shared=bool(doc_row[4]),
             )
         await enforce_closed_period(conn, auth.tenant_id, str(doc_row[0]), doc_row[1])
         await conn.execute(

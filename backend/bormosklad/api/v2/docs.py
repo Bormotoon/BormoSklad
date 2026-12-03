@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 from typing import Annotated
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
@@ -18,11 +19,26 @@ from bormosklad.api.v2.deps import (
     require_scope,
 )
 from bormosklad.core.db import fetch_all_sa, tenant_tx
-from bormosklad.modules.docs.schemas import DocumentCreate, DocumentRead, DocumentUpdate
-from bormosklad.modules.docs.service import get_document
+from bormosklad.modules.docs import repository as docs_repo
+from bormosklad.modules.docs.scenarios import ScenarioCreate, ScenarioRead, create_scenario
+from bormosklad.modules.docs.schemas import (
+    DocumentCreate,
+    DocumentRead,
+    DocumentStateCreate,
+    DocumentStateRead,
+    DocumentUpdate,
+)
+from bormosklad.modules.docs.service import (
+    create_document_state,
+    get_document,
+    list_document_states,
+)
 from bormosklad.modules.docs.tables import documents_table
 from bormosklad.modules.iam.rbac import check_employee_abac
-from bormosklad.modules.printing.service import render_document_pdf_bytes
+from bormosklad.modules.printing.service import (
+    enrich_document_for_print,
+    render_document_pdf_bytes,
+)
 from bormosklad.services.posting import create_document, delete_document, update_document
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -47,7 +63,7 @@ async def api_create_document(
     payload: DocumentCreate,
     pool: DbPoolDep,
     auth: AuthDep,
-    idempotency_key: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> DocumentRead | JSONResponse:
     if auth.actor_id is not None:
         async with tenant_tx(pool, auth.tenant_id) as conn:
@@ -59,8 +75,21 @@ async def api_create_document(
                 entity_department_id=payload.department_id,
                 shared=payload.shared,
             )
-    if payload.sync_id is None and idempotency_key is not None:
-        payload = payload.model_copy(update={"sync_id": idempotency_key})
+            if payload.target_wh_id is not None and payload.target_wh_id != payload.warehouse_id:
+                await check_employee_abac(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    employee_id=auth.actor_id,
+                    warehouse_id=payload.target_wh_id,
+                    entity_department_id=payload.department_id,
+                    shared=payload.shared,
+                )
+    if payload.sync_id is None and idempotency_key:
+        try:
+            idem_uuid = UUID(idempotency_key)
+        except ValueError:
+            idem_uuid = uuid5(NAMESPACE_URL, f"idempotency:{auth.tenant_id}:{idempotency_key}")
+        payload = payload.model_copy(update={"sync_id": idem_uuid})
     doc = await create_document(pool, auth.tenant_id, payload)
     return mask_v2_payload(
         doc, can_view_cost=auth.can_view_cost, status_code=status.HTTP_201_CREATED
@@ -184,6 +213,15 @@ async def api_update_document(
                     entity_department_id=existing.department_id,
                     shared=existing.shared,
                 )
+            if payload.target_wh_id is not None and payload.target_wh_id != existing.target_wh_id:
+                await check_employee_abac(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    employee_id=auth.actor_id,
+                    warehouse_id=payload.target_wh_id,
+                    entity_department_id=existing.department_id,
+                    shared=existing.shared,
+                )
     doc = await update_document(pool, auth.tenant_id, document_id, payload)
     if doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
@@ -231,8 +269,8 @@ async def api_print_document(
     doc = await get_document(pool, auth.tenant_id, document_id)
     if doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
-    if auth.actor_id is not None:
-        async with tenant_tx(pool, auth.tenant_id) as conn:
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        if auth.actor_id is not None:
             await check_employee_abac(
                 conn,
                 tenant_id=auth.tenant_id,
@@ -241,9 +279,12 @@ async def api_print_document(
                 entity_department_id=doc.department_id,
                 shared=doc.shared,
             )
+        enriched_doc = await enrich_document_for_print(
+            conn, auth.tenant_id, doc.model_dump(mode="json")
+        )
     pdf_bytes = render_document_pdf_bytes(
         template,
-        doc.model_dump(mode="json"),
+        enriched_doc,
         can_view_cost=auth.can_view_cost,
     )
     safe_name = sanitize_filename(f"{template}-{doc.doc_number}.pdf")
@@ -252,3 +293,113 @@ async def api_print_document(
         media_type="application/pdf",
         headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
     )
+
+
+@router.post(
+    "/states",
+    response_model=DocumentStateRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("docs:write"))],
+)
+async def api_create_document_state(
+    payload: DocumentStateCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> DocumentStateRead:
+    return await create_document_state(pool, auth.tenant_id, payload)
+
+
+@router.get(
+    "/states",
+    response_model=list[DocumentStateRead],
+    dependencies=[Depends(require_scope("docs:read"))],
+)
+async def api_list_document_states(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    doc_type: Annotated[str | None, Query()] = None,
+) -> list[DocumentStateRead]:
+    return await list_document_states(pool, auth.tenant_id, doc_type=doc_type)
+
+
+@router.post(
+    "/scenarios",
+    response_model=ScenarioRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("docs:write"))],
+)
+async def api_create_scenario(
+    payload: ScenarioCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> ScenarioRead:
+    return await create_scenario(pool, auth.tenant_id, payload)
+
+
+@router.post(
+    "/{document_id}/trash",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_scope("docs:delete"))],
+)
+async def api_trash_document(
+    document_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> None:
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        existing = await docs_repo.get_document_by_id(conn, auth.tenant_id, document_id)
+        if existing is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        if auth.actor_id is not None:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=existing.warehouse_id,
+                entity_department_id=existing.department_id,
+                shared=existing.shared,
+            )
+        ok = await docs_repo.soft_delete_document(conn, auth.tenant_id, document_id)
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+
+
+@router.post(
+    "/{document_id}/restore",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_scope("docs:write"))],
+)
+async def api_restore_document(
+    document_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> None:
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        cur = await conn.execute(
+            """
+            SELECT warehouse_id, department_id, shared
+            FROM documents
+            WHERE tenant_id = %s AND id = %s AND deleted_at IS NOT NULL
+            """,
+            (auth.tenant_id, document_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+        if auth.actor_id is not None:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=row[0],
+                entity_department_id=row[1],
+                shared=bool(row[2]),
+            )
+        await conn.execute(
+            """
+            UPDATE documents
+            SET deleted_at = NULL, applicable = FALSE, updated_at = %s
+            WHERE tenant_id = %s AND id = %s AND deleted_at IS NOT NULL
+            """,
+            (datetime.now(UTC), auth.tenant_id, document_id),
+        )

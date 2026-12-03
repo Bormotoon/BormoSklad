@@ -21,7 +21,7 @@ export interface AssortmentItem {
   name: string;
   code: string | null;
   article: string | null;
-  buy_price_minor: number;
+  buy_price_minor?: number | null;
   archived: boolean;
 }
 
@@ -32,7 +32,7 @@ export interface StockBalance {
   reserve_qty: string;
   intransit_qty: string;
   available_qty: string;
-  total_cost_minor: number;
+  total_cost_minor?: number | null;
 }
 
 export interface DocumentLine {
@@ -42,7 +42,7 @@ export interface DocumentLine {
   price_minor: number;
   discount_bps: number;
   vat_rate: number;
-  computed_cost_minor?: number;
+  computed_cost_minor?: number | null;
 }
 
 export interface DocumentRecord {
@@ -57,12 +57,17 @@ export interface DocumentRecord {
   positions: DocumentLine[];
 }
 
-export function formatMinorMoney(minor: number): string {
-  const whole = Math.trunc(minor / 10_000);
-  const frac = Math.abs(Math.trunc((minor % 10_000) / 100))
+export function formatMinorMoney(minor: number | null | undefined): string {
+  if (minor === null || minor === undefined || Number.isNaN(minor)) {
+    return "—";
+  }
+  const sign = minor < 0 ? "-" : "";
+  const abs = Math.abs(minor);
+  const whole = Math.trunc(abs / 10_000);
+  const frac = Math.trunc((abs % 10_000) / 100)
     .toString()
     .padStart(2, "0");
-  return `${whole.toLocaleString("ru-RU")}.${frac} ₽`;
+  return `${sign}${whole.toLocaleString("ru-RU")}.${frac} ₽`;
 }
 
 export class ApiClient {
@@ -88,13 +93,16 @@ export class ApiClient {
     return (await res.json()) as T;
   }
 
-  static async issueToken(tenantId: string): Promise<string> {
+  static async issueToken(tenantId: string, login: string, password: string): Promise<string> {
     const res = await fetch("/api/v2/iam/tokens", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tenant_id: tenantId, can_view_cost: true }),
+      body: JSON.stringify({ tenant_id: tenantId, login, password }),
     });
-    if (!res.ok) throw new Error(`Auth failed: ${res.status}`);
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Ошибка входа (${res.status}): ${errText}`);
+    }
     const data = (await res.json()) as { access_token: string };
     return data.access_token;
   }
@@ -139,7 +147,38 @@ export class ApiClient {
     });
   }
 
-  printUrl(documentId: string, template = "upd"): string {
-    return `/api/v2/documents/${documentId}/print?template=${template}`;
+  async openPrintPdf(documentId: string, template = "upd"): Promise<void> {
+    const res = await fetch(`/api/v2/documents/${documentId}/print?template=${template}`, {
+      headers: { Authorization: `Bearer ${this.token}` },
+    });
+    if (!res.ok) {
+      throw new Error(`Ошибка печати PDF: ${res.status}`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+
+  async generateThermalLabel(payload: {
+    lang: "zpl" | "tspl";
+    title: string;
+    barcode_data: string;
+    price_text: string;
+    dpi: 203 | 300;
+    width_mm: number;
+    height_mm: number;
+  }): Promise<string> {
+    const res = await fetch("/api/v2/integrations/printing/labels", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${this.token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      throw new Error(`Label generation failed: ${res.status}`);
+    }
+    return res.text();
   }
 }

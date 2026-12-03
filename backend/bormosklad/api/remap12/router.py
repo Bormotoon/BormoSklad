@@ -78,6 +78,7 @@ from bormosklad.modules.catalog.tables import (
     organizations_table,
     warehouses_table,
 )
+from bormosklad.modules.docs import repository as docs_repo
 from bormosklad.modules.docs.schemas import (
     DocType,
     DocumentCreate,
@@ -89,7 +90,10 @@ from bormosklad.modules.docs.tables import documents_table
 from bormosklad.modules.iam import repository as iam_repo
 from bormosklad.modules.iam.rbac import authenticate_employee_by_login, check_employee_abac
 from bormosklad.modules.integrations.webhooks import enqueue_webhook_deliveries
-from bormosklad.modules.printing.service import render_document_pdf_bytes
+from bormosklad.modules.printing.service import (
+    enrich_document_for_print,
+    render_document_pdf_bytes,
+)
 from bormosklad.services.posting import (
     create_document_in_tx,
     delete_document_in_tx,
@@ -214,6 +218,17 @@ class RateLimitExceededError(Exception):
     def __init__(self, headers: dict[str, str]) -> None:
         super().__init__("Rate limit exceeded")
         self.headers = headers
+
+
+def _register_subrouters_early() -> None:
+    from bormosklad.api.remap12.context_and_ops import ops_router
+    from bormosklad.api.remap12.reports import reports_router
+
+    remap12_router.include_router(reports_router)
+    remap12_router.include_router(ops_router)
+
+
+_register_subrouters_early()
 
 
 @remap12_router.post("/security/token")
@@ -1260,7 +1275,7 @@ async def remap_update_entity(
 
         async with tenant_tx(pool, auth.tenant_id) as conn:
             if auth.actor_id is not None:
-                existing_doc = await get_document(pool, auth.tenant_id, entity_id)
+                existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
                 if existing_doc is None:
                     return remap_error_response(
                         status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
@@ -1335,7 +1350,7 @@ async def remap_delete_entity(
     if entity_type in DOC_TYPES:
         async with tenant_tx(pool, auth.tenant_id) as conn:
             if auth.actor_id is not None:
-                existing_doc = await get_document(pool, auth.tenant_id, entity_id)
+                existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
                 if existing_doc is None:
                     return remap_error_response(
                         status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
@@ -1391,8 +1406,8 @@ async def remap_export_document(
         return remap_error_response(
             status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
         )
-    if auth.actor_id is not None:
-        async with tenant_tx(pool, auth.tenant_id) as conn:
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        if auth.actor_id is not None:
             await check_employee_abac(
                 conn,
                 tenant_id=auth.tenant_id,
@@ -1401,9 +1416,12 @@ async def remap_export_document(
                 entity_department_id=doc.department_id,
                 shared=doc.shared,
             )
+        enriched_doc = await enrich_document_for_print(
+            conn, auth.tenant_id, doc.model_dump(mode="json")
+        )
     pdf_bytes = render_document_pdf_bytes(
         embeddedtemplate,
-        doc.model_dump(mode="json"),
+        enriched_doc,
         can_view_cost=auth.can_view_cost,
     )
     safe_template = re.sub(r"[^a-zA-Z0-9._-]", "_", embeddedtemplate)
@@ -1417,12 +1435,75 @@ async def remap_export_document(
     )
 
 
-def _register_subrouters() -> None:
-    from bormosklad.api.remap12.context_and_ops import ops_router
-    from bormosklad.api.remap12.reports import reports_router
-
-    remap12_router.include_router(reports_router)
-    remap12_router.include_router(ops_router)
-
-
-_register_subrouters()
+@remap12_router.post("/entity/{entity_type}/delete")
+async def remap_bulk_delete_entities(
+    entity_type: str,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    x_lognex_webhook_disable: Annotated[
+        str | None, Header(alias="X-Lognex-WebHook-Disable")
+    ] = None,
+) -> Response:
+    _require_remap_scope(auth, entity_type, "delete")
+    rl_headers = check_rate_limit(auth)
+    disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
+    if entity_type not in DOC_TYPES:
+        return remap_error_response(
+            status.HTTP_404_NOT_FOUND,
+            f"Unsupported bulk delete for {entity_type}",
+            code=1001,
+            headers=rl_headers,
+        )
+    payload: Any = orjson.loads(await request.body())
+    if not isinstance(payload, list):
+        return remap_error_response(
+            status.HTTP_400_BAD_REQUEST, "Expected JSON array", code=1005, headers=rl_headers
+        )
+    items_list = cast("list[dict[str, Any]]", payload)
+    if len(items_list) > MAX_BULK_ITEMS:
+        return remap_error_response(
+            status.HTTP_400_BAD_REQUEST,
+            f"Bulk array exceeds maximum of {MAX_BULK_ITEMS} items",
+            code=1071,
+            headers=rl_headers,
+        )
+    pool = request.app.state.db_pool
+    out: list[dict[str, Any]] = []
+    for item in items_list:
+        try:
+            eid = ref_to_uuid(RemapRef.model_validate(item))
+            if eid is None:
+                raise BormoSkladError("Missing meta.href UUID", code=1033)
+            async with tenant_tx(pool, auth.tenant_id) as conn:
+                if auth.actor_id is not None:
+                    existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, eid)
+                    if existing_doc is None:
+                        out.append({"errors": [{"error": "Not found", "code": 1021}]})
+                        continue
+                    await check_employee_abac(
+                        conn,
+                        tenant_id=auth.tenant_id,
+                        employee_id=auth.actor_id,
+                        warehouse_id=existing_doc.warehouse_id,
+                        entity_department_id=existing_doc.department_id,
+                        shared=existing_doc.shared,
+                    )
+                ok = await delete_document_in_tx(conn, auth.tenant_id, eid)
+                if not ok:
+                    out.append({"errors": [{"error": "Not found", "code": 1021}]})
+                    continue
+                await enqueue_webhook_deliveries(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    entity_type=entity_type,
+                    entity_id=eid,
+                    action="DELETE",
+                    payload={"id": str(eid)},
+                    disable_webhooks=disable_webhooks,
+                )
+            out.append({"info": f"Entity {eid} deleted"})
+        except BormoSkladError as exc:
+            out.append({"errors": [{"error": exc.message, "code": exc.code}]})
+        except Exception:
+            out.append({"errors": [{"error": "Invalid delete item", "code": 1000}]})
+    return remap_json_response(out, headers=rl_headers)

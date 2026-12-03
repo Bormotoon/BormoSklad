@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Tag } from "lucide-react";
+import type { ApiClient } from "../api/client";
 
-export function LabelEditor() {
+export function LabelEditor({ client }: { client: ApiClient }) {
   const [title, setTitle] = useState("Кофе зерновой 1кг");
   const [barcode, setBarcode] = useState("010460000000000121abc");
   const [price, setPrice] = useState("1 250.00 ₽");
@@ -9,11 +10,30 @@ export function LabelEditor() {
   const [dpi, setDpi] = useState<203 | 300>(203);
   const [widthMm, setWidthMm] = useState(58);
   const [heightMm, setHeightMm] = useState(40);
+  const [commands, setCommands] = useState("");
 
-  const previewCommands =
-    lang === "zpl"
-      ? `^XA\n^CI28\n^PW${widthMm * (dpi === 300 ? 12 : 8)}\n^LL${heightMm * (dpi === 300 ? 12 : 8)}\n^FO32,32^A0N,28,28^FD${title}^FS\n^FO32,80^BXN,4,200,0,0,1,_^FH_^FD_1${barcode}^FS\n^FO32,224^A0N,36,36^FD${price}^FS\n^XZ`
-      : `SIZE ${widthMm} mm,${heightMm} mm\nGAP 2 mm,0 mm\nCLS\nTEXT 32,32,"3",0,1,1,"${title}"\nDMATRIX 32,80,120,120,"~1${barcode}"\nTEXT 32,224,"3",0,1,1,"${price}"\nPRINT 1,1`;
+  useEffect(() => {
+    let active = true;
+    void client
+      .generateThermalLabel({
+        lang,
+        title,
+        barcode_data: barcode,
+        price_text: price,
+        dpi,
+        width_mm: widthMm,
+        height_mm: heightMm,
+      })
+      .then((out) => {
+        if (active) setCommands(out);
+      })
+      .catch(() => {
+        if (active) setCommands("Ошибка генерации этикетки на сервере");
+      });
+    return () => {
+      active = false;
+    };
+  }, [client, lang, title, barcode, price, dpi, widthMm, heightMm]);
 
   return (
     <div className="grid gap-6 md:grid-cols-2">
@@ -99,11 +119,13 @@ export function LabelEditor() {
           }}
         >
           <div className="truncate text-xs font-semibold text-slate-900">{title}</div>
-          <div className="font-mono text-[10px] text-slate-600">[DataMatrix: {barcode.slice(0, 16)}…]</div>
+          <div className="font-mono text-[10px] text-slate-600">
+            [DataMatrix: {barcode.slice(0, 16)}…]
+          </div>
           <div className="text-sm font-bold text-slate-900">{price}</div>
         </div>
         <pre className="overflow-auto rounded-lg bg-slate-900 p-3 text-xs text-emerald-300">
-          {previewCommands}
+          {commands}
         </pre>
       </div>
     </div>

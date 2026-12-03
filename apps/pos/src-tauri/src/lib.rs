@@ -1,6 +1,9 @@
 //! `BormoSklad` Offline POS & TSD Core (Tauri v2 IPC, `SQLite` WAL schema, ESC/POS, Marking).
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Local catalog item cached in `SQLite` WAL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +195,195 @@ impl OfflineSyncQueue {
     }
 }
 
+/// Persistent `SQLite` WAL store matching `sqlite_wal.sql` for offline POS/TSD operation.
+pub struct SqliteWalStore {
+    conn: Connection,
+}
+
+impl SqliteWalStore {
+    /// Opens (or creates) a `SQLite` WAL database at `path` and initializes the schema.
+    ///
+    /// # Errors
+    /// Returns `rusqlite::Error` if opening or schema initialization fails.
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    /// Opens an in-memory `SQLite` database for unit tests.
+    ///
+    /// # Errors
+    /// Returns `rusqlite::Error` if schema initialization fails.
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch(include_str!("sqlite_wal.sql"))?;
+        conn.execute_batch(
+            "ALTER TABLE offline_receipts ADD COLUMN sync_state TEXT NOT NULL DEFAULT 'PENDING';",
+        )
+        .ok();
+        Ok(Self { conn })
+    }
+
+    /// Upserts a local catalog item into `SQLite`.
+    ///
+    /// # Errors
+    /// Returns `rusqlite::Error` on database failure.
+    pub fn upsert_catalog_item(&self, item: &LocalCatalogItem) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO local_catalog (assortment_id, name, barcode, price_minor, tracking_type, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))
+             ON CONFLICT(assortment_id) DO UPDATE SET
+               name = excluded.name,
+               barcode = excluded.barcode,
+               price_minor = excluded.price_minor,
+               tracking_type = excluded.tracking_type,
+               updated_at = excluded.updated_at",
+            params![
+                item.assortment_id,
+                item.name,
+                item.barcode,
+                item.price_minor,
+                item.tracking_type
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Looks up a cached item by barcode.
+    ///
+    /// # Errors
+    /// Returns `rusqlite::Error` on database failure.
+    pub fn scan_barcode(&self, barcode: &str) -> rusqlite::Result<Option<LocalCatalogItem>> {
+        self.conn
+            .query_row(
+                "SELECT assortment_id, name, barcode, price_minor, tracking_type
+                 FROM local_catalog WHERE barcode = ?1 LIMIT 1",
+                params![barcode],
+                |row| {
+                    Ok(LocalCatalogItem {
+                        assortment_id: row.get(0)?,
+                        name: row.get(1)?,
+                        barcode: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        price_minor: row.get(3)?,
+                        tracking_type: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Enqueues an offline receipt idempotently by `sync_id`. Returns `true` if inserted.
+    ///
+    /// # Errors
+    /// Returns `rusqlite::Error` on database failure.
+    pub fn enqueue_receipt(
+        &self,
+        receipt: &OfflineReceipt,
+        receipt_type: &str,
+        payload_json: &str,
+    ) -> rusqlite::Result<bool> {
+        let state = if receipt.synced { "SYNCED" } else { "PENDING" };
+        let synced_int: i64 = i64::from(receipt.synced);
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO offline_receipts
+             (sync_id, shift_id, receipt_type, payload_json, total_minor, synced, sync_state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))",
+            params![
+                receipt.sync_id,
+                receipt.shift_id,
+                receipt_type,
+                payload_json,
+                receipt.total_minor,
+                synced_int,
+                state
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Returns count of `PENDING` receipts.
+    ///
+    /// # Errors
+    /// Returns `rusqlite::Error` on database failure.
+    pub fn pending_count(&self) -> rusqlite::Result<usize> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM offline_receipts WHERE sync_state = 'PENDING'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(cnt).unwrap_or(0))
+    }
+
+    /// Claims all `PENDING` receipts by transitioning them to `SENDING`.
+    ///
+    /// # Errors
+    /// Returns `rusqlite::Error` on database failure.
+    pub fn claim_pending(&mut self) -> rusqlite::Result<Vec<OfflineReceipt>> {
+        let tx = self.conn.transaction()?;
+        let mut out = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT sync_id, shift_id, total_minor, synced
+                 FROM offline_receipts WHERE sync_state = 'PENDING' ORDER BY created_at, sync_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let synced_int: i64 = row.get(3)?;
+                Ok(OfflineReceipt {
+                    sync_id: row.get(0)?,
+                    shift_id: row.get(1)?,
+                    total_minor: row.get(2)?,
+                    synced: synced_int != 0,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        tx.execute(
+            "UPDATE offline_receipts SET sync_state = 'SENDING' WHERE sync_state = 'PENDING'",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Marks `SENDING` receipts as `SYNCED`.
+    ///
+    /// # Errors
+    /// Returns `rusqlite::Error` on database failure.
+    pub fn ack_synced(&mut self, sync_ids: &[String]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for sid in sync_ids {
+            tx.execute(
+                "UPDATE offline_receipts SET sync_state = 'SYNCED', synced = 1
+                 WHERE sync_id = ?1 AND sync_state = 'SENDING'",
+                params![sid],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Returns `SENDING` receipts back to `PENDING` on network failure.
+    ///
+    /// # Errors
+    /// Returns `rusqlite::Error` on database failure.
+    pub fn nack_failed(&mut self, sync_ids: &[String]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for sid in sync_ids {
+            tx.execute(
+                "UPDATE offline_receipts SET sync_state = 'PENDING'
+                 WHERE sync_id = ?1 AND sync_state = 'SENDING'",
+                params![sid],
+            )?;
+        }
+        tx.commit()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +470,50 @@ mod tests {
         queue.ack_synced(&["s-1".to_string()]);
         assert_eq!(queue.pending_count(), 0);
         assert!(queue.claim_pending().is_empty());
+    }
+
+    #[test]
+    fn sqlite_wal_store_persists_catalog_and_1000_receipts() {
+        let mut store = SqliteWalStore::open_in_memory().expect("sqlite wal opens");
+        store
+            .upsert_catalog_item(&LocalCatalogItem {
+                assortment_id: "sku-1".to_string(),
+                name: "Кофе".to_string(),
+                barcode: "4600000000012".to_string(),
+                price_minor: 150_0000,
+                tracking_type: "NONE".to_string(),
+            })
+            .expect("upsert catalog");
+        let found = store
+            .scan_barcode("4600000000012")
+            .expect("scan")
+            .expect("item exists");
+        assert_eq!(found.name, "Кофе");
+
+        for i in 0..1000 {
+            let r = OfflineReceipt {
+                sync_id: format!("wal-sync-{i:04}"),
+                shift_id: "shift-1".to_string(),
+                total_minor: 150_0000,
+                synced: false,
+            };
+            assert!(
+                store
+                    .enqueue_receipt(&r, "SELL", "{}")
+                    .expect("enqueue first")
+            );
+            assert!(
+                !store
+                    .enqueue_receipt(&r, "SELL", "{}")
+                    .expect("duplicate ignored")
+            );
+        }
+        assert_eq!(store.pending_count().expect("pending"), 1000);
+        let claimed = store.claim_pending().expect("claim");
+        assert_eq!(claimed.len(), 1000);
+        assert_eq!(store.pending_count().expect("pending after claim"), 0);
+        let ids: Vec<String> = claimed.into_iter().map(|r| r.sync_id).collect();
+        store.ack_synced(&ids).expect("ack");
+        assert!(store.claim_pending().expect("empty").is_empty());
     }
 }

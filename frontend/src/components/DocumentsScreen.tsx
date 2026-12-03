@@ -17,10 +17,25 @@ interface GridLine {
   price_kopeks: string;
 }
 
+type EditCellProps = Parameters<NonNullable<Column<GridLine>["renderEditCell"]>>[0];
+
+function GridTextEditor({ row, column, onRowChange, onClose }: EditCellProps) {
+  const key = column.key as keyof GridLine;
+  return (
+    <input
+      autoFocus
+      className="h-full w-full px-2 text-sm outline-none"
+      value={row[key]}
+      onChange={(e) => onRowChange({ ...row, [key]: e.target.value })}
+      onBlur={() => onClose(true)}
+    />
+  );
+}
+
 const columns: Column<GridLine>[] = [
-  { key: "assortment_id", name: "UUID товара" },
-  { key: "quantity", name: "Количество" },
-  { key: "price_kopeks", name: "Цена (коп.)" },
+  { key: "assortment_id", name: "UUID товара", renderEditCell: GridTextEditor },
+  { key: "quantity", name: "Количество", renderEditCell: GridTextEditor },
+  { key: "price_kopeks", name: "Цена (коп.)", renderEditCell: GridTextEditor },
 ];
 
 export function DocumentsScreen({
@@ -28,6 +43,7 @@ export function DocumentsScreen({
   documents,
   organizations,
   warehouses,
+  selectedWarehouseId,
   assortment,
   onCreated,
 }: {
@@ -35,6 +51,7 @@ export function DocumentsScreen({
   documents: DocumentRecord[];
   organizations: Organization[];
   warehouses: Warehouse[];
+  selectedWarehouseId: string;
   assortment: AssortmentItem[];
   onCreated: () => void;
 }) {
@@ -58,14 +75,19 @@ export function DocumentsScreen({
       .filter(Boolean)
       .map((line) => {
         const [assortment_id = "", quantity = "1", price_kopeks = "0"] = line.split("\t");
-        return { assortment_id: assortment_id.trim(), quantity: quantity.trim(), price_kopeks: price_kopeks.trim() };
+        return {
+          assortment_id: assortment_id.trim(),
+          quantity: quantity.trim(),
+          price_kopeks: price_kopeks.trim(),
+        };
       });
     if (parsed.length > 0) setRows(parsed);
   };
 
   const handleCreate = async () => {
     setError(null);
-    if (!organizations[0] || !warehouses[0]) {
+    const warehouseId = selectedWarehouseId || warehouses[0]?.id;
+    if (!organizations[0] || !warehouseId) {
       setError("Сначала создайте организацию и склад");
       return;
     }
@@ -75,7 +97,7 @@ export function DocumentsScreen({
         doc_number: docNumber,
         applicable: true,
         organization_id: organizations[0].id,
-        warehouse_id: warehouses[0].id,
+        warehouse_id: warehouseId,
         positions: rows
           .filter((r) => r.assortment_id)
           .map((r) => ({
@@ -150,14 +172,13 @@ export function DocumentsScreen({
                 <td className="px-3 py-2">{doc.applicable ? "Да" : "Нет"}</td>
                 <td className="px-3 py-2">{formatMinorMoney(doc.sum_minor)}</td>
                 <td className="px-3 py-2">
-                  <a
-                    href={client.printUrl(doc.id, "upd")}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    type="button"
+                    onClick={() => void client.openPrintPdf(doc.id, "upd")}
                     className="inline-flex items-center gap-1 text-slate-700 hover:text-slate-950"
                   >
                     <Printer className="h-4 w-4" /> УПД (PDF)
-                  </a>
+                  </button>
                 </td>
               </tr>
             ))}

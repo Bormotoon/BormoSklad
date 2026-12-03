@@ -10,6 +10,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
+from bormosklad.api.auth import issue_scoped_token
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import PermissionDeniedError
 from bormosklad.core.uuid7 import uuid7
@@ -49,7 +50,12 @@ async def vendor_install_or_activate(
     if sub != app_uid or tid != payload.tenant_id or (account_id is not None and account_id != tid):
         raise PermissionDeniedError("JWT subject/tenant mismatch")
 
-    access_token = str(uuid7())
+    access_token = issue_scoped_token(
+        tenant_id=tid,
+        can_view_cost=False,
+        scopes=("catalog:read", "docs:read", "docs:write", "inventory:read"),
+        token_id=f"vendor:{app_uid}:{tid}",
+    )
     async with tenant_tx(pool, tid) as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
@@ -132,12 +138,12 @@ async def vendor_resolve_context(
     async with tenant_tx(pool, tid) as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT context_key, tenant_id, app_uid, entity_type, entity_id
-            FROM vendor_context_keys
+            DELETE FROM vendor_context_keys
             WHERE tenant_id = %s
               AND context_key = %s
               AND app_uid = %s
               AND (expires_at IS NULL OR expires_at > NOW())
+            RETURNING context_key, tenant_id, app_uid, entity_type, entity_id
             """,
             (tid, context_key, sub),
         )

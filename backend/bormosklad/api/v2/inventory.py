@@ -19,6 +19,17 @@ from bormosklad.api.v2.deps import (
 )
 from bormosklad.core.db import fetch_all_sa, tenant_tx
 from bormosklad.modules.iam.rbac import check_employee_abac
+from bormosklad.modules.inventory.inventory_count import (
+    CountedItem,
+    InventoryDiscrepancy,
+    compute_inventory_discrepancies,
+)
+from bormosklad.modules.inventory.lots_slots import (
+    WarehouseSlotCreate,
+    WarehouseSlotRead,
+    create_warehouse_slot,
+    list_warehouse_slots,
+)
 from bormosklad.modules.inventory.schemas import LedgerEntryRead, StockBalanceRead
 from bormosklad.modules.inventory.tables import stock_balances_table, stock_ledger_table
 
@@ -127,3 +138,66 @@ async def api_list_ledger(
     next_cursor = items[-1].seq_id if len(rows) > limit and items else None
     page = LedgerCursorPage(items=items, next_cursor=next_cursor)
     return mask_v2_payload(page, can_view_cost=auth.can_view_cost)
+
+
+class InventoryCountRequest(BaseModel):
+    warehouse_id: UUID
+    counted_items: list[CountedItem]
+    full_warehouse_count: bool = False
+
+
+@router.post(
+    "/slots",
+    response_model=WarehouseSlotRead,
+    dependencies=[Depends(require_scope("inventory:write"))],
+)
+async def api_create_warehouse_slot(
+    payload: WarehouseSlotCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> WarehouseSlotRead:
+    return await create_warehouse_slot(pool, auth.tenant_id, payload)
+
+
+@router.get(
+    "/slots",
+    response_model=list[WarehouseSlotRead],
+    dependencies=[Depends(require_scope("inventory:read"))],
+)
+async def api_list_warehouse_slots(
+    warehouse_id: Annotated[UUID, Query()],
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[WarehouseSlotRead]:
+    return await list_warehouse_slots(pool, auth.tenant_id, warehouse_id)
+
+
+@router.post(
+    "/count",
+    response_model=list[InventoryDiscrepancy],
+    dependencies=[Depends(require_scope("inventory:write"))],
+)
+async def api_inventory_count(
+    payload: InventoryCountRequest,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[InventoryDiscrepancy] | JSONResponse:
+    res = await compute_inventory_discrepancies(
+        pool,
+        auth.tenant_id,
+        payload.warehouse_id,
+        payload.counted_items,
+        full_warehouse_count=payload.full_warehouse_count,
+    )
+    if not auth.can_view_cost:
+        from bormosklad.api.v2.deps import strip_v2_cost_fields
+
+        return JSONResponse(
+            content=[
+                strip_v2_cost_fields(
+                    {k: v for k, v in r.model_dump(mode="json").items() if k != "unit_cost_minor"}
+                )
+                for r in res
+            ]
+        )
+    return res

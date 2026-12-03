@@ -15,28 +15,56 @@ from bormosklad.api.v2.deps import (
     DbPoolDep,
     mask_v2_payload,
     require_scope,
+    strip_v2_cost_fields,
 )
 from bormosklad.core.db import fetch_all_sa, tenant_tx
+from bormosklad.modules.catalog.attributes import (
+    AttributeDefinitionCreate,
+    AttributeDefinitionRead,
+    CustomEntityCreate,
+    CustomEntityRead,
+    create_attribute_definition,
+    create_custom_entity,
+)
 from bormosklad.modules.catalog.schemas import (
     AssortmentCreate,
     AssortmentRead,
     AssortmentUpdate,
+    BundleComponentInput,
+    BundleComponentRead,
+    ContractCreate,
+    ContractRead,
     CounterpartyCreate,
     CounterpartyRead,
     OrganizationCreate,
     OrganizationRead,
+    PriceTypeCreate,
+    PriceTypeRead,
+    ProductFolderCreate,
+    ProductFolderRead,
+    ProjectCreate,
+    ProjectRead,
     WarehouseCreate,
     WarehouseRead,
 )
 from bormosklad.modules.catalog.service import (
     create_assortment,
+    create_contract,
     create_counterparty,
     create_organization,
+    create_price_type,
+    create_product_folder,
+    create_project,
     create_warehouse,
+    find_assortment_by_barcode,
     get_assortment,
+    get_bundle_components,
     list_counterparties,
     list_organizations,
+    list_price_types,
+    list_product_folders,
     list_warehouses,
+    set_bundle_components,
     update_assortment,
 )
 from bormosklad.modules.catalog.tables import assortment_table
@@ -199,3 +227,152 @@ async def api_create_organization(
 )
 async def api_list_organizations(pool: DbPoolDep, auth: AuthDep) -> list[OrganizationRead]:
     return await list_organizations(pool, auth.tenant_id)
+
+
+@router.post(
+    "/folders",
+    response_model=ProductFolderRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_create_folder(
+    payload: ProductFolderCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> ProductFolderRead:
+    return await create_product_folder(pool, auth.tenant_id, payload)
+
+
+@router.get(
+    "/folders",
+    response_model=list[ProductFolderRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
+async def api_list_folders(pool: DbPoolDep, auth: AuthDep) -> list[ProductFolderRead]:
+    return await list_product_folders(pool, auth.tenant_id)
+
+
+@router.post(
+    "/price-types",
+    response_model=PriceTypeRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_create_price_type(
+    payload: PriceTypeCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> PriceTypeRead:
+    return await create_price_type(pool, auth.tenant_id, payload)
+
+
+@router.get(
+    "/price-types",
+    response_model=list[PriceTypeRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
+async def api_list_price_types(pool: DbPoolDep, auth: AuthDep) -> list[PriceTypeRead]:
+    return await list_price_types(pool, auth.tenant_id)
+
+
+@router.post(
+    "/contracts",
+    response_model=ContractRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_create_contract(
+    payload: ContractCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> ContractRead:
+    return await create_contract(pool, auth.tenant_id, payload)
+
+
+@router.post(
+    "/projects",
+    response_model=ProjectRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_create_project(
+    payload: ProjectCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> ProjectRead:
+    return await create_project(pool, auth.tenant_id, payload)
+
+
+@router.put(
+    "/bundles/{bundle_id}/components",
+    response_model=list[BundleComponentRead],
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_set_bundle_components(
+    bundle_id: UUID,
+    components: list[BundleComponentInput],
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[BundleComponentRead]:
+    return await set_bundle_components(pool, auth.tenant_id, bundle_id, components)
+
+
+@router.get(
+    "/bundles/{bundle_id}/components",
+    response_model=list[BundleComponentRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
+async def api_get_bundle_components(
+    bundle_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[BundleComponentRead]:
+    return await get_bundle_components(pool, auth.tenant_id, bundle_id)
+
+
+@router.get(
+    "/assortment/by-barcode/{barcode}",
+    response_model=list[AssortmentRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
+async def api_find_assortment_by_barcode(
+    barcode: str,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[AssortmentRead] | JSONResponse:
+    items = await find_assortment_by_barcode(pool, auth.tenant_id, barcode)
+    if not items:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assortment not found")
+    if auth.can_view_cost:
+        return items
+    return JSONResponse(
+        content=strip_v2_cost_fields([i.model_dump(mode="json") for i in items]),
+    )
+
+
+@router.post(
+    "/attributes",
+    response_model=AttributeDefinitionRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_create_attribute(
+    payload: AttributeDefinitionCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> AttributeDefinitionRead:
+    return await create_attribute_definition(pool, auth.tenant_id, payload)
+
+
+@router.post(
+    "/custom-entities",
+    response_model=CustomEntityRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_create_custom_entity(
+    payload: CustomEntityCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> CustomEntityRead:
+    return await create_custom_entity(pool, auth.tenant_id, payload)

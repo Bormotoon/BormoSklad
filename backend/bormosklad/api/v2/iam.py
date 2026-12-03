@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hmac
+from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from bormosklad.api.auth import (
@@ -19,7 +20,18 @@ from bormosklad.api.v2.deps import AuthDep, DbPoolDep, require_scope
 from bormosklad.core.config import get_settings
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import AuthenticationError, PermissionDeniedError
-from bormosklad.modules.iam.rbac import authenticate_employee_by_login
+from bormosklad.modules.iam.rbac import (
+    AuditEventRead,
+    EmployeeCreate,
+    EmployeeRead,
+    RoleCreate,
+    RoleRead,
+    authenticate_employee_by_login,
+    create_employee,
+    create_role,
+    list_audit_events,
+    set_closed_period,
+)
 from bormosklad.modules.iam.schemas import (
     DepartmentCreate,
     DepartmentRead,
@@ -189,3 +201,55 @@ async def api_create_department(
 )
 async def api_list_departments(pool: DbPoolDep, auth: AuthDep) -> list[DepartmentRead]:
     return await list_departments(pool, auth.tenant_id)
+
+
+class ClosedPeriodRequest(BaseModel):
+    doc_type: str = Field(default="*", min_length=1, max_length=64)
+    closed_until: datetime
+
+
+@router.post(
+    "/roles",
+    response_model=RoleRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("iam:write"))],
+)
+async def api_create_role(payload: RoleCreate, pool: DbPoolDep, auth: AuthDep) -> RoleRead:
+    return await create_role(pool, auth.tenant_id, payload)
+
+
+@router.post(
+    "/employees",
+    response_model=EmployeeRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("iam:write"))],
+)
+async def api_create_employee(
+    payload: EmployeeCreate, pool: DbPoolDep, auth: AuthDep
+) -> EmployeeRead:
+    return await create_employee(pool, auth.tenant_id, payload)
+
+
+@router.put(
+    "/closed-periods",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_scope("iam:write"))],
+)
+async def api_set_closed_period(
+    payload: ClosedPeriodRequest, pool: DbPoolDep, auth: AuthDep
+) -> None:
+    await set_closed_period(pool, auth.tenant_id, payload.doc_type, payload.closed_until)
+
+
+@router.get(
+    "/audit",
+    response_model=list[AuditEventRead],
+    dependencies=[Depends(require_scope("iam:read"))],
+)
+async def api_list_audit(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    entity_type: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> list[AuditEventRead]:
+    return await list_audit_events(pool, auth.tenant_id, entity_type=entity_type, limit=limit)
