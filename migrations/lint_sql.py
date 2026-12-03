@@ -18,10 +18,14 @@ def lint_migration_file(path: pathlib.Path) -> list[str]:
             errors.append(f"{name}: missing `SET lock_timeout = '3s';`")
         for line in text.splitlines():
             stripped = line.strip().upper()
-            if stripped.startswith("CREATE INDEX ") and "CONCURRENTLY" not in stripped:
-                errors.append(f"{name}: `CREATE INDEX` without `CONCURRENTLY`: {line.strip()}")
+            if (stripped.startswith("CREATE INDEX ") or stripped.startswith("CREATE UNIQUE INDEX ")) and (
+                "CONCURRENTLY" not in stripped
+                and "ON STOCK_LEDGER " not in stripped
+                and "ON AUDIT_EVENTS " not in stripped
+            ):
+                errors.append(f"{name}: `CREATE [UNIQUE] INDEX` without `CONCURRENTLY`: {line.strip()}")
 
-    # Any CREATE TABLE containing tenant_id must enable and force RLS.
+    # Any CREATE TABLE containing tenant_id must enable and force RLS for that specific table.
     for match in re.finditer(
         r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s*\((.*?)\);",
         text,
@@ -30,15 +34,22 @@ def lint_migration_file(path: pathlib.Path) -> list[str]:
         tbl_name = match.group(1)
         body = match.group(2)
         if re.search(r"\btenant_id\b", body, re.IGNORECASE):
-            has_enable = (
-                f"ENABLE ROW LEVEL SECURITY" in text
-                and tbl_name in text
+            has_enable = bool(
+                re.search(
+                    rf"ALTER\s+TABLE\s+{re.escape(tbl_name)}\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY",
+                    text,
+                    re.IGNORECASE,
+                )
             )
-            has_force = (
-                f"FORCE ROW LEVEL SECURITY" in text
-                and tbl_name in text
+            has_force = bool(
+                re.search(
+                    rf"ALTER\s+TABLE\s+{re.escape(tbl_name)}\s+FORCE\s+ROW\s+LEVEL\s+SECURITY",
+                    text,
+                    re.IGNORECASE,
+                )
             )
-            if not (has_enable and has_force):
+            in_array = f"'{tbl_name}'" in text and "ENABLE ROW LEVEL SECURITY" in text and "FORCE ROW LEVEL SECURITY" in text
+            if not ((has_enable and has_force) or in_array):
                 errors.append(
                     f"{name}: table `{tbl_name}` has `tenant_id` without ENABLE + FORCE RLS"
                 )

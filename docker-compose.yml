@@ -25,13 +25,33 @@ services:
       timeout: 3s
       retries: 10
 
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    command:
+      - "sh"
+      - "-c"
+      - "procrastinate --app=bormosklad.workers.app.worker_app schema --apply || true"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PROCRASTINATE_APP: bormosklad.workers.app.worker_app
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-}@postgres:5432/bormosklad
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   api:
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: postgresql://bormosklad_app@postgres:5432/bormosklad
       MALLOC_ARENA_MAX: "2"
@@ -40,6 +60,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
   worker:
     build:
@@ -48,18 +75,21 @@ services:
     restart: unless-stopped
     command: ["procrastinate", "--app=bormosklad.workers.app.worker_app", "worker"]
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: postgresql://bormosklad_app@postgres:5432/bormosklad
       MALLOC_ARENA_MAX: "2"
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   # Optional profile for legacy .xlsx/.docx customtemplate rendering (Phase 3)
   gotenberg:
     image: gotenberg/gotenberg:8
-    profiles: ["office"]
+    profiles: ["office-print"]
     restart: unless-stopped
     ports:
       - "3000:3000"

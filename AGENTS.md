@@ -1,6 +1,6 @@
 # AGENTS.md — BormoSklad Engineering & AI-Agent Guide
 
-> **Authoritative specification:** [bormosklad_python_rust.md](bormosklad_python_rust.md)
+> **Authoritative specification:** [docs/todos/bormosklad_python_rust.md](docs/todos/bormosklad_python_rust.md)
 > **Task backlog & roadmap:** [docs/roadmap/TASKS.md](docs/roadmap/TASKS.md)
 > **Architecture Decision Records:** [docs/adr/](docs/adr/)
 

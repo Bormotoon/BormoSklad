@@ -1,6 +1,6 @@
 # BormoSklad Master Task Backlog (Phases 0–4)
 
-> Source: [bormosklad_python_rust.md](../../bormosklad_python_rust.md) Section 6.1.
+> Source: [bormosklad_python_rust.md](../todos/bormosklad_python_rust.md) Section 6.1.
 > Status legend: `[ ]` todo | `[~]` in progress | `[x]` done
 
 ---

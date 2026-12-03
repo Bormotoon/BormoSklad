@@ -71,6 +71,7 @@ dependencies = [
     { name = "defusedxml" },
     { name = "fastapi" },
     { name = "granian" },
+    { name = "httpx" },
     { name = "bormosklad-core" },
     { name = "orjson" },
     { name = "procrastinate" },
@@ -84,7 +85,6 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "basedpyright" },
-    { name = "httpx" },
     { name = "hypothesis" },
     { name = "import-linter" },
     { name = "maturin" },
@@ -98,6 +98,7 @@ requires-dist = [
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "granian", specifier = ">=2.0.0" },
+    { name = "httpx", specifier = ">=0.28.0" },
     { name = "bormosklad-core", editable = "crates/bormosklad-core" },
     { name = "orjson", specifier = ">=3.10.0" },
     { name = "procrastinate", specifier = ">=3.0.0" },
@@ -111,7 +112,6 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "basedpyright", specifier = ">=1.28.0" },
-    { name = "httpx", specifier = ">=0.28.0" },
     { name = "hypothesis", specifier = ">=6.124.0" },
     { name = "import-linter", specifier = ">=2.1.0" },
     { name = "maturin", specifier = ">=1.8.0" },

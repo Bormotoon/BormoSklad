@@ -26,6 +26,22 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  frontend:
+    name: Web Frontend (tsc + vite build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
   python-and-arch:
     name: Python (ruff + basedpyright + import-linter + pytest + PG18)
     runs-on: ubuntu-latest
@@ -66,12 +82,17 @@ jobs:
         run: |
           npx --yes squawk-cli --config migrations/.squawk.toml migrations/sql/*.sql
           uv run python migrations/lint_sql.py
-      - name: Apply initial SQL schema to PG18
+      - name: Apply all SQL migrations & Procrastinate schema to PG18
         env:
           PGPASSWORD: 
+          DATABASE_URL: postgresql://postgres@localhost:5432/bormosklad
         run: |
-          psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -f migrations/sql/0000_bootstrap_roles.sql
-          psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -f migrations/sql/0001_initial_core_schema.sql
+          for f in migrations/sql/*.sql; do
+            echo "Applying $f..."
+            psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -f "$f"
+          done
+          uv run procrastinate --app=bormosklad.workers.app.worker_app schema --apply
+          psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO bormosklad_app; GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO bormosklad_app;"
       - name: Run pytest suite
         env:
           DATABASE_URL: postgresql://bormosklad_app@localhost:5432/bormosklad

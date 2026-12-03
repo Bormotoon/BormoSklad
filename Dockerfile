@@ -8,6 +8,7 @@ FROM ghcr.io/pyo3/maturin:latest AS rust-builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY crates/bormosklad-core ./crates/bormosklad-core
+COPY apps/pos/src-tauri ./apps/pos/src-tauri
 RUN maturin build --release -m crates/bormosklad-core/Cargo.toml --interpreter python3.13 --out /wheels
 
 # --- Stage 2: Build Python virtualenv via uv ---
@@ -22,9 +23,11 @@ COPY backend ./backend
 COPY --from=rust-builder /wheels /wheels
 
 RUN uv venv /app/.venv \
+    && uv pip install --python /app/.venv/bin/python \
+        fastapi granian httpx orjson procrastinate "psycopg[binary,pool]" \
+        pydantic pydantic-settings sqlalchemy structlog defusedxml \
     && uv pip install --python /app/.venv/bin/python /wheels/*.whl \
-    && uv pip install --python /app/.venv/bin/python --no-deps -e . \
-    && uv pip install --python /app/.venv/bin/python fastapi granian orjson procrastinate "psycopg[binary,pool]" pydantic pydantic-settings sqlalchemy structlog
+    && uv pip install --python /app/.venv/bin/python --no-deps -e .
 
 # --- Stage 3: Minimal production runtime ---
 FROM python:3.13-slim AS runtime

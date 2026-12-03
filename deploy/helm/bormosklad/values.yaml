@@ -35,3 +35,9 @@ pgbouncer:
 postgres:
   image: postgres:18-alpine
   storageSize: 100Gi
+
+secrets:
+  postgresPassword: "change-me-in-production"
+  databaseUrl: "postgresql://bormosklad_app@bormosklad-pgbouncer:5432/bormosklad"
+  appSecretKey: "change-me-in-production"
+  adminApiKey: "change-me-in-production"

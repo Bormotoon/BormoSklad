@@ -8,6 +8,7 @@ license = { text = "AGPL-3.0-only" }
 dependencies = [
     "fastapi>=0.115.0",
     "granian>=2.0.0",
+    "httpx>=0.28.0",
     "orjson>=3.10.0",
     "procrastinate>=3.0.0",
     "psycopg[binary,pool]>=3.2.0",
@@ -19,10 +20,12 @@ dependencies = [
     "defusedxml>=0.7.1",
 ]
 
+[project.scripts]
+bormosklad-migrate = "bormosklad.cli.migrate_moysklad:main"
+
 [dependency-groups]
 dev = [
     "basedpyright>=1.28.0",
-    "httpx>=0.28.0",
     "hypothesis>=6.124.0",
     "import-linter>=2.1.0",
     "maturin>=1.8.0",

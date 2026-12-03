@@ -16,7 +16,7 @@
 
 ```text
 BormoSklad/
-├── bormosklad_python_rust.md   # Полный мастер-план и SDD
+├── docs/todos/                # Мастер-план (bormosklad_python_rust.md) и TODO-листы
 ├── AGENTS.md                  # Инструкции и инварианты для ИИ-агентов
 ├── .agents/                   # Правила (rules) и навыки (skills) для ИИ-агентов
 ├── crates/bormosklad-core/     # Rust PyO3/Maturin крейт (FIFO, Remap AST, Typst/ZPL)

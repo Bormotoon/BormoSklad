@@ -1,3 +1,51 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: bormosklad-secrets
+type: Opaque
+stringData:
+  POSTGRES_PASSWORD: "{{ .Values.secrets.postgresPassword }}"
+  DATABASE_URL: "{{ .Values.secrets.databaseUrl }}"
+  BORMOSKLAD_SECRET_KEY: "{{ .Values.secrets.appSecretKey }}"
+  BORMOSKLAD_ADMIN_API_KEY: "{{ .Values.secrets.adminApiKey }}"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bormosklad-api
+spec:
+  selector:
+    app: bormosklad-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: {{ .Values.api.port }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bormosklad-pgbouncer
+spec:
+  selector:
+    app: bormosklad-pgbouncer
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bormosklad-postgres
+spec:
+  clusterIP: None
+  selector:
+    app: bormosklad-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -15,20 +63,26 @@ spec:
       containers:
         - name: api
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          command: ["granian", "--interface", "asgi", "bormosklad.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["granian", "--interface", "asgi", "bormosklad.api.app:app", "--host", "0.0.0.0", "--port", "{{ .Values.api.port }}"]
           ports:
-            - containerPort: 8000
+            - containerPort: {{ .Values.api.port }}
           env:
             - name: MALLOC_ARENA_MAX
               value: "2"
+          envFrom:
+            - secretRef:
+                name: bormosklad-secrets
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
           livenessProbe:
             httpGet:
-              path: /health
-              port: 8000
+              path: /health/live
+              port: {{ .Values.api.port }}
           readinessProbe:
             httpGet:
-              path: /health
-              port: 8000
+              path: /health/ready
+              port: {{ .Values.api.port }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -47,10 +101,16 @@ spec:
       containers:
         - name: worker
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["procrastinate", "--app=bormosklad.workers.app.worker_app", "worker"]
           env:
             - name: MALLOC_ARENA_MAX
               value: "2"
+          envFrom:
+            - secretRef:
+                name: bormosklad-secrets
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -68,7 +128,9 @@ spec:
     spec:
       containers:
         - name: pgbouncer
-          image: edoburu/pgbouncer:latest
+          image: edoburu/pgbouncer:1.23.1
+          ports:
+            - containerPort: 5432
           env:
             - name: POOL_MODE
               value: "{{ .Values.pgbouncer.poolMode }}"
@@ -76,6 +138,10 @@ spec:
               value: "{{ .Values.pgbouncer.maxClientConn }}"
             - name: DEFAULT_POOL_SIZE
               value: "{{ .Values.pgbouncer.defaultPoolSize }}"
+            - name: DB_HOST
+              value: bormosklad-postgres
+            - name: DB_NAME
+              value: bormosklad
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -97,3 +163,24 @@ spec:
           image: "{{ .Values.postgres.image }}"
           ports:
             - containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: bormosklad
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bormosklad-secrets
+                  key: POSTGRES_PASSWORD
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: "{{ .Values.postgres.storageSize }}"
