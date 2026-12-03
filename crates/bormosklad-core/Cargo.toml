@@ -15,6 +15,7 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 pyo3 = "0.24"
+serde_json = "1"
 thiserror = "2.0"
 
 [dev-dependencies]

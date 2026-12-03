@@ -191,8 +191,8 @@ async def require_open_shift(
         raise BormoSkladError("Retail shift does not exist or is not OPEN", code=3050)
 
 
-async def record_fiscal_receipt(
-    pool: AsyncConnectionPool[AsyncConnection],
+async def record_fiscal_receipt_in_tx(
+    conn: AsyncConnection,
     tenant_id: UUID,
     *,
     retail_shift_id: UUID,
@@ -201,17 +201,11 @@ async def record_fiscal_receipt(
     total_minor: MinorMoney,
     fn_number: str = "9999078900001234",
     kkt_reg_number: str = "0000000001000001",
-    fiscal_doc_number: int = 1,
+    fiscal_doc_number: int | None = None,
     marking_check_result: dict[str, Any] | None = None,
 ) -> FiscalReceiptRead:
-    sign = hashlib.sha256(f"{fn_number}:{fiscal_doc_number}:{total_minor}".encode()).hexdigest()[
-        :10
-    ]
-    zip_b64 = encode_receipt_zip_b64(
-        f"BormoSklad Fiscal Receipt\nType: {receipt_type}\n"
-        f"Total minor: {total_minor}\nFD: {fiscal_doc_number}\nFP: {sign}\n"
-    )
-    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+    """Record a fiscal receipt inside an existing `tenant_tx`."""
+    async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             "SELECT status FROM retail_shifts WHERE tenant_id = %s AND id = %s",
             (tenant_id, retail_shift_id),
@@ -233,6 +227,26 @@ async def record_fiscal_receipt(
             if existing is not None:
                 return FiscalReceiptRead.model_validate(existing)
 
+        if fiscal_doc_number is None:
+            await cur.execute(
+                """
+                SELECT COALESCE(MAX(fiscal_doc_number), 0) + 1 AS next_fd
+                FROM fiscal_receipts
+                WHERE tenant_id = %s AND retail_shift_id = %s
+                """,
+                (tenant_id, retail_shift_id),
+            )
+            fd_row = await cur.fetchone()
+            eff_fd = int(fd_row["next_fd"]) if fd_row is not None else 1
+        else:
+            eff_fd = fiscal_doc_number
+
+        sign = hashlib.sha256(f"{fn_number}:{eff_fd}:{total_minor}".encode()).hexdigest()[:10]
+        zip_b64 = encode_receipt_zip_b64(
+            f"BormoSklad Fiscal Receipt\nType: {receipt_type}\n"
+            f"Total minor: {total_minor}\nFD: {eff_fd}\nFP: {sign}\n"
+        )
+
         await cur.execute(
             """
             INSERT INTO fiscal_receipts (
@@ -252,7 +266,7 @@ async def record_fiscal_receipt(
                 sign,
                 fn_number,
                 kkt_reg_number,
-                fiscal_doc_number,
+                eff_fd,
                 zip_b64,
                 Jsonb(marking_check_result or {}),
             ),
@@ -260,3 +274,31 @@ async def record_fiscal_receipt(
         row = await cur.fetchone()
     assert row is not None
     return FiscalReceiptRead.model_validate(row)
+
+
+async def record_fiscal_receipt(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    retail_shift_id: UUID,
+    document_id: UUID | None,
+    receipt_type: Literal["SELL", "RETURN", "CASH_IN", "CASH_OUT"],
+    total_minor: MinorMoney,
+    fn_number: str = "9999078900001234",
+    kkt_reg_number: str = "0000000001000001",
+    fiscal_doc_number: int | None = None,
+    marking_check_result: dict[str, Any] | None = None,
+) -> FiscalReceiptRead:
+    async with tenant_tx(pool, tenant_id) as conn:
+        return await record_fiscal_receipt_in_tx(
+            conn,
+            tenant_id,
+            retail_shift_id=retail_shift_id,
+            document_id=document_id,
+            receipt_type=receipt_type,
+            total_minor=total_minor,
+            fn_number=fn_number,
+            kkt_reg_number=kkt_reg_number,
+            fiscal_doc_number=fiscal_doc_number,
+            marking_check_result=marking_check_result,
+        )

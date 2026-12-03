@@ -79,8 +79,11 @@ ENTITY_ALLOWLISTS: dict[str, dict[str, sa.Column[Any]]] = {
 }
 
 
-def _escape_like(value: str) -> str:
+def escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_escape_like = escape_like
 
 
 def _coerce_value(

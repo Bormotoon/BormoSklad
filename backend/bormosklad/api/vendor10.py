@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
@@ -23,7 +23,15 @@ vendor10_router = APIRouter(prefix="/api/vendor/1.0", tags=["vendor1.0"])
 
 
 class VendorStatusUpdate(BaseModel):
-    status: str
+    status: Literal[
+        "INSTALLED",
+        "ACTIVE",
+        "SUSPENDED",
+        "Activated",
+        "SettingsRequired",
+        "Activating",
+        "Suspended",
+    ]
 
 
 @vendor10_router.put("/apps/{app_uid}", response_model=VendorAppRead)

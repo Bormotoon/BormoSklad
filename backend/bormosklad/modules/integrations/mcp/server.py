@@ -12,7 +12,6 @@ from pydantic import TypeAdapter
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import BormoSkladError
 from bormosklad.core.money import MinorMoney, minor_to_decimal
-from bormosklad.core.uuid7 import uuid7
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -103,7 +102,7 @@ async def execute_mcp_tool(
     pool: AsyncConnectionPool[AsyncConnection],
     *,
     tenant_id: UUID,
-    actor_id: UUID | None,
+    actor_id: UUID | None,  # noqa: ARG001
     can_view_cost: bool,
     tool_name: str,
     arguments: dict[str, Any],
@@ -154,6 +153,8 @@ async def execute_mcp_tool(
                 "profit": "RESTRICTED",
             }
         days = int(arguments.get("days", 30))
+        if not 1 <= days <= 3650:
+            raise ValueError("days must be between 1 and 3650")
         since = datetime.now(UTC) - timedelta(days=days)
         async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
@@ -233,39 +234,6 @@ async def execute_mcp_tool(
                 }
                 for r in rows
             ]
-        }
-
-    if tool_name == "create_draft_document":
-        doc_id = uuid7()
-        now = datetime.now(UTC)
-        doc_type = _DOC_TYPE_ADAPTER.validate_python(str(arguments["doc_type"]))
-        doc_number = str(arguments["doc_number"])
-        org_id = UUID(str(arguments["organization_id"]))
-        async with tenant_tx(pool, tenant_id) as conn:
-            # Always force applicable=FALSE (draft) — human confirmation required to post.
-            await conn.execute(
-                """
-                INSERT INTO documents (
-                    id, tenant_id, doc_type, doc_number, moment, applicable,
-                    organization_id, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, FALSE, %s, %s, %s)
-                """,
-                (doc_id, tenant_id, doc_type, doc_number, now, org_id, now, now),
-            )
-            await conn.execute(
-                """
-                INSERT INTO audit_events (
-                    id, tenant_id, actor_id, entity_type, entity_id, action, created_at
-                ) VALUES (%s, %s, %s, %s, %s, 'mcp_draft_create', %s)
-                """,
-                (uuid7(), tenant_id, actor_id, doc_type, doc_id, now),
-            )
-        return {
-            "id": str(doc_id),
-            "doc_type": doc_type,
-            "doc_number": doc_number,
-            "applicable": False,
-            "requires_human_confirmation": True,
         }
 
     raise BormoSkladError(f"Unknown MCP tool: {tool_name}", code=4030)

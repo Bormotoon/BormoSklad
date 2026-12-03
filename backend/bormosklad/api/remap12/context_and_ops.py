@@ -53,21 +53,33 @@ async def remap_restore_entity(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> Response:
+    from bormosklad.modules.iam.rbac import enforce_closed_period
+
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     async with tenant_tx(pool, auth.tenant_id) as conn:
-        cur = await conn.execute(
+        doc_cur = await conn.execute(
+            """
+            SELECT doc_type, moment
+            FROM documents
+            WHERE tenant_id = %s AND id = %s AND deleted_at IS NOT NULL
+            """,
+            (auth.tenant_id, entity_id),
+        )
+        doc_row = await doc_cur.fetchone()
+        if doc_row is None:
+            return remap_error_response(
+                status.HTTP_404_NOT_FOUND, "Not found in trash", code=1021, headers=rl_headers
+            )
+        await enforce_closed_period(conn, auth.tenant_id, str(doc_row[0]), doc_row[1])
+        await conn.execute(
             """
             UPDATE documents
-            SET deleted_at = NULL, updated_at = %s
+            SET deleted_at = NULL, applicable = FALSE, updated_at = %s
             WHERE tenant_id = %s AND id = %s AND deleted_at IS NOT NULL
             """,
             (datetime.now(UTC), auth.tenant_id, entity_id),
         )
-        if cur.rowcount == 0:
-            return remap_error_response(
-                status.HTTP_404_NOT_FOUND, "Not found in trash", code=1021, headers=rl_headers
-            )
         await record_audit_event(
             conn,
             tenant_id=auth.tenant_id,

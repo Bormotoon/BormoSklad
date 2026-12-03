@@ -32,6 +32,14 @@ class TokenRateLimiter:
         cutoff = now_ms - self.window_ms
 
         with self._lock:
+            stale_keys = [
+                k
+                for k, dq in self._buckets.items()
+                if k != token_id and (not dq or dq[-1] <= cutoff)
+            ]
+            for k in stale_keys:
+                del self._buckets[k]
+
             q = self._buckets[token_id]
             while q and q[0] <= cutoff:
                 q.popleft()

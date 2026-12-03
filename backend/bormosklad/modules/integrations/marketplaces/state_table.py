@@ -217,21 +217,26 @@ async def mark_sync_success(
     channel_id: UUID,
     items: Sequence[DirtySyncItem],
 ) -> None:
-    for item in items:
-        await conn.execute(
-            """
-            UPDATE stock_sync_state
-            SET synced_version = GREATEST(synced_version, %s),
-                next_attempt_at = NOW(),
-                last_error = NULL,
-                updated_at = NOW()
-            WHERE tenant_id = %s
-              AND channel_id = %s
-              AND warehouse_id = %s
-              AND assortment_id = %s
-            """,
-            (item.version, tenant_id, channel_id, item.warehouse_id, item.assortment_id),
-        )
+    if not items:
+        return
+    wh_ids = [it.warehouse_id for it in items]
+    assort_ids = [it.assortment_id for it in items]
+    versions = [it.version for it in items]
+    await conn.execute(
+        """
+        UPDATE stock_sync_state AS s
+        SET synced_version = GREATEST(s.synced_version, v.version),
+            next_attempt_at = NOW(),
+            last_error = NULL,
+            updated_at = NOW()
+        FROM unnest(%s::uuid[], %s::uuid[], %s::bigint[]) AS v(wh_id, a_id, version)
+        WHERE s.tenant_id = %s
+          AND s.channel_id = %s
+          AND s.warehouse_id = v.wh_id
+          AND s.assortment_id = v.a_id
+        """,
+        (wh_ids, assort_ids, versions, tenant_id, channel_id),
+    )
 
 
 async def mark_sync_cooldown(
@@ -242,17 +247,21 @@ async def mark_sync_cooldown(
     error_message: str,
 ) -> None:
     """Apply 30-second cooldown on marketplace sync failure."""
-    for item in items:
-        await conn.execute(
-            """
-            UPDATE stock_sync_state
-            SET next_attempt_at = NOW() + INTERVAL '30 seconds',
-                last_error = %s,
-                updated_at = NOW()
-            WHERE tenant_id = %s
-              AND channel_id = %s
-              AND warehouse_id = %s
-              AND assortment_id = %s
-            """,
-            (error_message, tenant_id, channel_id, item.warehouse_id, item.assortment_id),
-        )
+    if not items:
+        return
+    wh_ids = [it.warehouse_id for it in items]
+    assort_ids = [it.assortment_id for it in items]
+    await conn.execute(
+        """
+        UPDATE stock_sync_state AS s
+        SET next_attempt_at = NOW() + INTERVAL '30 seconds',
+            last_error = %s,
+            updated_at = NOW()
+        FROM unnest(%s::uuid[], %s::uuid[]) AS v(wh_id, a_id)
+        WHERE s.tenant_id = %s
+          AND s.channel_id = %s
+          AND s.warehouse_id = v.wh_id
+          AND s.assortment_id = v.a_id
+        """,
+        (error_message, wh_ids, assort_ids, tenant_id, channel_id),
+    )

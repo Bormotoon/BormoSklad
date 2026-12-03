@@ -13,6 +13,49 @@ pub struct FilterClause {
 
 const OPERATORS: [&str; 10] = ["!=", "<=", ">=", "~=", "=~", "!~", "=", "<", ">", "~"];
 
+fn split_unescaped_semicolons(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(&next) = chars.peek()
+            && next == ';'
+        {
+            current.push(';');
+            chars.next();
+            continue;
+        }
+        if ch == ';' {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+fn normalize_field_name(raw_field: &str) -> Option<String> {
+    if (raw_field.starts_with("https://") || raw_field.starts_with("http://"))
+        && let Some((_, tail)) = raw_field.rsplit_once("/metadata/attributes/")
+    {
+        let uuid_part = tail.trim();
+        if !uuid_part.is_empty() && uuid_part.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+            return Some(format!("attr.{uuid_part}"));
+        }
+        return None;
+    }
+    if raw_field.is_empty()
+        || !raw_field
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(raw_field.to_owned())
+}
+
 /// Safe, ReDoS-free linear parser for Remap 1.2 filter expressions (`field op value;...`).
 ///
 /// # Errors
@@ -24,7 +67,7 @@ pub fn parse_filter_clauses(raw: &str) -> Result<Vec<FilterClause>, String> {
     }
 
     let mut clauses = Vec::new();
-    for segment in trimmed.split(';') {
+    for segment in split_unescaped_semicolons(trimmed) {
         let part = segment.trim();
         if part.is_empty() {
             continue;
@@ -48,19 +91,15 @@ pub fn parse_filter_clauses(raw: &str) -> Result<Vec<FilterClause>, String> {
             return Err(format!("missing valid operator in filter clause: '{part}'"));
         };
 
-        let field = part[..pos].trim();
+        let raw_field = part[..pos].trim();
         let value = part[pos + op.len()..].trim();
 
-        if field.is_empty()
-            || !field
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
-        {
-            return Err(format!("invalid filter field name: '{field}'"));
-        }
+        let Some(field) = normalize_field_name(raw_field) else {
+            return Err(format!("invalid filter field name: '{raw_field}'"));
+        };
 
         clauses.push(FilterClause {
-            field: field.to_owned(),
+            field,
             operator: op.to_owned(),
             value: value.to_owned(),
         });
@@ -77,4 +116,25 @@ pub fn parse_filter_clauses(raw: &str) -> Result<Vec<FilterClause>, String> {
 pub fn parse_remap_filter(py: Python<'_>, raw_filter: &str) -> PyResult<Vec<FilterClause>> {
     py.allow_threads(|| parse_filter_clauses(raw_filter))
         .map_err(RemapFilterSyntaxError::new_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_escaped_semicolon_and_attribute_url() {
+        let clauses = parse_filter_clauses(
+            r"name=foo\;bar;https://api.moysklad.ru/api/remap/1.2/entity/product/metadata/attributes/01900000-0000-7000-8000-000000000001=vip",
+        )
+        .expect("parses");
+        assert_eq!(clauses.len(), 2);
+        assert_eq!(clauses[0].field, "name");
+        assert_eq!(clauses[0].value, "foo;bar");
+        assert_eq!(
+            clauses[1].field,
+            "attr.01900000-0000-7000-8000-000000000001"
+        );
+        assert_eq!(clauses[1].value, "vip");
+    }
 }

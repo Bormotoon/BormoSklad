@@ -41,6 +41,21 @@ class Settings(BaseSettings):
         alias="VENDOR_JWT_SECRET",
     )
 
+    # Chestny ZNAK (GIS MT True API & Local Module)
+    gis_mt_base_url: str = Field(
+        default="https://markirovka.crpt.ru",
+        alias="GIS_MT_BASE_URL",
+    )
+    gis_mt_token: str = Field(default="", alias="GIS_MT_TOKEN")
+    gis_mt_api_key: str = Field(default="", alias="GIS_MT_API_KEY")
+    local_module_url: str = Field(default="", alias="CHESTNY_ZNAK_LOCAL_MODULE_URL")
+    local_module_username: str = Field(default="", alias="CHESTNY_ZNAK_LOCAL_MODULE_USER")
+    local_module_password: str = Field(default="", alias="CHESTNY_ZNAK_LOCAL_MODULE_PASS")
+    marking_allow_offline_structural_fallback: bool = Field(
+        default=False,
+        alias="MARKING_ALLOW_OFFLINE_STRUCTURAL_FALLBACK",
+    )
+
 
 def get_settings() -> Settings:
     return Settings()

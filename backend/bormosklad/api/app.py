@@ -138,15 +138,19 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(InsufficientStockError)
     async def insufficient_stock_handler(
-        _request: Request, exc: InsufficientStockError
+        request: Request, exc: InsufficientStockError
     ) -> JSONResponse:
+        if request.url.path.startswith("/api/remap/1.2/"):
+            return remap_error_response(status.HTTP_409_CONFLICT, exc.message, code=exc.code)
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={"detail": exc.message, "code": exc.code},
         )
 
     @app.exception_handler(ClosedPeriodError)
-    async def closed_period_handler(_request: Request, exc: ClosedPeriodError) -> JSONResponse:
+    async def closed_period_handler(request: Request, exc: ClosedPeriodError) -> JSONResponse:
+        if request.url.path.startswith("/api/remap/1.2/"):
+            return remap_error_response(status.HTTP_409_CONFLICT, exc.message, code=exc.code)
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={"detail": exc.message, "code": exc.code},
@@ -199,21 +203,16 @@ def create_app() -> FastAPI:
             if pool is not None:
                 try:
                     async with pool.connection() as conn:
-                        cur1 = await conn.execute(
-                            "SELECT COUNT(*) FROM procrastinate_jobs WHERE status = 'todo'"
+                        cur = await conn.execute(
+                            "SELECT procrastinate_depth, sync_lag_count "
+                            "FROM public.get_system_metrics_snapshot()"
                         )
-                        r1 = await cur1.fetchone()
-                        depth = int(r1[0]) if r1 else 0
+                        snap = await cur.fetchone()
+                        if snap is not None:
+                            depth = int(snap[0])
+                            lag = int(snap[1])
                 except Exception:
                     depth = 0
-                try:
-                    async with pool.connection() as conn:
-                        cur2 = await conn.execute(
-                            "SELECT COUNT(*) FROM stock_sync_state WHERE dirty = TRUE"
-                        )
-                        r2 = await cur2.fetchone()
-                        lag = int(r2[0]) if r2 else 0
-                except Exception:
                     lag = 0
             metrics_cache["ts"] = now
             metrics_cache["depth"] = depth

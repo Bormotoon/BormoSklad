@@ -163,3 +163,114 @@ async def test_marketplace_sync_reconciliation_and_webhook_dlq(
             await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM warehouses WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
+
+
+@pytest.mark.integration
+async def test_f3_01_worker_deliver_webhook_http_and_dlq(
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify F3-01: deliver_webhook sends HTTP POST with requestId+HMAC, handles 200 & DLQ."""
+    import hashlib
+    import hmac
+    import socket
+
+    import httpx
+
+    from bormosklad.workers.tasks import deliver_webhook
+
+    def fake_getaddrinfo(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    tenant = await create_tenant(
+        admin_pool, TenantCreate(name="F3-01 Tenant", slug=f"f3-01-{uuid7().hex[:8]}")
+    )
+    try:
+        await create_webhook(
+            app_pool,
+            tenant.id,
+            WebhookCreate(
+                url="https://hooks.example.com/events",
+                action="CREATE",
+                entity_type="demand",
+                secret="wh-secret-123",
+            ),
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            d_ok_list = await enqueue_webhook_deliveries(
+                conn,
+                tenant_id=tenant.id,
+                entity_type="demand",
+                entity_id=uuid7(),
+                action="CREATE",
+                payload={"id": "ok-1"},
+            )
+            d_fail_list = await enqueue_webhook_deliveries(
+                conn,
+                tenant_id=tenant.id,
+                entity_type="demand",
+                entity_id=uuid7(),
+                action="CREATE",
+                payload={"id": "fail-1"},
+            )
+        d_ok = d_ok_list[0]
+        d_fail = d_fail_list[0]
+
+        seen_requests: list[httpx.Request] = []
+
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            seen_requests.append(request)
+            return httpx.Response(200, json={"ok": True})
+
+        res_ok = await deliver_webhook(
+            str(tenant.id),
+            str(d_ok),
+            pool=app_pool,
+            transport=httpx.MockTransport(ok_handler),
+        )
+        assert res_ok == "DELIVERED"
+        assert len(seen_requests) == 1
+        req = seen_requests[0]
+        assert "requestId" in dict(req.url.params)
+        expected_sig = hmac.new(b"wh-secret-123", req.content, hashlib.sha256).hexdigest()
+        assert req.headers.get("X-BormoSklad-Signature") == expected_sig
+
+        # Set attempt=5 and simulate 502 Bad Gateway -> must move to webhook_dlq
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            await conn.execute(
+                "UPDATE webhook_deliveries SET attempt = 5 WHERE tenant_id = %s AND id = %s",
+                (tenant.id, d_fail),
+            )
+
+        def fail_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(502, text="Bad Gateway")
+
+        res_dlq = await deliver_webhook(
+            str(tenant.id),
+            str(d_fail),
+            pool=app_pool,
+            transport=httpx.MockTransport(fail_handler),
+        )
+        assert res_dlq == "DLQ"
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            dlq_row = await (
+                await conn.execute(
+                    "SELECT last_error FROM webhook_dlq WHERE tenant_id = %s AND delivery_id = %s",
+                    (tenant.id, d_fail),
+                )
+            ).fetchone()
+            assert dlq_row is not None
+            assert "502" in str(dlq_row[0])
+    finally:
+        async with admin_pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "DELETE FROM procrastinate_jobs WHERE args->>'tenant_id' = %s",
+                (str(tenant.id),),
+            )
+            await conn.execute("DELETE FROM webhook_dlq WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM webhook_deliveries WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM webhooks WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))

@@ -25,19 +25,28 @@ from bormosklad.modules.reporting.service import (
 reports_router = APIRouter(prefix="/report", tags=["remap1.2-reports"])
 
 
-def _parse_range(moment_from: str | None, moment_to: str | None) -> tuple[datetime, datetime]:
+def _parse_dt_in_tz(raw: str, tz_name: str = "UTC") -> datetime:
+    from zoneinfo import ZoneInfo
+
+    dt = datetime.fromisoformat(raw.replace(" ", "T"))
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=ZoneInfo(tz_name)).astimezone(UTC)
+    return dt.astimezone(UTC)
+
+
+def parse_range(
+    moment_from: str | None,
+    moment_to: str | None,
+    *,
+    tz_name: str = "UTC",
+) -> tuple[datetime, datetime]:
     now = datetime.now(UTC)
-    dt_to = (
-        datetime.fromisoformat(moment_to.replace(" ", "T")).replace(tzinfo=UTC)
-        if moment_to
-        else now
-    )
-    dt_from = (
-        datetime.fromisoformat(moment_from.replace(" ", "T")).replace(tzinfo=UTC)
-        if moment_from
-        else dt_to - timedelta(days=30)
-    )
+    dt_to = _parse_dt_in_tz(moment_to, tz_name) if moment_to else now
+    dt_from = _parse_dt_in_tz(moment_from, tz_name) if moment_from else dt_to - timedelta(days=30)
     return dt_from, dt_to
+
+
+_parse_range = parse_range
 
 
 @reports_router.get("/stock/all")
@@ -114,8 +123,11 @@ async def report_turnover_all(
     moment_to: Annotated[str | None, Query(alias="momentTo")] = None,
 ) -> Response:
     rl_headers = check_rate_limit(auth)
-    dt_from, dt_to = _parse_range(moment_from, moment_to)
     pool = request.app.state.db_pool
+    from bormosklad.api.remap12.router import get_tenant_tz
+
+    tz_name = await get_tenant_tz(pool, auth.tenant_id)
+    dt_from, dt_to = _parse_range(moment_from, moment_to, tz_name=tz_name)
     rows = await get_turnover_report(
         pool, auth.tenant_id, dt_from, dt_to, can_view_cost=auth.can_view_cost
     )
@@ -140,7 +152,11 @@ async def report_profit(
     moment_to: Annotated[str | None, Query(alias="momentTo")] = None,
 ) -> Response:
     rl_headers = check_rate_limit(auth)
-    dt_from, dt_to = _parse_range(moment_from, moment_to)
+    pool = request.app.state.db_pool
+    from bormosklad.api.remap12.router import get_tenant_tz
+
+    tz_name = await get_tenant_tz(pool, auth.tenant_id)
+    dt_from, dt_to = _parse_range(moment_from, moment_to, tz_name=tz_name)
     mode = (
         "employee"
         if group_by == "byemployee"
@@ -148,7 +164,6 @@ async def report_profit(
         if group_by == "bycounterparty"
         else "product"
     )
-    pool = request.app.state.db_pool
     rows = await get_profitability_report(
         pool,
         auth.tenant_id,

@@ -59,6 +59,27 @@ pub fn validate_marking_permissive(
     }
 }
 
+/// Encodes a UTF-8 string into CP866 bytes for ESC/POS Cyrillic thermal printers.
+#[must_use]
+pub fn encode_cp866(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let b = match ch {
+            '\u{0000}'..='\u{007F}' => ch as u8,
+            'А'..='П' => u8::try_from(ch as u32 - 'А' as u32 + 0x80).unwrap_or(b'?'),
+            'Р'..='Я' => u8::try_from(ch as u32 - 'Р' as u32 + 0x90).unwrap_or(b'?'),
+            'а'..='п' => u8::try_from(ch as u32 - 'а' as u32 + 0xA0).unwrap_or(b'?'),
+            'р'..='я' => u8::try_from(ch as u32 - 'р' as u32 + 0xE0).unwrap_or(b'?'),
+            'Ё' => 0xF0,
+            'ё' => 0xF1,
+            '№' => 0xFC,
+            _ => b'?',
+        };
+        out.push(b);
+    }
+    out
+}
+
 /// Generates ESC/POS raw receipt bytes for thermal receipt printers (with CP866).
 #[must_use]
 pub fn build_escpos_receipt(store_name: &str, doc_number: &str, total_minor: i64) -> Vec<u8> {
@@ -69,9 +90,11 @@ pub fn build_escpos_receipt(store_name: &str, doc_number: &str, total_minor: i64
     let mut buf = Vec::new();
     // ESC @ (Initialize printer) + ESC t 17 (CP866 Cyrillic code page)
     buf.extend_from_slice(&[0x1B, 0x40, 0x1B, 0x74, 0x11]);
-    buf.extend_from_slice(format!("{store_name}\n").as_bytes());
-    buf.extend_from_slice(format!("Receipt: {doc_number}\n").as_bytes());
-    buf.extend_from_slice(format!("TOTAL: {sign}{whole}.{kopeks:02} RUB\n\n\n").as_bytes());
+    buf.extend_from_slice(&encode_cp866(&format!("{store_name}\n")));
+    buf.extend_from_slice(&encode_cp866(&format!("Receipt: {doc_number}\n")));
+    buf.extend_from_slice(&encode_cp866(&format!(
+        "TOTAL: {sign}{whole}.{kopeks:02} RUB\n\n\n"
+    )));
     // GS V 0 (Full cut)
     buf.extend_from_slice(&[0x1D, 0x56, 0x00]);
     buf
@@ -150,6 +173,16 @@ impl OfflineSyncQueue {
         }
     }
 
+    /// Return `Sending` receipts back to `Pending` after a network failure so they can retry.
+    pub fn nack_failed(&mut self, sync_ids: &[String]) {
+        let nack_set: HashSet<&str> = sync_ids.iter().map(String::as_str).collect();
+        for (r, st) in self.receipts.iter_mut().zip(self.statuses.iter_mut()) {
+            if *st == SyncStatus::Sending && nack_set.contains(r.sync_id.as_str()) {
+                *st = SyncStatus::Pending;
+            }
+        }
+    }
+
     /// Convenience two-phase drain for callers that immediately ack.
     pub fn drain_pending(&mut self) -> Vec<OfflineReceipt> {
         let claimed = self.claim_pending();
@@ -215,5 +248,35 @@ mod tests {
         let neg_bytes = build_escpos_receipt("Store 1", "CHK-2", -5000);
         let neg_text = String::from_utf8_lossy(&neg_bytes);
         assert!(neg_text.contains("TOTAL: -0.50 RUB"));
+
+        let cyr_bytes = build_escpos_receipt("Магазин №1 Ёжик", "Ч-1", 10_0000);
+        // 'М' = 0x8C, 'а' = 0xA0, '№' = 0xFC, 'Ё' = 0xF0
+        assert!(cyr_bytes.contains(&0x8C));
+        assert!(cyr_bytes.contains(&0xA0));
+        assert!(cyr_bytes.contains(&0xFC));
+        assert!(cyr_bytes.contains(&0xF0));
+    }
+
+    #[test]
+    fn offline_queue_claim_nack_retry_ack() {
+        let mut queue = OfflineSyncQueue::default();
+        assert!(queue.enqueue_receipt(OfflineReceipt {
+            sync_id: "s-1".to_string(),
+            shift_id: "sh-1".to_string(),
+            total_minor: 50_0000,
+            synced: false,
+        }));
+        let claimed = queue.claim_pending();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(queue.pending_count(), 0);
+
+        queue.nack_failed(&["s-1".to_string()]);
+        assert_eq!(queue.pending_count(), 1);
+
+        let retried = queue.claim_pending();
+        assert_eq!(retried.len(), 1);
+        queue.ack_synced(&["s-1".to_string()]);
+        assert_eq!(queue.pending_count(), 0);
+        assert!(queue.claim_pending().is_empty());
     }
 }

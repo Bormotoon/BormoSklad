@@ -57,7 +57,7 @@ async def batch_expand_entities(
     permitted: bool = True,
     can_view_cost: bool = True,
 ) -> list[dict[str, Any]]:
-    """Batch-load expanded refs (`agent`, `organization`, `store`, `assortment`) via ANY($1)."""
+    """Iterative multi-hop DataLoader expanding `a.b.c` via `WHERE id = ANY($1)` per level."""
     paths = parse_expand_paths(expand_param, limit=limit)
     if not paths or not rows:
         return rows
@@ -73,95 +73,145 @@ async def batch_expand_entities(
         "state": (document_states_table, "state"),
     }
 
-    def _collect_refs(node: dict[str, Any], path: list[str], depth: int = 0) -> None:
-        if depth >= len(path):
-            return
-        seg = path[depth]
-        val = node.get(seg)
-        if seg == "positions" and isinstance(val, dict):
-            pos_rows = cast("dict[str, Any]", val).get("rows")
-            if isinstance(pos_rows, list):
-                for prow in cast("list[Any]", pos_rows):
-                    if isinstance(prow, dict):
-                        _collect_refs(cast("dict[str, Any]", prow), path, depth + 1)
-            return
-        if isinstance(val, dict):
-            val_d = cast("dict[str, Any]", val)
-            meta = val_d.get("meta")
-            if isinstance(meta, dict):
-                href = cast("dict[str, Any]", meta).get("href")
-                if isinstance(href, str) and seg in field_table_map:
-                    ids_by_field.setdefault(seg, set()).add(extract_uuid_from_href(href))
-            if depth + 1 < len(path):
-                _collect_refs(val_d, path, depth + 1)
+    for level in range(MAX_EXPAND_DEPTH):
+        ids_by_field: dict[str, set[UUID]] = {}
 
-    ids_by_field: dict[str, set[UUID]] = {}
-    for row in rows:
-        for path in paths:
-            _collect_refs(row, path)
+        def _collect_at_level(
+            node: dict[str, Any],
+            path: list[str],
+            depth: int = 0,
+            *,
+            target_level: int = level,
+            collected: dict[str, set[UUID]] = ids_by_field,
+        ) -> None:
+            if depth >= len(path):
+                return
+            seg = path[depth]
+            val = node.get(seg)
+            if seg == "positions" and isinstance(val, dict):
+                pos_rows = cast("dict[str, Any]", val).get("rows")
+                if isinstance(pos_rows, list):
+                    for prow in cast("list[Any]", pos_rows):
+                        if isinstance(prow, dict):
+                            _collect_at_level(
+                                cast("dict[str, Any]", prow),
+                                path,
+                                depth + 1,
+                                target_level=target_level,
+                                collected=collected,
+                            )
+                return
+            if isinstance(val, dict):
+                val_d = cast("dict[str, Any]", val)
+                if depth == target_level:
+                    meta = val_d.get("meta")
+                    if isinstance(meta, dict):
+                        href = cast("dict[str, Any]", meta).get("href")
+                        if isinstance(href, str) and seg in field_table_map:
+                            collected.setdefault(seg, set()).add(extract_uuid_from_href(href))
+                elif depth < target_level:
+                    _collect_at_level(
+                        val_d,
+                        path,
+                        depth + 1,
+                        target_level=target_level,
+                        collected=collected,
+                    )
 
-    loaded: dict[str, dict[UUID, dict[str, Any]]] = {}
+        for row in rows:
+            for path in paths:
+                if len(path) > level:
+                    _collect_at_level(row, path)
 
-    for field, ids in ids_by_field.items():
-        if not ids or field not in field_table_map:
+        if not ids_by_field:
             continue
-        tbl, entity_type = field_table_map[field]
-        if not permitted:
-            loaded[field] = {
-                eid: {"meta": build_meta(base_url, entity_type, eid, permitted=False)}
-                for eid in ids
-            }
-            continue
 
-        stmt = sa.select(tbl).where(
-            tbl.c.tenant_id == tenant_id,
-            tbl.c.id == sa.any_(sa.literal(list(ids))),
-        )
-        fetched = await fetch_all_sa(conn, stmt)
+        loaded: dict[str, dict[UUID, dict[str, Any]]] = {}
+        for field, ids in ids_by_field.items():
+            if not ids or field not in field_table_map:
+                continue
+            tbl, entity_type = field_table_map[field]
+            if not permitted:
+                loaded[field] = {
+                    eid: {"meta": build_meta(base_url, entity_type, eid, permitted=False)}
+                    for eid in ids
+                }
+                continue
 
-        loaded[field] = {}
-        for item in fetched:
-            eid = item["id"]
-            actual_type = str(item.get("kind", "product")) if field == "assortment" else entity_type
-            payload: dict[str, Any] = {
-                "meta": build_meta(base_url, actual_type, eid),
-                "id": str(eid),
-                "name": item.get("name"),
-            }
-            if "code" in item and item["code"] is not None:
-                payload["code"] = item["code"]
-            if field == "assortment" and can_view_cost and "buy_price_minor" in item:
-                payload["buyPrice"] = {"value": int(item["buy_price_minor"]) // 100}
-            loaded[field][eid] = payload
+            stmt = sa.select(tbl).where(
+                tbl.c.tenant_id == tenant_id,
+                tbl.c.id == sa.any_(sa.literal(list(ids))),
+            )
+            fetched = await fetch_all_sa(conn, stmt)
 
-    def _apply_refs(node: dict[str, Any], path: list[str], depth: int = 0) -> None:
-        if depth >= len(path):
-            return
-        seg = path[depth]
-        val = node.get(seg)
-        if seg == "positions" and isinstance(val, dict):
-            pos_rows = cast("dict[str, Any]", val).get("rows")
-            if isinstance(pos_rows, list):
-                for prow in cast("list[Any]", pos_rows):
-                    if isinstance(prow, dict):
-                        _apply_refs(cast("dict[str, Any]", prow), path, depth + 1)
-            return
-        if isinstance(val, dict):
-            val_d = cast("dict[str, Any]", val)
-            meta = val_d.get("meta")
-            if isinstance(meta, dict):
-                href = cast("dict[str, Any]", meta).get("href")
-                if isinstance(href, str):
-                    eid = extract_uuid_from_href(href)
-                    if eid in loaded.get(seg, {}):
-                        node[seg] = dict(loaded[seg][eid])
-            if depth + 1 < len(path):
-                sub = node.get(seg)
-                if isinstance(sub, dict):
-                    _apply_refs(cast("dict[str, Any]", sub), path, depth + 1)
+            loaded[field] = {}
+            for item in fetched:
+                eid = item["id"]
+                actual_type = (
+                    str(item.get("kind", "product")) if field == "assortment" else entity_type
+                )
+                payload: dict[str, Any] = {
+                    "meta": build_meta(base_url, actual_type, eid),
+                    "id": str(eid),
+                    "name": item.get("name"),
+                }
+                if "code" in item and item["code"] is not None:
+                    payload["code"] = item["code"]
+                if field == "assortment" and can_view_cost and "buy_price_minor" in item:
+                    payload["buyPrice"] = {"value": int(item["buy_price_minor"]) // 100}
+                if field == "contract" and item.get("counterparty_id") is not None:
+                    payload["agent"] = {
+                        "meta": build_meta(base_url, "counterparty", item["counterparty_id"])
+                    }
+                loaded[field][eid] = payload
 
-    for row in rows:
-        for path in paths:
-            _apply_refs(row, path)
+        def _apply_at_level(
+            node: dict[str, Any],
+            path: list[str],
+            depth: int = 0,
+            *,
+            target_level: int = level,
+            loaded_map: dict[str, dict[UUID, dict[str, Any]]] = loaded,
+        ) -> None:
+            if depth >= len(path):
+                return
+            seg = path[depth]
+            val = node.get(seg)
+            if seg == "positions" and isinstance(val, dict):
+                pos_rows = cast("dict[str, Any]", val).get("rows")
+                if isinstance(pos_rows, list):
+                    for prow in cast("list[Any]", pos_rows):
+                        if isinstance(prow, dict):
+                            _apply_at_level(
+                                cast("dict[str, Any]", prow),
+                                path,
+                                depth + 1,
+                                target_level=target_level,
+                                loaded_map=loaded_map,
+                            )
+                return
+            if isinstance(val, dict):
+                val_d = cast("dict[str, Any]", val)
+                if depth == target_level:
+                    meta = val_d.get("meta")
+                    if isinstance(meta, dict):
+                        href = cast("dict[str, Any]", meta).get("href")
+                        if isinstance(href, str):
+                            eid = extract_uuid_from_href(href)
+                            if eid in loaded_map.get(seg, {}):
+                                node[seg] = dict(loaded_map[seg][eid])
+                elif depth < target_level:
+                    _apply_at_level(
+                        val_d,
+                        path,
+                        depth + 1,
+                        target_level=target_level,
+                        loaded_map=loaded_map,
+                    )
+
+        for row in rows:
+            for path in paths:
+                if len(path) > level:
+                    _apply_at_level(row, path)
 
     return rows

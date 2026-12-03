@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -18,8 +19,6 @@ from bormosklad.modules.iam.service import create_tenant
 from tests.conftest import APP_DATABASE_URL
 
 if TYPE_CHECKING:
-    from uuid import UUID
-
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
@@ -246,7 +245,54 @@ async def test_remap12_full_contract_flow(
             assert rep_r.status_code == 200
             assert "X-RateLimit-Remaining" in rep_r.headers
 
+            # F3-05: MCP notifications/initialized -> 202, malformed JSON -> -32700
+            mcp_notif = await client.post(
+                "/mcp",
+                headers=headers,
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+            assert mcp_notif.status_code == 202
+
+            mcp_bad = await client.post(
+                "/mcp",
+                headers={**headers, "Content-Type": "application/json"},
+                content=b"{not-valid-json",
+            )
+            assert mcp_bad.status_code == 200
+            assert mcp_bad.json()["error"]["code"] == -32700
+
+            # F3-05: Multi-hop expand (contract.agent) via batch_expand_entities
+            from bormosklad.api.remap12.dataloader import batch_expand_entities
+            from bormosklad.api.remap12.meta import build_meta
+            from bormosklad.core.config import get_settings
+            from bormosklad.core.db import tenant_tx
+            from bormosklad.modules.catalog.schemas import ContractCreate, CounterpartyCreate
+            from bormosklad.modules.catalog.service import create_contract, create_counterparty
+
+            cp = await create_counterparty(pool, tenant_id, CounterpartyCreate(name="Expand Agent"))
+            contract = await create_contract(
+                pool,
+                tenant_id,
+                ContractCreate(
+                    name="Contract 1",
+                    counterparty_id=cp.id,
+                    organization_id=UUID(str(org["id"])),
+                ),
+            )
+            base_url = get_settings().base_url
+            async with tenant_tx(pool, tenant_id) as conn:
+                expanded = await batch_expand_entities(
+                    conn,
+                    tenant_id=tenant_id,
+                    base_url=base_url,
+                    rows=[{"contract": {"meta": build_meta(base_url, "contract", contract.id)}}],
+                    expand_param="contract.agent",
+                    limit=10,
+                )
+            assert expanded[0]["contract"]["agent"]["name"] == "Expand Agent"
+
     async with admin_pool.connection() as conn, conn.transaction():
+        await conn.execute("DELETE FROM contracts WHERE tenant_id = %s", (tenant_id,))
         await conn.execute("DELETE FROM fifo_cost_layers WHERE tenant_id = %s", (tenant_id,))
         await conn.execute("DELETE FROM stock_ledger WHERE tenant_id = %s", (tenant_id,))
         await conn.execute("DELETE FROM stock_balances WHERE tenant_id = %s", (tenant_id,))

@@ -53,7 +53,7 @@ def mask_cost_fields(payload: Any, *, can_view_cost: bool) -> Any:
         return {
             k: mask_cost_fields(v, can_view_cost=False)
             for k, v in mapping.items()
-            if k not in ("buyPrice", "cost", "margin")
+            if k not in ("buyPrice", "cost", "margin", "sellCost", "profit")
         }
     return payload
 
@@ -288,7 +288,13 @@ def serialize_document_remap(
             "discount": Decimal(int(ln.get("discount_bps", 0))) / Decimal("100"),
             "vat": int(ln.get("vat_rate", 0)),
             "reserve": Decimal(str(ln.get("reserve_qty", 0))),
-            "assortment": {"meta": build_meta(base_url, "product", ln["assortment_id"])},
+            "assortment": {
+                "meta": build_meta(
+                    base_url,
+                    str(ln.get("assortment_kind") or "product"),
+                    ln["assortment_id"],
+                )
+            },
         }
         if can_view_cost:
             p["cost"] = minor_to_kopeks(int(ln.get("computed_cost_minor", 0)))

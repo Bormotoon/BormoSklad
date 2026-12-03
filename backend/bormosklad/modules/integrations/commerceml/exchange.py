@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from decimal import Decimal
 from typing import Any, cast
@@ -29,14 +30,23 @@ class CommerceMLOrder(BaseModel):
     sum_minor: MinorMoney
 
 
-def _decode_xml_input(xml_input: str | bytes) -> str:
+def decode_xml_input(xml_input: str | bytes) -> str:
     if isinstance(xml_input, bytes):
         head = xml_input[:256].decode("ascii", errors="ignore").lower()
         if "windows-1251" in head or "cp1251" in head:
             text = xml_input.decode("windows-1251")
-            return text.replace("windows-1251", "utf-8").replace("WINDOWS-1251", "utf-8")
+            return re.sub(
+                r'(<\?xml\b[^?]*?encoding=["\'])(?:windows-1251|cp1251)(["\'][^?]*\?>)',
+                r"\1utf-8\2",
+                text,
+                count=1,
+                flags=re.IGNORECASE,
+            )
         return xml_input.decode("utf-8")
     return xml_input
+
+
+_decode_xml_input = decode_xml_input
 
 
 def _safe_parse_xml(xml_input: str | bytes) -> ET.Element:
@@ -89,7 +99,13 @@ def export_commerceml_catalog(items: list[dict[str, Any]]) -> tuple[str, str]:
             for bc in cast("list[Any]", raw_barcodes):
                 if isinstance(bc, dict):
                     bc_d = cast("dict[str, Any]", bc)
-                    bc_val = str(bc_d.get("ean13") or bc_d.get("code128") or "")
+                    bc_val = str(
+                        bc_d.get("ean13")
+                        or bc_d.get("code128")
+                        or bc_d.get("gtin")
+                        or bc_d.get("value")
+                        or ""
+                    )
                 else:
                     bc_val = str(bc)
                 if bc_val:

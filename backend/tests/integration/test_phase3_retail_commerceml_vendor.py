@@ -44,7 +44,9 @@ async def test_phase3_pos_fiscal_marking_commerceml_and_vendor(
     # 1. Chestny ZNAK 1.5s timeout -> Local Module fallback
     slow_client = StubGisMtClient(delay_sec=2.0)
     res_fallback = await validate_datamatrix_permissive(
-        "010460000000000121abc", online_client=slow_client
+        "010460000000000121abc",
+        online_client=slow_client,
+        allow_offline_structural_fallback=True,
     )
     assert res_fallback.source == "LOCAL_MODULE_FALLBACK"
     assert res_fallback.valid is True
@@ -75,7 +77,10 @@ async def test_phase3_pos_fiscal_marking_commerceml_and_vendor(
     assert parsed_orders[0].sum_minor == 500_0000
 
     # 4. POS API 1.0 + Vendor API 1.0 (JTI replay protection)
+    from bormosklad.api.pos10.router import get_marking_clients
+
     app = create_app()
+    app.dependency_overrides[get_marking_clients] = lambda: (StubGisMtClient(valid=True), None)
     pool = create_db_pool(APP_DATABASE_URL, min_size=1, max_size=4)
     async with pool:
         app.state.db_pool = pool
@@ -136,6 +141,14 @@ async def test_phase3_pos_fiscal_marking_commerceml_and_vendor(
                 )
                 assert close_r.status_code == 200
                 assert close_r.json()["status"] == "CLOSED"
+
+                # Cash op on closed shift must be rejected
+                closed_cash_r = await c.post(
+                    "/api/posap/1.0/entity/retaildrawercashin",
+                    json={"retail_shift_id": shift["id"], "amount_minor": 100_0000},
+                    headers=headers,
+                )
+                assert closed_cash_r.status_code == 400
 
                 # Vendor API 1.0 install + JTI replay block
                 v_jwt = issue_vendor_jwt(app_uid="my-app", tenant_id=tenant.id)

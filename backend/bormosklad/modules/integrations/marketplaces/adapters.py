@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
@@ -84,6 +86,27 @@ class InMemoryStubAdapter:
         return {sku: self.storefront.get(sku, 0) for sku in external_skus}
 
 
+def parse_retry_after(raw: str | None) -> float:
+    if not raw or not raw.strip():
+        return 1.0
+    s = raw.strip()
+    try:
+        return min(5.0, max(0.05, float(s)))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt.astimezone(UTC) - datetime.now(UTC)).total_seconds()
+        return min(5.0, max(0.05, delta))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+_parse_retry_after = parse_retry_after
+
+
 async def _request_with_retry_after(
     client: httpx.AsyncClient,
     method: str,
@@ -96,8 +119,8 @@ async def _request_with_retry_after(
     for attempt in range(max_retries + 1):
         resp = await client.request(method, url, headers=headers, json=json)
         if resp.status_code == 429 and attempt < max_retries:
-            retry_sec = int(resp.headers.get("Retry-After", "1"))
-            await asyncio.sleep(min(5.0, max(0.05, retry_sec)))
+            retry_sec = _parse_retry_after(resp.headers.get("Retry-After"))
+            await asyncio.sleep(retry_sec)
             continue
         return resp
     raise RuntimeError("Exceeded max retries")
@@ -172,7 +195,38 @@ class OzonHttpAdapter:
         return SyncBatchResult(succeeded=succeeded, failed=failed)
 
     async def fetch_stocks(self, external_skus: Sequence[str]) -> dict[str, int]:
-        return {sku: 0 for sku in external_skus}
+        out: dict[str, int] = {sku: 0 for sku in external_skus}
+        if not external_skus:
+            return out
+        headers = {"Client-Id": self.client_id, "Api-Key": self.api_key}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=15.0)
+        try:
+            for i in range(0, len(external_skus), 1000):
+                chunk = list(external_skus[i : i + 1000])
+                resp = await _request_with_retry_after(
+                    http,
+                    "POST",
+                    f"{self.base_url}/v4/product/info/stocks",
+                    headers=headers,
+                    json={"filter": {"offer_id": chunk, "visibility": "ALL"}, "limit": 1000},
+                )
+                if resp.status_code >= 400:
+                    continue
+                data: dict[str, Any] = resp.json()
+                items = data.get("items") or data.get("result", {}).get("items", [])
+                for entry in items:
+                    offer_id = str(entry.get("offer_id", ""))
+                    if offer_id not in out:
+                        continue
+                    total = 0
+                    for st in entry.get("stocks", []):
+                        total += max(0, int(st.get("present", 0)) - int(st.get("reserved", 0)))
+                    out[offer_id] = total
+        finally:
+            if own:
+                await http.aclose()
+        return out
 
 
 class WildberriesHttpAdapter:
@@ -197,36 +251,68 @@ class WildberriesHttpAdapter:
         succeeded: list[DirtySyncItem] = []
         failed: list[tuple[DirtySyncItem, str]] = []
         headers = {"Authorization": self.api_token}
+        by_wh: dict[str, list[DirtySyncItem]] = {}
+        for it in items:
+            wh_key = it.external_warehouse_id or self.warehouse_id
+            by_wh.setdefault(wh_key, []).append(it)
         own = self._client is None
         http = self._client or httpx.AsyncClient(timeout=15.0)
         try:
-            for i in range(0, len(items), 1000):
-                chunk = items[i : i + 1000]
-                wh_id = chunk[0].external_warehouse_id or self.warehouse_id
-                payload = {
-                    "stocks": [{"sku": it.external_sku, "amount": it.target_qty} for it in chunk]
-                }
-                try:
-                    resp = await _request_with_retry_after(
-                        http,
-                        "PUT",
-                        f"{self.base_url}/api/v3/stocks/{wh_id}",
-                        headers=headers,
-                        json=payload,
-                    )
-                    if resp.status_code >= 400:
-                        failed.extend((it, f"WB HTTP {resp.status_code}") for it in chunk)
-                    else:
-                        succeeded.extend(chunk)
-                except httpx.HTTPError as exc:
-                    failed.extend((it, str(exc)) for it in chunk)
+            for wh_id, wh_items in by_wh.items():
+                for i in range(0, len(wh_items), 1000):
+                    chunk = wh_items[i : i + 1000]
+                    payload = {
+                        "stocks": [
+                            {"sku": it.external_sku, "amount": it.target_qty} for it in chunk
+                        ]
+                    }
+                    try:
+                        resp = await _request_with_retry_after(
+                            http,
+                            "PUT",
+                            f"{self.base_url}/api/v3/stocks/{wh_id}",
+                            headers=headers,
+                            json=payload,
+                        )
+                        if resp.status_code >= 400:
+                            failed.extend((it, f"WB HTTP {resp.status_code}") for it in chunk)
+                        else:
+                            succeeded.extend(chunk)
+                    except httpx.HTTPError as exc:
+                        failed.extend((it, str(exc)) for it in chunk)
         finally:
             if own:
                 await http.aclose()
         return SyncBatchResult(succeeded=succeeded, failed=failed)
 
     async def fetch_stocks(self, external_skus: Sequence[str]) -> dict[str, int]:
-        return {sku: 0 for sku in external_skus}
+        out: dict[str, int] = {sku: 0 for sku in external_skus}
+        if not external_skus:
+            return out
+        headers = {"Authorization": self.api_token}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=15.0)
+        try:
+            for i in range(0, len(external_skus), 1000):
+                chunk = list(external_skus[i : i + 1000])
+                resp = await _request_with_retry_after(
+                    http,
+                    "POST",
+                    f"{self.base_url}/api/v3/stocks/{self.warehouse_id}",
+                    headers=headers,
+                    json={"skus": chunk},
+                )
+                if resp.status_code >= 400:
+                    continue
+                data: dict[str, Any] = resp.json()
+                for entry in data.get("stocks", []):
+                    sku = str(entry.get("sku", ""))
+                    if sku in out:
+                        out[sku] = int(entry.get("amount", 0))
+        finally:
+            if own:
+                await http.aclose()
+        return out
 
 
 class YandexMarketHttpAdapter:
@@ -254,13 +340,16 @@ class YandexMarketHttpAdapter:
         own = self._client is None
         http = self._client or httpx.AsyncClient(timeout=15.0)
         try:
+            updated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
             for i in range(0, len(items), 500):
                 chunk = items[i : i + 500]
                 payload = {
                     "skus": [
                         {
                             "sku": it.external_sku,
-                            "items": [{"count": it.target_qty, "type": "FIT"}],
+                            "items": [
+                                {"count": it.target_qty, "type": "FIT", "updatedAt": updated_at}
+                            ],
                         }
                         for it in chunk
                     ]
@@ -285,7 +374,40 @@ class YandexMarketHttpAdapter:
         return SyncBatchResult(succeeded=succeeded, failed=failed)
 
     async def fetch_stocks(self, external_skus: Sequence[str]) -> dict[str, int]:
-        return {sku: 0 for sku in external_skus}
+        out: dict[str, int] = {sku: 0 for sku in external_skus}
+        if not external_skus:
+            return out
+        headers = {"Authorization": f"Bearer {self.oauth_token}"}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=15.0)
+        try:
+            for i in range(0, len(external_skus), 500):
+                chunk = list(external_skus[i : i + 500])
+                resp = await _request_with_retry_after(
+                    http,
+                    "POST",
+                    f"{self.base_url}/campaigns/{self.campaign_id}/offers/stocks",
+                    headers=headers,
+                    json={"skus": chunk},
+                )
+                if resp.status_code >= 400:
+                    continue
+                data: dict[str, Any] = resp.json()
+                skus_list = data.get("result", {}).get("skus") or data.get("skus", [])
+                for entry in skus_list:
+                    sku = str(entry.get("sku", ""))
+                    if sku not in out:
+                        continue
+                    fit_sum = sum(
+                        int(st.get("count", 0))
+                        for st in entry.get("items", [])
+                        if st.get("type", "FIT") == "FIT"
+                    )
+                    out[sku] = fit_sum
+        finally:
+            if own:
+                await http.aclose()
+        return out
 
 
 async def sync_channel_batch(
@@ -350,16 +472,18 @@ async def reconcile_channel(
         return 0
 
     async with tenant_tx(pool, tenant_id) as conn:
-        for wh_id, assort_id in mismatched:
-            await conn.execute(
-                """
-                UPDATE stock_sync_state
-                SET version = version + 1, updated_at = NOW()
-                WHERE tenant_id = %s
-                  AND channel_id = %s
-                  AND warehouse_id = %s
-                  AND assortment_id = %s
-                """,
-                (tenant_id, channel_id, wh_id, assort_id),
-            )
+        wh_ids = [wh_id for wh_id, _ in mismatched]
+        assort_ids = [a_id for _, a_id in mismatched]
+        await conn.execute(
+            """
+            UPDATE stock_sync_state AS s
+            SET version = s.version + 1, updated_at = NOW()
+            FROM unnest(%s::uuid[], %s::uuid[]) AS v(wh_id, a_id)
+            WHERE s.tenant_id = %s
+              AND s.channel_id = %s
+              AND s.warehouse_id = v.wh_id
+              AND s.assortment_id = v.a_id
+            """,
+            (wh_ids, assort_ids, tenant_id, channel_id),
+        )
     return len(mismatched)

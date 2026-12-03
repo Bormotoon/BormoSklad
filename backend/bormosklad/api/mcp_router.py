@@ -3,38 +3,55 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response, status
 from pydantic import ValidationError
 
 from bormosklad import __version__
-from bormosklad.api.v2.deps import AuthDep, DbPoolDep
+from bormosklad.api.v2.deps import AuthDep, DbPoolDep, has_scope
 from bormosklad.core.db import tenant_tx
-from bormosklad.core.errors import BormoSkladError
+from bormosklad.core.errors import BormoSkladError, PermissionDeniedError
 from bormosklad.modules.docs.schemas import DocType, DocumentCreate
-from bormosklad.modules.iam.rbac import record_audit_event
+from bormosklad.modules.iam.rbac import check_employee_abac, record_audit_event
 from bormosklad.modules.integrations.mcp.server import (
     MCP_PROTOCOL_VERSION,
     MCP_TOOLS,
     execute_mcp_tool,
 )
-from bormosklad.services.posting import create_document
+from bormosklad.services.posting import create_document_in_tx
 
 mcp_router = APIRouter(prefix="/mcp", tags=["mcp"])
 
 
-@mcp_router.post("")
+@mcp_router.post("", response_model=None)
 async def mcp_rpc(
     request: Request,
     pool: DbPoolDep,
     auth: AuthDep,
-) -> dict[str, Any]:
-    body: dict[str, Any] = await request.json()
+) -> dict[str, Any] | Response:
+    try:
+        body_raw: Any = await request.json()
+    except (ValueError, TypeError):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32700, "message": "Parse error"},
+        }
+    if not isinstance(body_raw, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
+    body: dict[str, Any] = cast("dict[str, Any]", body_raw)
     rpc_id = body.get("id")
     method = str(body.get("method", ""))
     params: dict[str, Any] = body.get("params") or {}
+
+    if method == "notifications/initialized":
+        return Response(status_code=status.HTTP_202_ACCEPTED)
 
     if method == "initialize":
         return {
@@ -56,6 +73,25 @@ async def mcp_rpc(
     if method == "tools/call":
         tool_name = str(params.get("name", ""))
         args: dict[str, Any] = params.get("arguments") or {}
+        tool_scope_map = {
+            "get_stock_balances": "inventory:read",
+            "get_profitability_summary": "reporting:read",
+            "list_orders": "docs:read",
+            "create_draft_document": "docs:write",
+        }
+        required_scope = tool_scope_map.get(tool_name)
+        if required_scope is not None and not has_scope(auth, required_scope):
+            raise PermissionDeniedError(f"Missing required scope: {required_scope}")
+        if auth.actor_id is not None and tool_name == "get_stock_balances":
+            wh_arg = args.get("warehouse_id")
+            if wh_arg is not None:
+                async with tenant_tx(pool, auth.tenant_id) as conn:
+                    await check_employee_abac(
+                        conn,
+                        tenant_id=auth.tenant_id,
+                        employee_id=auth.actor_id,
+                        warehouse_id=UUID(str(wh_arg)),
+                    )
         try:
             if tool_name == "create_draft_document":
                 doc_type: DocType = args["doc_type"]
@@ -66,8 +102,8 @@ async def mcp_rpc(
                     applicable=False,
                     positions=[],
                 )
-                created = await create_document(pool, auth.tenant_id, doc_create)
                 async with tenant_tx(pool, auth.tenant_id) as conn:
+                    created = await create_document_in_tx(conn, auth.tenant_id, doc_create)
                     await record_audit_event(
                         conn,
                         tenant_id=auth.tenant_id,
