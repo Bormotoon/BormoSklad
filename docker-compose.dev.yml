@@ -19,3 +19,9 @@ services:
       interval: 2s
       timeout: 2s
       retries: 15
+
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    profiles: ["office-print"]
+    ports:
+      - "3000:3000"

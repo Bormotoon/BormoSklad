@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 
 from bormosklad import __version__
 from bormosklad.api.mcp_router import mcp_router
+from bormosklad.api.pos10.router import pos10_router
 from bormosklad.api.remap12.router import (
     RateLimitExceededError,
     StrictGzipRequiredError,
@@ -18,6 +19,7 @@ from bormosklad.api.remap12.router import (
     remap_error_response,
 )
 from bormosklad.api.v2.router import api_v2_router
+from bormosklad.api.vendor10 import vendor10_router
 from bormosklad.core.config import get_settings
 from bormosklad.core.db import create_db_pool
 from bormosklad.core.errors import (
@@ -107,6 +109,8 @@ def create_app() -> FastAPI:
 
     app.include_router(api_v2_router)
     app.include_router(remap12_router)
+    app.include_router(pos10_router)
+    app.include_router(vendor10_router)
     app.include_router(mcp_router)
     return app
 

@@ -42,12 +42,12 @@
 
 ## Phase 3: Offline Retail (POS), Compliance & Ecosystem *(Months 8–10)*
 
-- [ ] **P3-01** Offline POS & TSD client (`apps/pos/`: Tauri v2 + SQLite WAL + React UI, < 15 MB binary).
-- [ ] **P3-02** POS API 1.0 (`/api/posap/1.0/`) & Fiscal API 1.0 adapter (RSA `X-Lognex-Fiscal-Signature`).
-- [ ] **P3-03** Chestny ZNAK (GIS MT) permissive mode plugin (1.5s timeout → Local Module fallback).
-- [ ] **P3-04** 1C CommerceML 2.0 exchange adapter.
-- [ ] **P3-05** Vendor API 1.0 (JWT + JTI replay protection, `<widgets>`, `<buttons>`, `POST /context/{contextKey}`, JS Widget SDK).
-- [ ] **P3-06** Optional Gotenberg Docker profile for `.xlsx`/`.docx` `customtemplate` rendering.
+- [x] **P3-01** Offline POS & TSD client (`apps/pos/`: Tauri v2 + SQLite WAL + React UI, < 15 MB binary).
+- [x] **P3-02** POS API 1.0 (`/api/posap/1.0/`) & Fiscal API 1.0 adapter (RSA `X-Lognex-Fiscal-Signature`).
+- [x] **P3-03** Chestny ZNAK (GIS MT) permissive mode plugin (1.5s timeout → Local Module fallback).
+- [x] **P3-04** 1C CommerceML 2.0 exchange adapter.
+- [x] **P3-05** Vendor API 1.0 (JWT + JTI replay protection, `<widgets>`, `<buttons>`, `POST /context/{contextKey}`, JS Widget SDK).
+- [x] **P3-06** Optional Gotenberg Docker profile for `.xlsx`/`.docx` `customtemplate` rendering.
 
 ## Phase 4: Light MRP, OLAP Analytics & MoySklad Migrator *(Months 11–13)*
 

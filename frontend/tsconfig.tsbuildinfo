@@ -1,1 +1,1 @@
-{"root":["./src/App.tsx","./src/main.tsx","./src/api/client.ts","./src/components/CatalogScreen.tsx","./src/components/DocumentsScreen.tsx","./src/components/LabelEditor.tsx"],"version":"5.9.3"}
+{"root":["./src/App.tsx","./src/main.tsx","./src/api/client.ts","./src/components/CatalogScreen.tsx","./src/components/DocumentsScreen.tsx","./src/components/LabelEditor.tsx","./src/sdk/vendorWidgetSdk.ts"],"version":"5.9.3"}

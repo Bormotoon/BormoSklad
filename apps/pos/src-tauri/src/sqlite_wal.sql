@@ -1,0 +1,24 @@
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS local_catalog (
+    assortment_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    barcode TEXT,
+    price_minor INTEGER NOT NULL,
+    tracking_type TEXT NOT NULL DEFAULT 'NONE',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_catalog_barcode ON local_catalog (barcode);
+
+CREATE TABLE IF NOT EXISTS offline_receipts (
+    sync_id TEXT PRIMARY KEY,
+    shift_id TEXT NOT NULL,
+    receipt_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    total_minor INTEGER NOT NULL,
+    synced INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);

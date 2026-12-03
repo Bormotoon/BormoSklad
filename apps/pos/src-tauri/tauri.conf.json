@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BormoSklad POS",
+  "version": "0.1.0",
+  "identifier": "org.bormosklad.pos",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:5174"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "BormoSklad POS",
+        "width": 1024,
+        "height": 768
+      }
+    ]
+  }
+}

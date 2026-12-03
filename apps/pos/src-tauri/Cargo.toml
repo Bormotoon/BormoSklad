@@ -1,0 +1,15 @@
+[package]
+name = "bormosklad-pos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BormoSklad Offline POS & TSD Tauri v2 core (SQLite WAL queue, ESC/POS, Chestny ZNAK)"
+
+[lib]
+name = "bormosklad_pos"
+crate-type = ["rlib"]
+
+[dependencies]
+
+[lints]
+workspace = true

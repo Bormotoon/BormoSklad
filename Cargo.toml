@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/bormosklad-core",
+    "apps/pos/src-tauri",
 ]
 
 [workspace.package]

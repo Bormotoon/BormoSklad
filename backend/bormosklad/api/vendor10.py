@@ -1,0 +1,111 @@
+"""Vendor API 1.0 FastAPI router (/api/vendor/1.0/)."""
+
+from __future__ import annotations
+
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Header, HTTPException, Request, status
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from bormosklad.core.db import tenant_tx
+from bormosklad.core.errors import PermissionDeniedError
+from bormosklad.core.uuid7 import uuid7
+from bormosklad.modules.integrations.vendor_api import (
+    VendorAppInstallRequest,
+    VendorAppRead,
+    verify_vendor_jwt_with_jti,
+)
+
+vendor10_router = APIRouter(prefix="/api/vendor/1.0", tags=["vendor1.0"])
+
+
+@vendor10_router.put("/apps/{app_uid}", response_model=VendorAppRead)
+async def vendor_install_or_activate(
+    app_uid: str,
+    payload: VendorAppInstallRequest,
+    request: Request,
+    authorization: Annotated[str, Header()],
+) -> VendorAppRead:
+    pool = request.app.state.db_pool
+    tok = authorization.removeprefix("Bearer ").strip()
+    sub, tid = await verify_vendor_jwt_with_jti(pool, tok)
+    if sub != app_uid or tid != payload.tenant_id:
+        raise PermissionDeniedError("JWT subject/tenant mismatch")
+
+    access_token = str(uuid7())
+    async with tenant_tx(pool, tid) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            INSERT INTO vendor_apps (
+                id, tenant_id, app_uid, name, status, access_token, widgets_json, buttons_json
+            ) VALUES (%s, %s, %s, %s, 'ACTIVE', %s, %s, %s)
+            ON CONFLICT (tenant_id, app_uid) DO UPDATE
+            SET status = 'ACTIVE',
+                name = EXCLUDED.name,
+                widgets_json = EXCLUDED.widgets_json,
+                buttons_json = EXCLUDED.buttons_json
+            RETURNING *
+            """,
+            (
+                uuid7(),
+                tid,
+                app_uid,
+                payload.name,
+                access_token,
+                Jsonb(payload.widgets),
+                Jsonb(payload.buttons),
+            ),
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    return VendorAppRead.model_validate(row)
+
+
+@vendor10_router.delete("/apps/{app_uid}")
+async def vendor_deactivate_app(
+    app_uid: str,
+    request: Request,
+    authorization: Annotated[str, Header()],
+) -> dict[str, str]:
+    pool = request.app.state.db_pool
+    tok = authorization.removeprefix("Bearer ").strip()
+    sub, tid = await verify_vendor_jwt_with_jti(pool, tok)
+    if sub != app_uid:
+        raise PermissionDeniedError("JWT subject mismatch")
+    async with tenant_tx(pool, tid) as conn:
+        await conn.execute(
+            "UPDATE vendor_apps SET status = 'SUSPENDED' WHERE tenant_id = %s AND app_uid = %s",
+            (tid, app_uid),
+        )
+    return {"status": "SUSPENDED"}
+
+
+@vendor10_router.post("/context/{context_key}")
+async def vendor_resolve_context(
+    context_key: str,
+    request: Request,
+    authorization: Annotated[str, Header()],
+) -> dict[str, Any]:
+    pool = request.app.state.db_pool
+    tok = authorization.removeprefix("Bearer ").strip()
+    sub, tid = await verify_vendor_jwt_with_jti(pool, tok)
+    async with tenant_tx(pool, tid) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT context_key, tenant_id, app_uid, entity_type, entity_id
+            FROM vendor_context_keys
+            WHERE tenant_id = %s AND context_key = %s AND app_uid = %s
+            """,
+            (tid, context_key, sub),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Context key not found")
+    return {
+        "contextKey": row["context_key"],
+        "tenantId": str(row["tenant_id"]),
+        "appUid": row["app_uid"],
+        "entityType": row["entity_type"],
+        "entityId": str(row["entity_id"]) if row["entity_id"] else None,
+    }
