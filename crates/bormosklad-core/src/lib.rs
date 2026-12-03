@@ -35,6 +35,8 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(remap_filter::parse_remap_filter, m)?)?;
 
     m.add_function(wrap_pyfunction!(printing::build_zpl_datamatrix_label, m)?)?;
+    m.add_function(wrap_pyfunction!(printing::build_zpl_label, m)?)?;
+    m.add_function(wrap_pyfunction!(printing::build_tspl_label, m)?)?;
     m.add_function(wrap_pyfunction!(printing::render_document_pdf, m)?)?;
     Ok(())
 }

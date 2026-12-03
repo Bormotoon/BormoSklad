@@ -23,6 +23,12 @@ from bormosklad.modules.costing.schemas import (
 from bormosklad.modules.costing.service import post_costing_moves
 from bormosklad.modules.docs import repository as docs_repo
 from bormosklad.modules.docs.service import allocate_overhead
+from bormosklad.modules.iam.rbac import enforce_closed_period
+from bormosklad.modules.integrations.marketplaces.state_table import bump_sync_state_in_tx
+from bormosklad.modules.inventory.lots_slots import (
+    upsert_lot_slot_balance,
+    validate_tracking_codes,
+)
 from bormosklad.modules.inventory.repository import (
     append_ledger_entries,
     deactivate_document_ledger_revision,
@@ -58,6 +64,9 @@ async def create_document(
 ) -> DocumentRead:
     """Create a document (idempotent by sync_id) and post it if `applicable=True`."""
     async with tenant_tx(pool, tenant_id) as conn:
+        await enforce_closed_period(
+            conn, tenant_id, payload.doc_type, payload.moment or datetime.now(UTC)
+        )
         if payload.sync_id is not None:
             existing = await docs_repo.get_document_by_sync_id(
                 conn, tenant_id, payload.doc_type, payload.sync_id
@@ -92,6 +101,9 @@ async def update_document(
         current = await docs_repo.get_document_by_id(conn, tenant_id, document_id)
         if current is None:
             return None
+        await enforce_closed_period(
+            conn, tenant_id, current.doc_type, payload.moment or current.moment
+        )
 
         target_applicable = (
             payload.applicable
@@ -310,6 +322,10 @@ async def post_document_in_tx(
         )
 
     await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
+    affected_items = list({item_id for _, item_id, _, _, _ in expanded})
+    await bump_sync_state_in_tx(conn, tenant_id, doc.warehouse_id, affected_items)
+    if doc.doc_type == "move" and doc.target_wh_id is not None:
+        await bump_sync_state_in_tx(conn, tenant_id, doc.target_wh_id, affected_items)
 
 
 async def _allocate_doc_overhead(
@@ -367,6 +383,25 @@ async def _post_single_warehouse_moves(
     orig_line_by_move_id: dict[UUID, UUID] = {}
 
     for line, item_id, qty, tracking_type, _ in expanded:
+        await validate_tracking_codes(
+            conn,
+            tenant_id=tenant_id,
+            assortment_id=item_id,
+            tracking_type=tracking_type,
+            direction=direction,
+            qty=qty,
+            tracking_codes=line.tracking_codes,
+        )
+        if line.lot_id is not None or line.slot_id is not None:
+            await upsert_lot_slot_balance(
+                conn,
+                tenant_id=tenant_id,
+                warehouse_id=warehouse_id,
+                assortment_id=item_id,
+                lot_id=line.lot_id,
+                slot_id=line.slot_id,
+                qty_delta=qty if direction == 1 else -qty,
+            )
         move_line_id = uuid7() if item_id != line.assortment_id else line.id
         orig_line_by_move_id[move_line_id] = line.id
 

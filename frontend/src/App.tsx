@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Boxes, FileText, Warehouse as WarehouseIcon } from "lucide-react";
+import { Boxes, FileText, Tag, Warehouse as WarehouseIcon } from "lucide-react";
 import {
   ApiClient,
   type AssortmentItem,
@@ -10,11 +10,12 @@ import {
 } from "./api/client";
 import { CatalogScreen } from "./components/CatalogScreen";
 import { DocumentsScreen } from "./components/DocumentsScreen";
+import { LabelEditor } from "./components/LabelEditor";
 
 export function App() {
   const [tenantId, setTenantId] = useState("");
   const [token, setToken] = useState<string | null>(null);
-  const [tab, setTab] = useState<"catalog" | "docs">("catalog");
+  const [tab, setTab] = useState<"catalog" | "docs" | "labels">("catalog");
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [selectedWh, setSelectedWh] = useState<string>("");
   const [organizations, setOrganizations] = useState<Organization[]>([]);
@@ -98,6 +99,15 @@ export function App() {
               >
                 <FileText className="h-4 w-4" /> Документы
               </button>
+              <button
+                type="button"
+                onClick={() => setTab("labels")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium ${
+                  tab === "labels" ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                <Tag className="h-4 w-4" /> Этикетки
+              </button>
             </nav>
           </div>
           <div className="flex items-center gap-2 text-sm">
@@ -121,7 +131,7 @@ export function App() {
       <main className="mx-auto max-w-6xl p-6">
         {tab === "catalog" ? (
           <CatalogScreen items={assortment} balances={balances} />
-        ) : (
+        ) : tab === "docs" ? (
           <DocumentsScreen
             client={client}
             documents={documents}
@@ -130,6 +140,8 @@ export function App() {
             assortment={assortment}
             onCreated={() => void refresh()}
           />
+        ) : (
+          <LabelEditor />
         )}
       </main>
     </div>

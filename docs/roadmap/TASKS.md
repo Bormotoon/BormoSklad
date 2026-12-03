@@ -30,15 +30,15 @@
 
 ## Phase 2: Finance, RBAC, Marketplaces, Reports & MCP *(Months 5–7)*
 
-- [ ] **P2-01** Finance & settlements (`modules/finance`): `paymentin`, `paymentout`, `cashin`, `cashout`, counterparty balances, commission trade, Cashflow & P&L.
-- [ ] **P2-02** Reports (`modules/reporting`): Stock (with weighted average aging), Turnover, Profitability (returns attributed to original sale owner), Settlements.
-- [ ] **P2-03** Lots (FEFO), serial numbers, address storage (zones & slots).
-- [ ] **P2-04** Dual-representation custom attributes (`attributes_json` + `entity_attribute_index` + `customentity`).
-- [ ] **P2-05** RBAC/ABAC: departments, warehouse scoping, `can_view_cost` masking across all APIs/print/MCP, closed periods, `/trash` (with restore), `/audit`, `/async`.
-- [ ] **P2-06** Marketplace State Table (`stock_sync_state`) + Reconciliation workers for Ozon, Wildberries, Yandex Market.
-- [ ] **P2-07** ZPL/TSPL thermal label editor & generator (`GS1-128`, `DataMatrix` with FNC1) + lightweight Print Agent.
-- [ ] **P2-08** Transactional webhook dispatcher (`webhook`, `webhookstock`) with `requestId`, `X-Lognex-WebHook-Disable`, and DLQ replay.
-- [ ] **P2-09** Built-in MCP server (Python `mcp` SDK, structurally read-only default + human-confirmed draft writes + `can_view_cost` enforcement).
+- [x] **P2-01** Finance & settlements (`modules/finance`): `paymentin`, `paymentout`, `cashin`, `cashout`, counterparty balances, commission trade, Cashflow & P&L.
+- [x] **P2-02** Reports (`modules/reporting`): Stock (with weighted average aging), Turnover, Profitability (returns attributed to original sale owner), Settlements.
+- [x] **P2-03** Lots (FEFO), serial numbers, address storage (zones & slots).
+- [x] **P2-04** Dual-representation custom attributes (`attributes_json` + `entity_attribute_index` + `customentity`).
+- [x] **P2-05** RBAC/ABAC: departments, warehouse scoping, `can_view_cost` masking across all APIs/print/MCP, closed periods, `/trash` (with restore), `/audit`, `/async`.
+- [x] **P2-06** Marketplace State Table (`stock_sync_state`) + Reconciliation workers for Ozon, Wildberries, Yandex Market.
+- [x] **P2-07** ZPL/TSPL thermal label editor & generator (`GS1-128`, `DataMatrix` with FNC1) + lightweight Print Agent.
+- [x] **P2-08** Transactional webhook dispatcher (`webhook`, `webhookstock`) with `requestId`, `X-Lognex-WebHook-Disable`, and DLQ replay.
+- [x] **P2-09** Built-in MCP server (Python `mcp` SDK, structurally read-only default + human-confirmed draft writes + `can_view_cost` enforcement).
 
 ## Phase 3: Offline Retail (POS), Compliance & Ecosystem *(Months 8–10)*
 

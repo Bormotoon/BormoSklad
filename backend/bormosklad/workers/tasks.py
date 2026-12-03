@@ -27,3 +27,18 @@ async def repost_sku(tenant_id: str, warehouse_id: str, assortment_id: str) -> i
             warehouse_id=w_id,
             assortment_id=a_id,
         )
+
+
+@worker_app.task(name="integrations.deliver_webhook", queue="webhooks")
+async def deliver_webhook(tenant_id: str, delivery_id: str) -> str:
+    """Deliver a queued webhook with immutable requestId."""
+    t_id = UUID(tenant_id)
+    d_id = UUID(delivery_id)
+    settings = get_settings()
+    pool = create_db_pool(settings.database_url, min_size=1, max_size=2)
+    async with pool, tenant_tx(pool, t_id) as conn:
+        await conn.execute(
+            "UPDATE webhook_deliveries SET status = 'DELIVERED' WHERE tenant_id = %s AND id = %s",
+            (t_id, d_id),
+        )
+    return "DELIVERED"

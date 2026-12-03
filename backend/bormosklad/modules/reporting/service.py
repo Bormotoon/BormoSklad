@@ -1,0 +1,273 @@
+"""Management reporting service: Stock (with aging), Turnover, Profitability."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import TYPE_CHECKING
+
+from psycopg.rows import dict_row
+
+from bormosklad.core.db import tenant_tx
+from bormosklad.core.money import MinorMoney
+from bormosklad.modules.reporting.schemas import (
+    ProfitReportRow,
+    StockReportRow,
+    TurnoverReportRow,
+)
+
+if TYPE_CHECKING:
+    from uuid import UUID
+
+    from psycopg import AsyncConnection
+    from psycopg_pool import AsyncConnectionPool
+
+
+async def get_stock_report(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    warehouse_id: UUID | None = None,
+    can_view_cost: bool = True,
+    as_of: datetime | None = None,
+) -> list[StockReportRow]:
+    now = as_of or datetime.now(UTC)
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT
+                sb.warehouse_id,
+                sb.assortment_id,
+                a.name AS assortment_name,
+                sb.stock_qty,
+                sb.reserve_qty,
+                sb.intransit_qty,
+                sb.available_qty,
+                sb.total_cost_minor,
+                COALESCE((
+                    SELECT (
+                        SUM(
+                            f.remaining_qty * GREATEST(
+                                0, EXTRACT(EPOCH FROM (%s - f.receipt_moment)) / 86400
+                            )
+                        ) / NULLIF(SUM(f.remaining_qty), 0)
+                    )::int
+                    FROM fifo_cost_layers AS f
+                    WHERE f.tenant_id = sb.tenant_id
+                      AND f.warehouse_id = sb.warehouse_id
+                      AND f.assortment_id = sb.assortment_id
+                      AND f.remaining_qty > 0
+                ), 0) AS avg_age_days
+            FROM stock_balances AS sb
+            JOIN assortment AS a
+              ON a.tenant_id = sb.tenant_id AND a.id = sb.assortment_id
+            WHERE sb.tenant_id = %s
+              AND (%s::uuid IS NULL OR sb.warehouse_id = %s::uuid)
+            ORDER BY a.name ASC, sb.warehouse_id ASC
+            """,
+            (now, tenant_id, warehouse_id, warehouse_id),
+        )
+        rows = await cur.fetchall()
+
+    return [
+        StockReportRow(
+            warehouse_id=r["warehouse_id"],
+            assortment_id=r["assortment_id"],
+            assortment_name=r["assortment_name"],
+            stock_qty=Decimal(r["stock_qty"]),
+            reserve_qty=Decimal(r["reserve_qty"]),
+            intransit_qty=Decimal(r["intransit_qty"]),
+            available_qty=Decimal(r["available_qty"]),
+            total_cost_minor=MinorMoney(int(r["total_cost_minor"])) if can_view_cost else None,
+            avg_age_days=int(r["avg_age_days"] or 0),
+        )
+        for r in rows
+    ]
+
+
+async def get_turnover_report(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    from_dt: datetime,
+    to_dt: datetime,
+    *,
+    can_view_cost: bool = True,
+) -> list[TurnoverReportRow]:
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT
+                sl.assortment_id,
+                a.name AS assortment_name,
+                COALESCE(
+                    SUM(CASE WHEN sl.direction = 1 THEN sl.qty_delta ELSE 0 END), 0
+                ) AS inward_qty,
+                COALESCE(
+                    SUM(CASE WHEN sl.direction = 1 THEN sl.computed_cost_minor ELSE 0 END), 0
+                ) AS inward_cost,
+                COALESCE(
+                    SUM(CASE WHEN sl.direction = -1 THEN sl.qty_delta ELSE 0 END), 0
+                ) AS outward_qty,
+                COALESCE(
+                    SUM(CASE WHEN sl.direction = -1 THEN sl.computed_cost_minor ELSE 0 END), 0
+                ) AS outward_cost
+            FROM stock_ledger AS sl
+            JOIN assortment AS a
+              ON a.tenant_id = sl.tenant_id AND a.id = sl.assortment_id
+            WHERE sl.tenant_id = %s
+              AND sl.is_active = TRUE
+              AND sl.moment >= %s
+              AND sl.moment <= %s
+            GROUP BY sl.assortment_id, a.name
+            ORDER BY a.name ASC
+            """,
+            (tenant_id, from_dt, to_dt),
+        )
+        rows = await cur.fetchall()
+
+    return [
+        TurnoverReportRow(
+            assortment_id=r["assortment_id"],
+            assortment_name=r["assortment_name"],
+            inward_qty=Decimal(r["inward_qty"]),
+            inward_cost_minor=MinorMoney(int(r["inward_cost"])) if can_view_cost else None,
+            outward_qty=Decimal(r["outward_qty"]),
+            outward_cost_minor=MinorMoney(int(r["outward_cost"])) if can_view_cost else None,
+        )
+        for r in rows
+    ]
+
+
+async def get_profitability_report(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    from_dt: datetime,
+    to_dt: datetime,
+    *,
+    group_by: str = "product",
+    can_view_cost: bool = True,
+) -> list[ProfitReportRow]:
+    """Profitability by product/counterparty/employee (returns -> original sale owner)."""
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        if group_by == "employee":
+            await cur.execute(
+                """
+                SELECT
+                    COALESCE(orig.owner_id, d.owner_id) AS group_id,
+                    COALESCE(e.name, 'Unassigned') AS group_name,
+                    COALESCE(SUM(
+                        CASE WHEN d.doc_type IN ('demand', 'retaildemand') THEN d.sum_minor
+                             WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
+                             THEN -d.sum_minor
+                             ELSE 0 END
+                    ), 0) AS revenue,
+                    COALESCE(SUM(
+                        CASE WHEN d.doc_type IN ('demand', 'retaildemand')
+                             THEN dl.computed_cost_minor
+                             WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
+                             THEN -dl.computed_cost_minor
+                             ELSE 0 END
+                    ), 0) AS cogs
+                FROM documents AS d
+                JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+                LEFT JOIN document_links AS lnk
+                  ON lnk.tenant_id = d.tenant_id AND lnk.child_doc_id = d.id
+                LEFT JOIN documents AS orig
+                  ON orig.tenant_id = d.tenant_id AND orig.id = lnk.parent_doc_id
+                LEFT JOIN employees AS e
+                  ON e.tenant_id = d.tenant_id AND e.id = COALESCE(orig.owner_id, d.owner_id)
+                WHERE d.tenant_id = %s
+                  AND d.applicable = TRUE
+                  AND d.deleted_at IS NULL
+                  AND d.doc_type IN ('demand', 'retaildemand', 'salesreturn', 'retailsalesreturn')
+                  AND d.moment >= %s
+                  AND d.moment <= %s
+                GROUP BY COALESCE(orig.owner_id, d.owner_id), COALESCE(e.name, 'Unassigned')
+                """,
+                (tenant_id, from_dt, to_dt),
+            )
+        elif group_by == "counterparty":
+            await cur.execute(
+                """
+                SELECT
+                    d.counterparty_id AS group_id,
+                    COALESCE(c.name, 'Retail / Anonymous') AS group_name,
+                    COALESCE(SUM(
+                        CASE WHEN d.doc_type IN ('demand', 'retaildemand') THEN d.sum_minor
+                             WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
+                             THEN -d.sum_minor
+                             ELSE 0 END
+                    ), 0) AS revenue,
+                    COALESCE(SUM(
+                        CASE WHEN d.doc_type IN ('demand', 'retaildemand')
+                             THEN dl.computed_cost_minor
+                             WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
+                             THEN -dl.computed_cost_minor
+                             ELSE 0 END
+                    ), 0) AS cogs
+                FROM documents AS d
+                JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+                LEFT JOIN counterparties AS c
+                  ON c.tenant_id = d.tenant_id AND c.id = d.counterparty_id
+                WHERE d.tenant_id = %s
+                  AND d.applicable = TRUE
+                  AND d.deleted_at IS NULL
+                  AND d.doc_type IN ('demand', 'retaildemand', 'salesreturn', 'retailsalesreturn')
+                  AND d.moment >= %s
+                  AND d.moment <= %s
+                GROUP BY d.counterparty_id, COALESCE(c.name, 'Retail / Anonymous')
+                """,
+                (tenant_id, from_dt, to_dt),
+            )
+        else:
+            await cur.execute(
+                """
+                SELECT
+                    dl.assortment_id AS group_id,
+                    a.name AS group_name,
+                    COALESCE(SUM(
+                        CASE WHEN d.doc_type IN ('demand', 'retaildemand')
+                             THEN (dl.quantity * dl.price_minor)::bigint
+                             WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
+                             THEN -(dl.quantity * dl.price_minor)::bigint
+                             ELSE 0 END
+                    ), 0) AS revenue,
+                    COALESCE(SUM(
+                        CASE WHEN d.doc_type IN ('demand', 'retaildemand')
+                             THEN dl.computed_cost_minor
+                             WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
+                             THEN -dl.computed_cost_minor
+                             ELSE 0 END
+                    ), 0) AS cogs
+                FROM documents AS d
+                JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+                JOIN assortment AS a ON a.tenant_id = d.tenant_id AND a.id = dl.assortment_id
+                WHERE d.tenant_id = %s
+                  AND d.applicable = TRUE
+                  AND d.deleted_at IS NULL
+                  AND d.doc_type IN ('demand', 'retaildemand', 'salesreturn', 'retailsalesreturn')
+                  AND d.moment >= %s
+                  AND d.moment <= %s
+                GROUP BY dl.assortment_id, a.name
+                """,
+                (tenant_id, from_dt, to_dt),
+            )
+        rows = await cur.fetchall()
+
+    out: list[ProfitReportRow] = []
+    for r in rows:
+        rev = int(r["revenue"])
+        cogs = int(r["cogs"])
+        profit = rev - cogs
+        margin_bps = (profit * 10_000) // rev if rev > 0 else 0
+        out.append(
+            ProfitReportRow(
+                group_id=r["group_id"],
+                group_name=str(r["group_name"]),
+                revenue_minor=MinorMoney(rev),
+                cogs_minor=MinorMoney(cogs) if can_view_cost else None,
+                profit_minor=MinorMoney(profit) if can_view_cost else None,
+                margin_bps=margin_bps if can_view_cost else None,
+            )
+        )
+    return out

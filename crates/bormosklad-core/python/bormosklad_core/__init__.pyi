@@ -72,4 +72,22 @@ def build_zpl_datamatrix_label(
     x: int = 30,
     y: int = 30,
 ) -> str: ...
+def build_zpl_label(
+    title: str,
+    barcode_data: str,
+    price_text: str = "",
+    barcode_type: str = "datamatrix",
+    dpi: int = 203,
+    width_mm: int = 58,
+    height_mm: int = 40,
+) -> str: ...
+def build_tspl_label(
+    title: str,
+    barcode_data: str,
+    price_text: str = "",
+    barcode_type: str = "datamatrix",
+    dpi: int = 203,
+    width_mm: int = 58,
+    height_mm: int = 40,
+) -> str: ...
 def render_document_pdf(template_name: str, data_json: str) -> bytes: ...

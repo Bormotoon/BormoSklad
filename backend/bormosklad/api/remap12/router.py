@@ -164,7 +164,7 @@ class StrictGzipRequiredError(Exception):
     pass
 
 
-def _check_rate_limit(auth: AuthContext) -> dict[str, str]:
+def check_rate_limit(auth: AuthContext) -> dict[str, str]:
     decision = default_rate_limiter.check(auth.token_id)
     headers = default_rate_limiter.headers(decision)
     if not decision.allowed:
@@ -222,7 +222,7 @@ async def remap_list_entities(
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> Response:
-    rl_headers = _check_rate_limit(auth)
+    rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     base_url = get_settings().base_url
     tz_name = await _get_tenant_tz(pool, auth.tenant_id)
@@ -544,7 +544,7 @@ async def remap_create_entity(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> Response:
-    rl_headers = _check_rate_limit(auth)
+    rl_headers = check_rate_limit(auth)
     raw_body = await request.body()
     if len(raw_body) > MAX_BODY_BYTES:
         return remap_error_response(
@@ -612,7 +612,7 @@ async def remap_update_entity(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> Response:
-    rl_headers = _check_rate_limit(auth)
+    rl_headers = check_rate_limit(auth)
     import orjson
 
     raw = orjson.loads(await request.body())
@@ -771,7 +771,7 @@ async def remap_delete_entity(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> Response:
-    rl_headers = _check_rate_limit(auth)
+    rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     if entity_type in DOC_TYPES:
         ok = await delete_document(pool, auth.tenant_id, entity_id)
@@ -793,7 +793,7 @@ async def remap_export_document(
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
     embeddedtemplate: Annotated[str, Query()] = "upd",
 ) -> Response:
-    rl_headers = _check_rate_limit(auth)
+    rl_headers = check_rate_limit(auth)
     if entity_type not in DOC_TYPES:
         return remap_error_response(
             status.HTTP_404_NOT_FOUND,
@@ -822,3 +822,14 @@ async def remap_export_document(
             "Content-Disposition": f'attachment; filename="{embeddedtemplate}.pdf"',
         },
     )
+
+
+def _register_subrouters() -> None:
+    from bormosklad.api.remap12.context_and_ops import ops_router
+    from bormosklad.api.remap12.reports import reports_router
+
+    remap12_router.include_router(reports_router)
+    remap12_router.include_router(ops_router)
+
+
+_register_subrouters()

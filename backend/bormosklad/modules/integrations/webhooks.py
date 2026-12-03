@@ -1,0 +1,226 @@
+"""Transactional webhook dispatcher with immutable requestId, retries, and DLQ replay."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID  # noqa: TC003
+
+import sqlalchemy as sa
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict
+
+from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
+from bormosklad.core.outbox import enqueue_task
+from bormosklad.core.uuid7 import uuid7
+
+if TYPE_CHECKING:
+    from psycopg import AsyncConnection
+    from psycopg_pool import AsyncConnectionPool
+
+WebhookAction = Literal["CREATE", "UPDATE", "DELETE"]
+
+metadata = sa.MetaData()
+
+webhooks_table = sa.Table(
+    "webhooks",
+    metadata,
+    sa.Column("id", sa.Uuid, primary_key=True),
+    sa.Column("tenant_id", sa.Uuid, nullable=False),
+    sa.Column("url", sa.Text, nullable=False),
+    sa.Column("action", sa.Text, nullable=False),
+    sa.Column("entity_type", sa.Text, nullable=False),
+    sa.Column("enabled", sa.Boolean, nullable=False),
+    sa.Column("secret", sa.Text, nullable=True),
+)
+
+
+class WebhookCreate(BaseModel):
+    url: str
+    action: WebhookAction
+    entity_type: str
+    secret: str | None = None
+
+
+class WebhookRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    tenant_id: UUID
+    url: str
+    action: WebhookAction
+    entity_type: str
+    enabled: bool
+
+
+async def create_webhook(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    payload: WebhookCreate,
+) -> WebhookRead:
+    async with tenant_tx(pool, tenant_id) as conn:
+        stmt = (
+            sa.insert(webhooks_table)
+            .values(
+                id=uuid7(),
+                tenant_id=tenant_id,
+                url=payload.url,
+                action=payload.action,
+                entity_type=payload.entity_type,
+                enabled=True,
+                secret=payload.secret,
+            )
+            .returning(*webhooks_table.c)
+        )
+        row = await fetch_one_sa(conn, stmt)
+        assert row is not None
+        return WebhookRead.model_validate(row)
+
+
+async def list_webhooks(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+) -> list[WebhookRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        stmt = (
+            sa.select(webhooks_table)
+            .where(webhooks_table.c.tenant_id == tenant_id)
+            .order_by(webhooks_table.c.id)
+        )
+        return [WebhookRead.model_validate(r) for r in await fetch_all_sa(conn, stmt)]
+
+
+async def enqueue_webhook_deliveries(
+    conn: AsyncConnection,
+    *,
+    tenant_id: UUID,
+    entity_type: str,
+    entity_id: UUID,
+    action: WebhookAction,
+    payload: dict[str, Any],
+    disable_webhooks: bool = False,
+) -> list[UUID]:
+    """Transactionally create delivery records and enqueue Procrastinate jobs on `conn`."""
+    if disable_webhooks:
+        return []
+
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT id FROM webhooks
+            WHERE tenant_id = %s
+              AND entity_type = %s
+              AND action = %s
+              AND enabled = TRUE
+            """,
+            (tenant_id, entity_type, action),
+        )
+        hooks = await cur.fetchall()
+
+    delivery_ids: list[UUID] = []
+    for h in hooks:
+        delivery_id = uuid7()
+        request_id = uuid7()
+        await conn.execute(
+            """
+            INSERT INTO webhook_deliveries (
+                id, tenant_id, webhook_id, request_id, entity_type, entity_id,
+                payload, attempt, status
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, 1, 'PENDING')
+            """,
+            (
+                delivery_id,
+                tenant_id,
+                h["id"],
+                request_id,
+                entity_type,
+                entity_id,
+                Jsonb(payload),
+            ),
+        )
+        await enqueue_task(
+            conn,
+            queue_name="webhooks",
+            task_name="integrations.deliver_webhook",
+            args={
+                "tenant_id": str(tenant_id),
+                "delivery_id": str(delivery_id),
+            },
+        )
+        delivery_ids.append(delivery_id)
+    return delivery_ids
+
+
+async def record_delivery_failure_to_dlq(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    delivery_id: UUID,
+    error_message: str,
+) -> UUID:
+    """Move a failed webhook delivery into `webhook_dlq` preserving `request_id`."""
+    dlq_id = uuid7()
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            UPDATE webhook_deliveries
+            SET status = 'DLQ', last_error = %s
+            WHERE tenant_id = %s AND id = %s
+            RETURNING webhook_id, request_id, payload
+            """,
+            (error_message, tenant_id, delivery_id),
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        await conn.execute(
+            """
+            INSERT INTO webhook_dlq (
+                id, tenant_id, delivery_id, webhook_id, request_id, payload, last_error
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                dlq_id,
+                tenant_id,
+                delivery_id,
+                row["webhook_id"],
+                row["request_id"],
+                Jsonb(row["payload"]),
+                error_message,
+            ),
+        )
+    return dlq_id
+
+
+async def replay_dlq_entry(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    dlq_id: UUID,
+) -> UUID:
+    """Manually replay a DLQ entry preserving its original `request_id`."""
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            UPDATE webhook_dlq
+            SET replayed_at = NOW()
+            WHERE tenant_id = %s AND id = %s
+            RETURNING delivery_id
+            """,
+            (tenant_id, dlq_id),
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        delivery_id: UUID = row["delivery_id"]
+        await conn.execute(
+            """
+            UPDATE webhook_deliveries
+            SET status = 'PENDING', attempt = attempt + 1
+            WHERE tenant_id = %s AND id = %s
+            """,
+            (tenant_id, delivery_id),
+        )
+        await enqueue_task(
+            conn,
+            queue_name="webhooks",
+            task_name="integrations.deliver_webhook",
+            args={"tenant_id": str(tenant_id), "delivery_id": str(delivery_id)},
+        )
+    return delivery_id

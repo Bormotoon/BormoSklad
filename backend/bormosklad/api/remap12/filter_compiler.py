@@ -115,6 +115,37 @@ def compile_remap_filter(
     predicates: list[ColumnElement[bool]] = []
 
     for clause in clauses:
+        if clause.field.startswith("attr."):
+            attr_uuid = UUID(clause.field.removeprefix("attr."))
+            tbl_id_col = allowlist["id"]
+            tbl_tid_col = (
+                assortment_table.c.tenant_id
+                if entity_type in ("product", "assortment")
+                else counterparties_table.c.tenant_id
+                if entity_type == "counterparty"
+                else documents_table.c.tenant_id
+            )
+            eai = sa.table(
+                "entity_attribute_index",
+                sa.column("tenant_id"),
+                sa.column("entity_type"),
+                sa.column("entity_id"),
+                sa.column("attribute_id"),
+                sa.column("val_text"),
+            )
+            predicates.append(
+                sa.exists(
+                    sa.select(sa.literal(1)).where(
+                        eai.c.tenant_id == tbl_tid_col,
+                        eai.c.entity_type == entity_type,
+                        eai.c.entity_id == tbl_id_col,
+                        eai.c.attribute_id == attr_uuid,
+                        eai.c.val_text == clause.value,
+                    )
+                )
+            )
+            continue
+
         col = allowlist.get(clause.field)
         if col is None:
             raise BormoSkladError(

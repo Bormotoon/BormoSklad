@@ -1,0 +1,163 @@
+"""Remap 1.2 /trash, /restore, /audit, /async, and /context/* endpoints."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Request, Response, status
+
+from bormosklad.api.auth import AuthContext
+from bormosklad.api.remap12.router import check_rate_limit, get_remap_auth, remap_error_response
+from bormosklad.core.db import tenant_tx
+from bormosklad.modules.iam import repository as iam_repo
+from bormosklad.modules.iam.rbac import get_async_task, list_audit_events, record_audit_event
+from bormosklad.modules.integrations.webhooks import WebhookCreate, create_webhook, list_webhooks
+from bormosklad.services.posting import delete_document
+
+ops_router = APIRouter(tags=["remap1.2-ops"])
+
+
+@ops_router.post("/entity/{entity_type}/{entity_id}/trash")
+async def remap_trash_entity(
+    entity_type: str,
+    entity_id: UUID,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> Response:
+    rl_headers = check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    ok = await delete_document(pool, auth.tenant_id, entity_id)
+    if not ok:
+        return remap_error_response(
+            status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+        )
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        await record_audit_event(
+            conn,
+            tenant_id=auth.tenant_id,
+            actor_id=auth.actor_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            action="trash",
+        )
+    return Response(status_code=status.HTTP_200_OK, headers=rl_headers)
+
+
+@ops_router.post("/entity/{entity_type}/{entity_id}/restore")
+async def remap_restore_entity(
+    entity_type: str,
+    entity_id: UUID,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> Response:
+    rl_headers = check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        cur = await conn.execute(
+            """
+            UPDATE documents
+            SET deleted_at = NULL, updated_at = %s
+            WHERE tenant_id = %s AND id = %s AND deleted_at IS NOT NULL
+            """,
+            (datetime.now(UTC), auth.tenant_id, entity_id),
+        )
+        if cur.rowcount == 0:
+            return remap_error_response(
+                status.HTTP_404_NOT_FOUND, "Not found in trash", code=1021, headers=rl_headers
+            )
+        await record_audit_event(
+            conn,
+            tenant_id=auth.tenant_id,
+            actor_id=auth.actor_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            action="restore",
+        )
+    return Response(status_code=status.HTTP_200_OK, headers=rl_headers)
+
+
+@ops_router.get("/audit")
+async def remap_list_audit(
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> dict[str, Any]:
+    check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    events = await list_audit_events(pool, auth.tenant_id)
+    return {"rows": [e.model_dump(mode="json") for e in events]}
+
+
+@ops_router.get("/async/{task_id}")
+async def remap_get_async_task(
+    task_id: UUID,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> Any:
+    check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    task = await get_async_task(pool, auth.tenant_id, task_id)
+    if task is None:
+        return remap_error_response(status.HTTP_404_NOT_FOUND, "Async task not found", code=1021)
+    return task.model_dump(mode="json")
+
+
+@ops_router.get("/context/employee")
+async def remap_context_employee(
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> dict[str, Any]:
+    check_rate_limit(auth)
+    return {
+        "id": str(auth.actor_id) if auth.actor_id else str(auth.tenant_id),
+        "tenantId": str(auth.tenant_id),
+        "canViewCost": auth.can_view_cost,
+        "scopes": list(auth.scopes),
+    }
+
+
+@ops_router.get("/context/companysettings")
+async def remap_context_company_settings(
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> dict[str, Any]:
+    check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    async with pool.connection() as conn, conn.transaction():
+        tenant = await iam_repo.get_tenant_by_id(conn, auth.tenant_id)
+    if tenant is None:
+        return {}
+    return {
+        "name": tenant.name,
+        "currency": tenant.base_currency,
+        "timezone": tenant.timezone,
+        "costingMethod": tenant.costing_method,
+        "stockPolicy": tenant.stock_policy,
+        "trashEnabled": tenant.trash_enabled,
+        "closedPeriods": tenant.closed_periods,
+    }
+
+
+@ops_router.get("/entity/webhook")
+@ops_router.get("/entity/webhookstock")
+async def remap_list_webhooks(
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> dict[str, Any]:
+    check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    hooks = await list_webhooks(pool, auth.tenant_id)
+    return {"rows": [h.model_dump(mode="json") for h in hooks]}
+
+
+@ops_router.post("/entity/webhook")
+@ops_router.post("/entity/webhookstock")
+async def remap_create_webhook(
+    payload: WebhookCreate,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> dict[str, Any]:
+    check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    hook = await create_webhook(pool, auth.tenant_id, payload)
+    return hook.model_dump(mode="json")

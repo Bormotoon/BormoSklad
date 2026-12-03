@@ -1,0 +1,186 @@
+"""Remap 1.2 management report endpoints (/api/remap/1.2/report/...)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, Request
+
+from bormosklad.api.auth import AuthContext
+from bormosklad.api.remap12.router import check_rate_limit, get_remap_auth
+from bormosklad.api.remap12.serializers import mask_cost_fields, minor_to_kopeks
+from bormosklad.modules.finance.service import list_counterparty_balances
+from bormosklad.modules.reporting.service import (
+    get_profitability_report,
+    get_stock_report,
+    get_turnover_report,
+)
+
+reports_router = APIRouter(prefix="/report", tags=["remap1.2-reports"])
+
+
+def _parse_range(moment_from: str | None, moment_to: str | None) -> tuple[datetime, datetime]:
+    now = datetime.now(UTC)
+    dt_to = (
+        datetime.fromisoformat(moment_to.replace(" ", "T")).replace(tzinfo=UTC)
+        if moment_to
+        else now
+    )
+    dt_from = (
+        datetime.fromisoformat(moment_from.replace(" ", "T")).replace(tzinfo=UTC)
+        if moment_from
+        else dt_to - timedelta(days=30)
+    )
+    return dt_from, dt_to
+
+
+@reports_router.get("/stock/all")
+async def report_stock_all(
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> dict[str, Any]:
+    check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    rows = await get_stock_report(pool, auth.tenant_id, can_view_cost=auth.can_view_cost)
+    out = [
+        {
+            "assortmentId": str(r.assortment_id),
+            "name": r.assortment_name,
+            "stock": str(r.stock_qty),
+            "reserve": str(r.reserve_qty),
+            "inTransit": str(r.intransit_qty),
+            "quantity": str(r.available_qty),
+            "stockDays": r.avg_age_days,
+            **(
+                {"cost": minor_to_kopeks(r.total_cost_minor)}
+                if auth.can_view_cost and r.total_cost_minor is not None
+                else {}
+            ),
+        }
+        for r in rows
+    ]
+    return {"rows": mask_cost_fields(out, can_view_cost=auth.can_view_cost)}
+
+
+@reports_router.get("/stock/bystore")
+async def report_stock_bystore(
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    store_id: Annotated[UUID | None, Query()] = None,
+) -> dict[str, Any]:
+    check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    rows = await get_stock_report(
+        pool, auth.tenant_id, warehouse_id=store_id, can_view_cost=auth.can_view_cost
+    )
+    out = [
+        {
+            "storeId": str(r.warehouse_id),
+            "assortmentId": str(r.assortment_id),
+            "name": r.assortment_name,
+            "stock": str(r.stock_qty),
+            "reserve": str(r.reserve_qty),
+            "inTransit": str(r.intransit_qty),
+            "quantity": str(r.available_qty),
+            "stockDays": r.avg_age_days,
+            **(
+                {"cost": minor_to_kopeks(r.total_cost_minor)}
+                if auth.can_view_cost and r.total_cost_minor is not None
+                else {}
+            ),
+        }
+        for r in rows
+    ]
+    return {"rows": mask_cost_fields(out, can_view_cost=auth.can_view_cost)}
+
+
+@reports_router.get("/turnover/all")
+async def report_turnover_all(
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    moment_from: Annotated[str | None, Query(alias="momentFrom")] = None,
+    moment_to: Annotated[str | None, Query(alias="momentTo")] = None,
+) -> dict[str, Any]:
+    check_rate_limit(auth)
+    dt_from, dt_to = _parse_range(moment_from, moment_to)
+    pool = request.app.state.db_pool
+    rows = await get_turnover_report(
+        pool, auth.tenant_id, dt_from, dt_to, can_view_cost=auth.can_view_cost
+    )
+    out = [
+        {
+            "assortmentId": str(r.assortment_id),
+            "name": r.assortment_name,
+            "incomeQuantity": str(r.inward_qty),
+            "outcomeQuantity": str(r.outward_qty),
+        }
+        for r in rows
+    ]
+    return {"rows": out}
+
+
+@reports_router.get("/profit/{group_by}")
+async def report_profit(
+    group_by: str,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    moment_from: Annotated[str | None, Query(alias="momentFrom")] = None,
+    moment_to: Annotated[str | None, Query(alias="momentTo")] = None,
+) -> dict[str, Any]:
+    check_rate_limit(auth)
+    dt_from, dt_to = _parse_range(moment_from, moment_to)
+    mode = (
+        "employee"
+        if group_by == "byemployee"
+        else "counterparty"
+        if group_by == "bycounterparty"
+        else "product"
+    )
+    pool = request.app.state.db_pool
+    rows = await get_profitability_report(
+        pool,
+        auth.tenant_id,
+        dt_from,
+        dt_to,
+        group_by=mode,
+        can_view_cost=auth.can_view_cost,
+    )
+    out = [
+        {
+            "id": str(r.group_id) if r.group_id else None,
+            "name": r.group_name,
+            "sellSum": minor_to_kopeks(r.revenue_minor),
+            **(
+                {
+                    "sellCost": minor_to_kopeks(r.cogs_minor or 0),
+                    "profit": minor_to_kopeks(r.profit_minor or 0),
+                    "margin": r.margin_bps,
+                }
+                if auth.can_view_cost
+                else {}
+            ),
+        }
+        for r in rows
+    ]
+    return {"rows": mask_cost_fields(out, can_view_cost=auth.can_view_cost)}
+
+
+@reports_router.get("/counterparty")
+async def report_counterparty_settlements(
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> dict[str, Any]:
+    check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    bals = await list_counterparty_balances(pool, auth.tenant_id)
+    return {
+        "rows": [
+            {
+                "counterpartyId": str(b.counterparty_id),
+                "balance": minor_to_kopeks(b.balance_minor),
+            }
+            for b in bals
+        ]
+    }

@@ -149,3 +149,80 @@ pub fn render_document_pdf(
     py.allow_threads(|| build_pdf_bytes(template_name, data_json))
         .map_err(BormoSkladCostingError::new_err)
 }
+
+/// Generates a ZPL II thermal label (`datamatrix`, `gs1_128`, `ean13`, `price_tag`)
+/// supporting 203 and 300 DPI.
+#[pyfunction]
+#[pyo3(signature = (title, barcode_data, price_text="", barcode_type="datamatrix", dpi=203, width_mm=58, height_mm=40))]
+#[must_use]
+pub fn build_zpl_label(
+    title: &str,
+    barcode_data: &str,
+    price_text: &str,
+    barcode_type: &str,
+    dpi: u32,
+    width_mm: u32,
+    height_mm: u32,
+) -> String {
+    let safe_title = title.replace(['^', '~'], " ");
+    let safe_code = barcode_data.replace(['^', '~'], "");
+    let safe_price = price_text.replace(['^', '~'], " ");
+    let dots_per_mm: u32 = if dpi >= 300 { 12 } else { 8 };
+    let pw = width_mm.saturating_mul(dots_per_mm);
+    let ll = height_mm.saturating_mul(dots_per_mm);
+    let margin = 4_u32.saturating_mul(dots_per_mm);
+    let y_bc = 10_u32.saturating_mul(dots_per_mm);
+
+    let bc_cmd = match barcode_type {
+        "gs1_128" => format!("^FO{margin},{y_bc}^BCN,60,Y,N,N^FD>;{safe_code}^FS"),
+        "ean13" => format!("^FO{margin},{y_bc}^BEN,60,Y,N^FD{safe_code}^FS"),
+        _ => format!("^FO{margin},{y_bc}^BXN,4,200,0,0,1,_^FH_^FD_1{safe_code}^FS"),
+    };
+    let price_cmd = if safe_price.is_empty() {
+        String::new()
+    } else {
+        let y_price = 28_u32.saturating_mul(dots_per_mm);
+        format!("\n^FO{margin},{y_price}^A0N,36,36^FD{safe_price}^FS")
+    };
+
+    format!(
+        "^XA\n^CI28\n^PW{pw}\n^LL{ll}\n^FO{margin},{margin}^A0N,28,28^FD{safe_title}^FS\n{bc_cmd}{price_cmd}\n^XZ\n"
+    )
+}
+
+/// Generates a TSPL thermal label (`datamatrix`, `gs1_128`, `ean13`, `price_tag`).
+#[pyfunction]
+#[pyo3(signature = (title, barcode_data, price_text="", barcode_type="datamatrix", dpi=203, width_mm=58, height_mm=40))]
+#[must_use]
+pub fn build_tspl_label(
+    title: &str,
+    barcode_data: &str,
+    price_text: &str,
+    barcode_type: &str,
+    dpi: u32,
+    width_mm: u32,
+    height_mm: u32,
+) -> String {
+    let safe_title = title.replace('"', "'");
+    let safe_code = barcode_data.replace('"', "");
+    let safe_price = price_text.replace('"', "");
+    let dots_per_mm: u32 = if dpi >= 300 { 12 } else { 8 };
+    let x = 4_u32.saturating_mul(dots_per_mm);
+    let y_bc = 10_u32.saturating_mul(dots_per_mm);
+
+    let bc_cmd = match barcode_type {
+        "ean13" => format!("BARCODE {x},{y_bc},\"EAN13\",60,1,0,2,2,\"{safe_code}\""),
+        "gs1_128" => format!("BARCODE {x},{y_bc},\"128\",60,1,0,2,2,\"{safe_code}\""),
+        _ => format!("DMATRIX {x},{y_bc},120,120,\"~1{safe_code}\""),
+    };
+    let price_line = if safe_price.is_empty() {
+        String::new()
+    } else {
+        let y_price = 28_u32.saturating_mul(dots_per_mm);
+        format!("\nTEXT {x},{y_price},\"3\",0,1,1,\"{safe_price}\"")
+    };
+
+    format!(
+        "SIZE {width_mm} mm,{height_mm} mm\nGAP 2 mm,0 mm\nDIRECTION 1\nCLS\nTEXT {x},{x},\"3\",0,1,1,\"{safe_title}\"\n{bc_cmd}{price_line}\nPRINT 1,1\n"
+    )
+}
