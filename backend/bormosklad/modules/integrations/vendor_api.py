@@ -84,18 +84,38 @@ async def verify_vendor_jwt_with_jti(
         f"{h_b64}.{p_b64}".encode("ascii"),
         hashlib.sha256,
     ).digest()
-    actual_sig = base64.urlsafe_b64decode(s_b64 + "=" * (-len(s_b64) % 4))
+    try:
+        actual_sig = base64.urlsafe_b64decode(s_b64 + "=" * (-len(s_b64) % 4))
+    except (ValueError, TypeError) as exc:
+        raise PermissionDeniedError("Invalid Vendor JWT signature encoding") from exc
     if not hmac.compare_digest(expected_sig, actual_sig):
         raise PermissionDeniedError("Invalid Vendor JWT signature")
 
-    payload: dict[str, Any] = json.loads(
-        base64.urlsafe_b64decode(p_b64 + "=" * (-len(p_b64) % 4)).decode()
-    )
-    if int(payload.get("exp", 0)) < int(datetime.now(UTC).timestamp()):
+    try:
+        payload: dict[str, Any] = json.loads(
+            base64.urlsafe_b64decode(p_b64 + "=" * (-len(p_b64) % 4)).decode()
+        )
+        exp_ts = int(payload.get("exp", 0))
+    except (ValueError, TypeError) as exc:
+        raise PermissionDeniedError("Invalid Vendor JWT payload") from exc
+
+    if exp_ts < int(datetime.now(UTC).timestamp()):
         raise PermissionDeniedError("Vendor JWT expired")
 
-    jti = str(payload["jti"])
+    try:
+        jti_raw = payload["jti"]
+        sub_raw = payload["sub"]
+        tid_raw = payload["tid"]
+        if not jti_raw or not sub_raw:
+            raise KeyError("empty claim")
+        jti = str(jti_raw)
+        sub = str(sub_raw)
+        tid = UUID(str(tid_raw))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise PermissionDeniedError("Invalid Vendor JWT claims") from exc
+
     async with pool.connection() as conn, conn.transaction():
+        await conn.execute("DELETE FROM vendor_jti_nonces WHERE expires_at <= NOW()")
         cur = await conn.execute(
             """
             INSERT INTO vendor_jti_nonces (jti, expires_at)
@@ -108,4 +128,4 @@ async def verify_vendor_jwt_with_jti(
         if await cur.fetchone() is None:
             raise PermissionDeniedError("Vendor JWT JTI replay detected")
 
-    return str(payload["sub"]), UUID(str(payload["tid"]))
+    return sub, tid

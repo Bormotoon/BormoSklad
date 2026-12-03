@@ -81,6 +81,7 @@ async def api_list_documents(
 ) -> DocumentCursorPage | JSONResponse:
     async with tenant_tx(pool, auth.tenant_id) as conn:
         allowed_wh: list[UUID] | None = None
+        emp_department_id: UUID | None = None
         if auth.actor_id is not None:
             emp = await check_employee_abac(
                 conn,
@@ -89,6 +90,7 @@ async def api_list_documents(
             )
             if emp.allowed_warehouse_ids:
                 allowed_wh = emp.allowed_warehouse_ids
+            emp_department_id = emp.department_id
 
         stmt = sa.select(documents_table).where(
             documents_table.c.tenant_id == auth.tenant_id,
@@ -100,6 +102,14 @@ async def api_list_documents(
                     documents_table.c.warehouse_id.is_(None),
                     documents_table.c.warehouse_id
                     == sa.any_(sa.literal(allowed_wh, sa.ARRAY(sa.Uuid))),
+                )
+            )
+        if emp_department_id is not None:
+            stmt = stmt.where(
+                sa.or_(
+                    documents_table.c.shared.is_(True),
+                    documents_table.c.department_id.is_(None),
+                    documents_table.c.department_id == emp_department_id,
                 )
             )
         if doc_type is not None:
@@ -161,10 +171,19 @@ async def api_update_document(
                 conn,
                 tenant_id=auth.tenant_id,
                 employee_id=auth.actor_id,
-                warehouse_id=payload.warehouse_id or existing.warehouse_id,
+                warehouse_id=existing.warehouse_id,
                 entity_department_id=existing.department_id,
                 shared=existing.shared,
             )
+            if payload.warehouse_id is not None and payload.warehouse_id != existing.warehouse_id:
+                await check_employee_abac(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    employee_id=auth.actor_id,
+                    warehouse_id=payload.warehouse_id,
+                    entity_department_id=existing.department_id,
+                    shared=existing.shared,
+                )
     doc = await update_document(pool, auth.tenant_id, document_id, payload)
     if doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")

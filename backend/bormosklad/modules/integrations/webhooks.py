@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import socket
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID  # noqa: TC003
@@ -11,6 +13,7 @@ import sqlalchemy as sa
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, field_validator
+from sqlalchemy.dialects import postgresql
 
 from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
 from bormosklad.core.outbox import enqueue_task
@@ -27,14 +30,66 @@ metadata = sa.MetaData()
 webhooks_table = sa.Table(
     "webhooks",
     metadata,
-    sa.Column("id", sa.Uuid, primary_key=True),
-    sa.Column("tenant_id", sa.Uuid, nullable=False),
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
     sa.Column("url", sa.Text, nullable=False),
     sa.Column("action", sa.Text, nullable=False),
     sa.Column("entity_type", sa.Text, nullable=False),
     sa.Column("enabled", sa.Boolean, nullable=False),
     sa.Column("secret", sa.Text, nullable=True),
 )
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_private
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _validate_webhook_url_static(url: str) -> tuple[str, str, int]:
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Webhook URL must be a valid http or https URL")
+    host = parsed.hostname.lower()
+    if host in {"localhost", "localhost.localdomain"}:
+        raise ValueError("Webhook URL cannot target loopback or private networks")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return cleaned, host, port
+    if _is_disallowed_ip(ip):
+        raise ValueError("Webhook URL cannot target loopback, link-local, or private IPs")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return cleaned, host, port
+
+
+async def validate_webhook_target_ip(url: str, *, resolve_dns: bool = False) -> str:
+    """Validate webhook URL and optionally resolve DNS to block SSRF / DNS rebinding."""
+    cleaned, host, port = _validate_webhook_url_static(url)
+    if not resolve_dns:
+        return cleaned
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+        for info in infos:
+            addr_raw = str(info[4][0]).split("%", 1)[0]
+            resolved_ip = ipaddress.ip_address(addr_raw)
+            if _is_disallowed_ip(resolved_ip):
+                raise ValueError(
+                    f"Webhook hostname {host!r} resolves to disallowed IP {resolved_ip}"
+                ) from None
+        return cleaned
+    if _is_disallowed_ip(ip):
+        raise ValueError("Webhook URL cannot target loopback, link-local, or private IPs")
+    return cleaned
 
 
 class WebhookCreate(BaseModel):
@@ -46,26 +101,8 @@ class WebhookCreate(BaseModel):
     @field_validator("url")
     @classmethod
     def validate_webhook_url(cls, value: str) -> str:
-        parsed = urlparse(value.strip())
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError("Webhook URL must be a valid http or https URL")
-        host = parsed.hostname.lower()
-        if host in {"localhost", "localhost.localdomain"}:
-            raise ValueError("Webhook URL cannot target loopback or private networks")
-        try:
-            ip = ipaddress.ip_address(host)
-        except ValueError:
-            return value.strip()
-        if (
-            ip.is_loopback
-            or ip.is_link_local
-            or ip.is_private
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            raise ValueError("Webhook URL cannot target loopback, link-local, or private IPs")
-        return value.strip()
+        cleaned, _, _ = _validate_webhook_url_static(value)
+        return cleaned
 
 
 class WebhookRead(BaseModel):

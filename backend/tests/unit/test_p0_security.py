@@ -170,3 +170,62 @@ async def test_p0_05_injection_and_ssrf_protections() -> None:
     xxe = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>'
     with pytest.raises(BormoSkladError):
         parse_commerceml_catalog(xxe)
+
+
+@pytest.mark.unit
+async def test_f1_03_webhook_dns_rebinding_and_vendor_jwt_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DNS rebinding SSRF block and malformed Vendor JWT returning PermissionDeniedError."""
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import socket
+    from datetime import UTC, datetime
+
+    from bormosklad.core.config import get_settings
+    from bormosklad.core.errors import PermissionDeniedError
+    from bormosklad.modules.integrations.vendor_api import verify_vendor_jwt_with_jti
+    from bormosklad.modules.integrations.webhooks import validate_webhook_target_ip
+
+    def fake_getaddrinfo_loopback(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo_loopback)
+    with pytest.raises(ValueError, match="disallowed IP"):
+        await validate_webhook_target_ip("https://rebind.example.com/hook", resolve_dns=True)
+
+    def fake_getaddrinfo_imds(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo_imds)
+    with pytest.raises(ValueError, match="disallowed IP"):
+        await validate_webhook_target_ip("http://imds.example.com/hook", resolve_dns=True)
+
+    def fake_getaddrinfo_public(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo_public)
+    assert (
+        await validate_webhook_target_ip("https://ok.example.com/hook", resolve_dns=True)
+        == "https://ok.example.com/hook"
+    )
+
+    # Vendor JWT: invalid base64 / missing jti,tid -> PermissionDeniedError (403)
+    class _DummyPool:
+        pass
+
+    secret = get_settings().vendor_jwt_secret.encode()
+    hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
+    # 1. Invalid base64 in signature
+    with pytest.raises(PermissionDeniedError):
+        await verify_vendor_jwt_with_jti(_DummyPool(), f"{hdr}.{hdr}.%%%bad%%%")  # type: ignore[arg-type]
+
+    # 2. Valid signature, missing jti / tid
+    bad_payload = {"sub": "app1", "exp": int(datetime.now(UTC).timestamp()) + 300}
+    p_b64 = base64.urlsafe_b64encode(json.dumps(bad_payload).encode()).decode().rstrip("=")
+    sig = hmac.new(secret, f"{hdr}.{p_b64}".encode("ascii"), hashlib.sha256).digest()
+    s_b64 = base64.urlsafe_b64encode(sig).decode().rstrip("=")
+    with pytest.raises(PermissionDeniedError):
+        await verify_vendor_jwt_with_jti(_DummyPool(), f"{hdr}.{p_b64}.{s_b64}")  # type: ignore[arg-type]

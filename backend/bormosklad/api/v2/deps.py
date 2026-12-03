@@ -25,6 +25,9 @@ _COST_FIELDS = frozenset(
         "computed_cost_minor",
         "inward_unit_cost_minor",
         "total_cost_minor",
+        "bundle_overhead_minor",
+        "allocated_overhead_minor",
+        "overhead_minor",
     }
 )
 

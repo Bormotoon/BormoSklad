@@ -6,7 +6,7 @@ import hmac
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from pydantic import BaseModel, Field
 
 from bormosklad.api.auth import (
@@ -15,7 +15,7 @@ from bormosklad.api.auth import (
     issue_scoped_token,
     verify_scoped_token,
 )
-from bormosklad.api.v2.deps import AuthDep, DbPoolDep
+from bormosklad.api.v2.deps import AuthDep, DbPoolDep, require_scope
 from bormosklad.core.config import get_settings
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import AuthenticationError, PermissionDeniedError
@@ -55,8 +55,8 @@ class TokenIssueRequest(BaseModel):
     actor_id: UUID | None = None
     login: str | None = None
     password: str | None = None
-    can_view_cost: bool = True
-    scopes: list[str] = Field(default_factory=lambda: ["*"])
+    can_view_cost: bool | None = None
+    scopes: list[str] | None = None
     ttl_seconds: int = Field(default=86_400, ge=60, le=2_592_000)
 
 
@@ -72,16 +72,17 @@ async def create_token(
     authorization: Annotated[str | None, Header()] = None,
     x_admin_key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
 ) -> TokenIssueResponse:
-    tenant = await get_tenant(pool, payload.tenant_id)
-    if tenant is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
-
     if _verify_admin_key(x_admin_key):
+        tenant = await get_tenant(pool, payload.tenant_id)
+        if tenant is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
+        eff_cvc = True if payload.can_view_cost is None else payload.can_view_cost
+        eff_scopes = ["*"] if payload.scopes is None else payload.scopes
         token = issue_scoped_token(
             tenant_id=payload.tenant_id,
             actor_id=payload.actor_id,
-            can_view_cost=payload.can_view_cost,
-            scopes=tuple(payload.scopes),
+            can_view_cost=eff_cvc,
+            scopes=tuple(eff_scopes),
             ttl_seconds=payload.ttl_seconds,
         )
         return TokenIssueResponse(access_token=token)
@@ -95,22 +96,30 @@ async def create_token(
             raise PermissionDeniedError("Cannot issue token for another tenant")
         if "*" not in caller_auth.scopes and "iam:tokens:issue" not in caller_auth.scopes:
             raise PermissionDeniedError("Missing required scope: iam:tokens:issue")
-        if not caller_auth.can_view_cost and payload.can_view_cost:
+        eff_cvc = (
+            caller_auth.can_view_cost if payload.can_view_cost is None else payload.can_view_cost
+        )
+        eff_scopes = list(caller_auth.scopes) if payload.scopes is None else payload.scopes
+        if not caller_auth.can_view_cost and eff_cvc:
             raise PermissionDeniedError("Cannot escalate can_view_cost")
-        if "*" not in caller_auth.scopes and not set(payload.scopes).issubset(
-            set(caller_auth.scopes)
-        ):
+        if "*" not in caller_auth.scopes and not set(eff_scopes).issubset(set(caller_auth.scopes)):
             raise PermissionDeniedError("Cannot escalate scopes")
+        tenant = await get_tenant(pool, payload.tenant_id)
+        if tenant is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
         token = issue_scoped_token(
             tenant_id=payload.tenant_id,
             actor_id=payload.actor_id,
-            can_view_cost=payload.can_view_cost,
-            scopes=tuple(payload.scopes),
+            can_view_cost=eff_cvc,
+            scopes=tuple(eff_scopes),
             ttl_seconds=payload.ttl_seconds,
         )
         return TokenIssueResponse(access_token=token)
 
     if payload.login is not None and payload.password is not None:
+        tenant = await get_tenant(pool, payload.tenant_id)
+        if tenant is None:
+            raise AuthenticationError("Invalid login or password")
         async with tenant_tx(pool, payload.tenant_id) as conn:
             emp, emp_can_view_cost, emp_scopes = await authenticate_employee_by_login(
                 conn,
@@ -118,16 +127,17 @@ async def create_token(
                 login=payload.login,
                 password=payload.password,
             )
-        effective_cvc = payload.can_view_cost and emp_can_view_cost
-        if payload.can_view_cost and not emp_can_view_cost:
+        eff_cvc = emp_can_view_cost if payload.can_view_cost is None else payload.can_view_cost
+        eff_scopes = list(emp_scopes) if payload.scopes is None else payload.scopes
+        if eff_cvc and not emp_can_view_cost:
             raise PermissionDeniedError("Cannot escalate can_view_cost")
-        if "*" not in emp_scopes and not set(payload.scopes).issubset(set(emp_scopes)):
+        if "*" not in emp_scopes and not set(eff_scopes).issubset(set(emp_scopes)):
             raise PermissionDeniedError("Cannot escalate scopes")
         token = issue_scoped_token(
             tenant_id=payload.tenant_id,
             actor_id=emp.id,
-            can_view_cost=effective_cvc,
-            scopes=tuple(payload.scopes),
+            can_view_cost=eff_cvc,
+            scopes=tuple(eff_scopes),
             ttl_seconds=payload.ttl_seconds,
         )
         return TokenIssueResponse(access_token=token)
@@ -158,7 +168,12 @@ async def api_get_tenant(
     return tenant
 
 
-@router.post("/departments", response_model=DepartmentRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/departments",
+    response_model=DepartmentRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("iam:write"))],
+)
 async def api_create_department(
     payload: DepartmentCreate,
     pool: DbPoolDep,
@@ -167,6 +182,10 @@ async def api_create_department(
     return await create_department(pool, auth.tenant_id, payload)
 
 
-@router.get("/departments", response_model=list[DepartmentRead])
+@router.get(
+    "/departments",
+    response_model=list[DepartmentRead],
+    dependencies=[Depends(require_scope("iam:read"))],
+)
 async def api_list_departments(pool: DbPoolDep, auth: AuthDep) -> list[DepartmentRead]:
     return await list_departments(pool, auth.tenant_id)

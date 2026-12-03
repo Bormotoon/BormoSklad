@@ -162,7 +162,7 @@ async def rotate_active_remap_token(
             """
             INSERT INTO active_remap_tokens (subject_key, tenant_id, jti, expires_at)
             VALUES (%s, %s, %s, %s)
-            ON CONFLICT (subject_key) DO UPDATE
+            ON CONFLICT (tenant_id, subject_key) DO UPDATE
             SET jti = EXCLUDED.jti, expires_at = EXCLUDED.expires_at
             """,
             (subject_key, tenant_id, new_jti, new_expires_at),
