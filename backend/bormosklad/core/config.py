@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+from functools import lru_cache
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -57,5 +60,23 @@ class Settings(BaseSettings):
     )
 
 
-def get_settings() -> Settings:
+_ENV_PREFIXES = (
+    "BORMOSKLAD_",
+    "DATABASE_",
+    "DB_POOL_",
+    "STRICT_",
+    "VENDOR_",
+    "GIS_",
+    "CHESTNY_",
+    "MARKING_",
+)
+
+
+@lru_cache(maxsize=8)
+def _build_settings(_env_snapshot: tuple[tuple[str, str], ...]) -> Settings:
     return Settings()
+
+
+def get_settings() -> Settings:
+    snap = tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith(_ENV_PREFIXES)))
+    return _build_settings(snap)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import socket
 from typing import Literal
 
 import bormosklad_core
@@ -74,6 +75,24 @@ async def send_raw_to_printer(
 ) -> int:
     """Send raw ZPL/TSPL bytes to a network thermal printer (TCP port 9100)."""
     validate_printer_target(host, port)
+    cleaned = host.strip()
+    try:
+        ipaddress.ip_address(cleaned)
+    except ValueError:
+        infos = await asyncio.to_thread(socket.getaddrinfo, cleaned, port, type=socket.SOCK_STREAM)
+        for info in infos:
+            addr_raw = str(info[4][0]).split("%", 1)[0]
+            resolved_ip = ipaddress.ip_address(addr_raw)
+            if (
+                resolved_ip.is_loopback
+                or resolved_ip.is_link_local
+                or resolved_ip.is_multicast
+                or resolved_ip.is_unspecified
+            ):
+                raise BormoSkladError(
+                    f"Printer host {cleaned!r} resolves to disallowed IP {resolved_ip}",
+                    code=4021,
+                ) from None
     data = payload.encode("utf-8")
     _, writer = await asyncio.wait_for(
         asyncio.open_connection(host, port),

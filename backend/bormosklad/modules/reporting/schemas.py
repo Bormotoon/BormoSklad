@@ -38,3 +38,13 @@ class ProfitReportRow(BaseModel):
     cogs_minor: MinorMoney | None = None
     profit_minor: MinorMoney | None = None
     margin_bps: int | None = None
+
+
+class CounterpartySettlementRow(BaseModel):
+    counterparty_id: UUID
+    counterparty_name: str
+    demands_minor: MinorMoney
+    supplies_minor: MinorMoney
+    payments_in_minor: MinorMoney
+    payments_out_minor: MinorMoney
+    balance_minor: MinorMoney

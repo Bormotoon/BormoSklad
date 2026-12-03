@@ -107,6 +107,8 @@ async def append_ledger_entries(
             "inward_unit_cost_minor": entry.inward_unit_cost_minor,
             "computed_cost_minor": entry.computed_cost_minor,
             "is_active": True,
+            "orig_doc_line_id": entry.orig_doc_line_id,
+            "linked_ledger_seq": entry.linked_ledger_seq,
         }
         for entry in entries
     ]

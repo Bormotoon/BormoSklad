@@ -10,9 +10,11 @@ from uuid import UUID
 import bormosklad_core
 from psycopg.rows import dict_row
 
-from bormosklad.core.money import MinorMoney, qty_to_scaled_int, scaled_int_to_qty
+from bormosklad.core.money import QTY_SCALE, MinorMoney, qty_to_scaled_int, scaled_int_to_qty
+from bormosklad.core.outbox import enqueue_task
 from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.costing.checkpoints import find_clean_checkpoint_before
+from bormosklad.modules.costing.repository import mark_checkpoints_dirty_from
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -80,11 +82,13 @@ async def replay_sku_from_checkpoint(
             SELECT
                 sl.seq_id,
                 sl.doc_line_id,
+                sl.orig_doc_line_id,
                 sl.doc_type,
                 sl.moment,
                 sl.direction,
                 sl.qty_delta,
                 sl.inward_unit_cost_minor,
+                sl.computed_cost_minor AS prev_computed_cost_minor,
                 sl.lot_id,
                 lot.expiry_date
             FROM stock_ledger AS sl
@@ -222,11 +226,16 @@ async def replay_sku_from_checkpoint(
 
     moves: list[bormosklad_core.LedgerMoveInput] = []
     line_ids_by_seq: dict[int, UUID] = {}
+    orig_line_ids: set[UUID] = set()
+    prev_move_out_cost_by_seq: dict[int, int] = {}
     net_qty_delta = Decimal("0")
 
     for r in ledger_rows:
         seq_id = int(r["seq_id"])
         line_ids_by_seq[seq_id] = r["doc_line_id"]
+        orig_line_ids.add(r["orig_doc_line_id"] or r["doc_line_id"])
+        if r["doc_type"] == "move" and int(r["direction"]) == -1:
+            prev_move_out_cost_by_seq[seq_id] = int(r["prev_computed_cost_minor"] or 0)
         lot_by_seq[seq_id] = r["lot_id"]
         qty = Decimal(r["qty_delta"])
         init_qty_by_seq[seq_id] = qty
@@ -278,6 +287,7 @@ async def replay_sku_from_checkpoint(
         """,
         (seq_ids, costs, tenant_id),
     )
+    # Direct lines (non-bundle / non-split)
     await conn.execute(
         """
         UPDATE document_lines AS dl
@@ -289,6 +299,124 @@ async def replay_sku_from_checkpoint(
         """,
         (doc_line_ids, costs, neg_flags, tenant_id),
     )
+    # Aggregated bundle/split lines mapped via stock_ledger.orig_doc_line_id
+    if orig_line_ids:
+        neg_by_orig: dict[UUID, bool] = {}
+        for r, (_, _, neg) in zip(ledger_rows, replay.line_costs, strict=True):
+            oid = r["orig_doc_line_id"] or r["doc_line_id"]
+            neg_by_orig[oid] = neg_by_orig.get(oid, False) or neg
+        await conn.execute(
+            """
+            UPDATE document_lines AS dl
+            SET
+                computed_cost_minor = COALESCE((
+                    SELECT SUM(sl.computed_cost_minor)
+                    FROM stock_ledger AS sl
+                    WHERE sl.tenant_id = dl.tenant_id
+                      AND sl.is_active = TRUE
+                      AND sl.orig_doc_line_id = dl.id
+                ), 0) + COALESCE((
+                    SELECT CASE WHEN a.kind = 'bundle' AND a.bundle_overhead_minor > 0
+                                THEN (
+                                    (ROUND(dl.quantity * 1000000)::bigint
+                                     * a.bundle_overhead_minor) / 1000000
+                                )
+                                ELSE 0 END
+                    FROM assortment AS a
+                    WHERE a.tenant_id = dl.tenant_id AND a.id = dl.assortment_id
+                ), 0),
+                has_negative_cost = v.has_neg
+            FROM unnest(%s::uuid[], %s::boolean[]) AS v(orig_id, has_neg)
+            WHERE dl.tenant_id = %s
+              AND dl.id = v.orig_id
+              AND EXISTS (
+                  SELECT 1 FROM stock_ledger AS sl
+                  WHERE sl.tenant_id = dl.tenant_id
+                    AND sl.is_active = TRUE
+                    AND sl.orig_doc_line_id = dl.id
+              )
+            """,
+            (list(neg_by_orig.keys()), list(neg_by_orig.values()), tenant_id),
+        )
+
+    # Cascade cost changes on `move` outward rows to paired inward target_wh_id ledger rows.
+    changed_move_seqs = [
+        (seq, cost)
+        for seq, cost, _ in replay.line_costs
+        if seq in prev_move_out_cost_by_seq and prev_move_out_cost_by_seq[seq] != cost
+    ]
+    if changed_move_seqs:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT
+                    in_sl.seq_id AS in_seq_id,
+                    in_sl.warehouse_id AS target_wh_id,
+                    in_sl.assortment_id,
+                    in_sl.moment,
+                    in_sl.qty_delta,
+                    v.new_out_cost,
+                    COALESCE(dl.allocated_overhead_minor, 0) AS ovh
+                FROM stock_ledger AS in_sl
+                JOIN unnest(%s::bigint[], %s::bigint[]) AS v(out_seq, new_out_cost)
+                  ON in_sl.linked_ledger_seq = v.out_seq
+                LEFT JOIN document_lines AS dl
+                  ON dl.tenant_id = in_sl.tenant_id
+                 AND dl.id = COALESCE(in_sl.orig_doc_line_id, in_sl.doc_line_id)
+                WHERE in_sl.tenant_id = %s
+                  AND in_sl.is_active = TRUE
+                  AND in_sl.direction = 1
+                """,
+                (
+                    [s for s, _ in changed_move_seqs],
+                    [c for _, c in changed_move_seqs],
+                    tenant_id,
+                ),
+            )
+            paired_rows = await cur.fetchall()
+        cascade_targets: dict[tuple[UUID, UUID], datetime] = {}
+        for pr in paired_rows:
+            qty_scaled = qty_to_scaled_int(Decimal(pr["qty_delta"]))
+            new_unit = (
+                ((int(pr["new_out_cost"]) + int(pr["ovh"])) * QTY_SCALE) // qty_scaled
+                if qty_scaled > 0
+                else 0
+            )
+            await conn.execute(
+                """
+                UPDATE stock_ledger
+                SET inward_unit_cost_minor = %s
+                WHERE tenant_id = %s AND seq_id = %s
+                """,
+                (new_unit, tenant_id, pr["in_seq_id"]),
+            )
+            key = (pr["target_wh_id"], pr["assortment_id"])
+            mom: datetime = pr["moment"]
+            if key not in cascade_targets or mom < cascade_targets[key]:
+                cascade_targets[key] = mom
+        for (t_wh, t_sku), mom in cascade_targets.items():
+            await conn.execute(
+                """
+                UPDATE stock_balances
+                SET recalc_from = COALESCE(LEAST(recalc_from, %s), %s)
+                WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                """,
+                (mom, mom, tenant_id, t_wh, t_sku),
+            )
+            await mark_checkpoints_dirty_from(conn, tenant_id, t_wh, t_sku, mom)
+            lock_key = f"repost:{tenant_id}:{t_wh}:{t_sku}"
+            await enqueue_task(
+                conn,
+                queue_name="costing",
+                task_name="costing.repost_sku",
+                args={
+                    "tenant_id": str(tenant_id),
+                    "warehouse_id": str(t_wh),
+                    "assortment_id": str(t_sku),
+                },
+                lock=lock_key,
+                queueing_lock=lock_key,
+            )
 
     # Rebuild open FIFO/FEFO layers from Rust replay output.
     await conn.execute(

@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 import time
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -16,6 +16,7 @@ from psycopg.rows import dict_row
 from bormosklad.core.config import get_settings
 from bormosklad.core.db import create_db_pool, tenant_tx
 from bormosklad.core.observability import metrics_registry
+from bormosklad.core.outbox import enqueue_task
 from bormosklad.modules.costing.checkpoints import generate_monthly_checkpoint, month_start_utc
 from bormosklad.modules.costing.replay import replay_sku_from_checkpoint
 from bormosklad.modules.integrations.marketplaces.adapters import (
@@ -27,6 +28,8 @@ from bormosklad.modules.integrations.marketplaces.adapters import (
     sync_channel_batch,
 )
 from bormosklad.modules.integrations.webhooks import (
+    WebhookAction,
+    enqueue_webhook_deliveries,
     record_delivery_failure_to_dlq,
     validate_webhook_target_ip,
 )
@@ -162,6 +165,7 @@ async def deliver_webhook(
         await record_delivery_failure_to_dlq(active_pool, t_id, d_id, final_err)
         return "DLQ"
 
+    next_retry_at = datetime.now(UTC) + timedelta(seconds=min(300, 5 * (2 ** max(0, attempt - 1))))
     async with tenant_tx(active_pool, t_id) as conn:
         await conn.execute(
             """
@@ -171,7 +175,38 @@ async def deliver_webhook(
             """,
             (final_err, t_id, d_id),
         )
+        await enqueue_task(
+            conn,
+            queue_name="webhooks",
+            task_name="integrations.deliver_webhook",
+            args={"tenant_id": str(t_id), "delivery_id": str(d_id)},
+            scheduled_at=next_retry_at,
+        )
     return "RETRY"
+
+
+@worker_app.task(name="integrations.dispatch_scenario_webhook", queue="webhooks")
+async def dispatch_scenario_webhook(
+    tenant_id: str,
+    entity_type: str,
+    entity_id: str,
+    action: WebhookAction,
+    payload: dict[str, Any],
+) -> int:
+    """Enqueue matching webhook deliveries from an automation scenario via transactional outbox."""
+    t_id = UUID(tenant_id)
+    e_id = UUID(entity_id)
+    pool = await get_worker_pool()
+    async with tenant_tx(pool, t_id) as conn:
+        ids = await enqueue_webhook_deliveries(
+            conn,
+            tenant_id=t_id,
+            entity_type=entity_type,
+            entity_id=e_id,
+            action=action,
+            payload=payload,
+        )
+    return len(ids)
 
 
 @worker_app.task(name="costing.generate_monthly_checkpoints", queue="costing")
@@ -269,13 +304,22 @@ async def reconcile_marketplace_channel_task(tenant_id: str, channel_id: str) ->
     return await reconcile_channel(pool, t_id, c_id, adapter)
 
 
+@worker_app.periodic(cron="0 * * * *")
 @worker_app.task(name="iam.cleanup_expired_tokens", queue="default")
-async def cleanup_expired_tokens_task(tenant_id: str | None = None) -> int:
+async def cleanup_expired_tokens_task(
+    timestamp: int = 0,  # noqa: ARG001
+    tenant_id: str | None = None,
+) -> int:
     """Purge expired JTI nonces, context keys, and revoked/active Remap tokens."""
     pool = await get_worker_pool()
     deleted = 0
     if tenant_id is not None:
-        t_id = UUID(tenant_id)
+        t_ids = [UUID(tenant_id)]
+    else:
+        async with pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute("SELECT id FROM tenants")
+            t_ids = [r[0] for r in await cur.fetchall()]
+    for t_id in t_ids:
         async with tenant_tx(pool, t_id) as conn:
             for tbl in ("revoked_tokens", "active_remap_tokens", "vendor_context_keys"):
                 res = await conn.execute(f"DELETE FROM {tbl} WHERE expires_at <= NOW()")  # noqa: S608
@@ -284,3 +328,51 @@ async def cleanup_expired_tokens_task(tenant_id: str | None = None) -> int:
         res = await conn.execute("DELETE FROM vendor_jti_nonces WHERE expires_at <= NOW()")
         deleted += res.rowcount
     return deleted
+
+
+@worker_app.periodic(cron="15 * * * *")
+@worker_app.task(name="integrations.reconcile_all_marketplaces", queue="marketplaces")
+async def periodic_reconcile_all_marketplaces(timestamp: int = 0) -> int:  # noqa: ARG001
+    """Hourly reconciliation fan-out across all tenants' enabled marketplace channels."""
+    pool = await get_worker_pool()
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT id FROM tenants")
+        t_ids = [r[0] for r in await cur.fetchall()]
+    enqueued = 0
+    for t_id in t_ids:
+        async with tenant_tx(pool, t_id) as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM marketplace_channels WHERE tenant_id = %s AND enabled = TRUE",
+                (t_id,),
+            )
+            ch_ids = [r[0] for r in await cur.fetchall()]
+            for ch_id in ch_ids:
+                await enqueue_task(
+                    conn,
+                    queue_name="marketplaces",
+                    task_name="integrations.reconcile_marketplace_channel",
+                    args={"tenant_id": str(t_id), "channel_id": str(ch_id)},
+                    queueing_lock=f"q:mp_reconcile:{t_id}:{ch_id}",
+                )
+                enqueued += 1
+    return enqueued
+
+
+@worker_app.periodic(cron="5 0 1 * *")
+@worker_app.task(name="costing.periodic_monthly_checkpoints", queue="costing")
+async def periodic_monthly_checkpoints(timestamp: int = 0) -> int:  # noqa: ARG001
+    """Monthly checkpoint fan-out on the 1st of each month (UTC)."""
+    pool = await get_worker_pool()
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT id FROM tenants")
+        t_ids = [r[0] for r in await cur.fetchall()]
+    for t_id in t_ids:
+        async with tenant_tx(pool, t_id) as conn:
+            await enqueue_task(
+                conn,
+                queue_name="costing",
+                task_name="costing.generate_monthly_checkpoints",
+                args={"tenant_id": str(t_id)},
+                queueing_lock=f"q:checkpoints:{t_id}",
+            )
+    return len(t_ids)

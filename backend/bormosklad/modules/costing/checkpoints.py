@@ -62,13 +62,17 @@ async def generate_monthly_checkpoint(
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT stock_qty, total_cost_minor
+            SELECT stock_qty, total_cost_minor, recalc_from
             FROM stock_balances
             WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+            FOR UPDATE
             """,
             (tenant_id, warehouse_id, assortment_id),
         )
         bal_row = await cur.fetchone()
+        if bal_row is not None and bal_row["recalc_from"] is not None:
+            # Never snapshot dirty/unreplayed balances as a clean checkpoint.
+            return
         balance_qty = Decimal(bal_row["stock_qty"]) if bal_row else Decimal("0")
         balance_cost = MinorMoney(int(bal_row["total_cost_minor"])) if bal_row else MinorMoney(0)
 

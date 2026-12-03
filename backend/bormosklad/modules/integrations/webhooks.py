@@ -275,7 +275,7 @@ async def replay_dlq_entry(
         await conn.execute(
             """
             UPDATE webhook_deliveries
-            SET status = 'PENDING', attempt = attempt + 1
+            SET status = 'PENDING', attempt = 1, last_error = NULL
             WHERE tenant_id = %s AND id = %s
             """,
             (tenant_id, delivery_id),

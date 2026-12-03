@@ -11,6 +11,7 @@ from psycopg.rows import dict_row
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.money import MinorMoney
 from bormosklad.modules.reporting.schemas import (
+    CounterpartySettlementRow,
     ProfitReportRow,
     StockReportRow,
     TurnoverReportRow,
@@ -301,6 +302,92 @@ async def get_profitability_report(
                 cogs_minor=MinorMoney(cogs) if can_view_cost else None,
                 profit_minor=MinorMoney(profit) if can_view_cost else None,
                 margin_bps=margin_bps if can_view_cost else None,
+            )
+        )
+    return out
+
+
+async def get_counterparty_settlements_report(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+) -> list[CounterpartySettlementRow]:
+    """Full mutual settlements report (demands, supplies, returns, and payments)."""
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            WITH doc_agg AS (
+                SELECT
+                    d.counterparty_id,
+                    COALESCE(SUM(CASE
+                        WHEN d.doc_type IN ('demand', 'retaildemand') THEN d.sum_minor
+                        WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn') THEN -d.sum_minor
+                        ELSE 0 END), 0) AS demands_minor,
+                    COALESCE(SUM(CASE
+                        WHEN d.doc_type = 'supply' THEN d.sum_minor
+                        WHEN d.doc_type = 'purchasereturn' THEN -d.sum_minor
+                        ELSE 0 END), 0) AS supplies_minor
+                FROM documents AS d
+                WHERE d.tenant_id = %s
+                  AND d.applicable = TRUE
+                  AND d.deleted_at IS NULL
+                  AND d.counterparty_id IS NOT NULL
+                GROUP BY d.counterparty_id
+            ),
+            pay_agg AS (
+                SELECT
+                    fl.counterparty_id,
+                    COALESCE(SUM(CASE
+                        WHEN fl.direction = 1 THEN fl.amount_minor ELSE 0 END), 0
+                    ) AS payments_in_minor,
+                    COALESCE(SUM(CASE
+                        WHEN fl.direction = -1 THEN fl.amount_minor ELSE 0 END), 0
+                    ) AS payments_out_minor
+                FROM finance_ledger AS fl
+                WHERE fl.tenant_id = %s
+                  AND fl.is_active = TRUE
+                  AND fl.applicable = TRUE
+                  AND fl.counterparty_id IS NOT NULL
+                GROUP BY fl.counterparty_id
+            )
+            SELECT
+                c.id AS counterparty_id,
+                c.name AS counterparty_name,
+                COALESCE(da.demands_minor, 0) AS demands_minor,
+                COALESCE(da.supplies_minor, 0) AS supplies_minor,
+                COALESCE(pa.payments_in_minor, 0) AS payments_in_minor,
+                COALESCE(pa.payments_out_minor, 0) AS payments_out_minor
+            FROM counterparties AS c
+            LEFT JOIN doc_agg AS da ON da.counterparty_id = c.id
+            LEFT JOIN pay_agg AS pa ON pa.counterparty_id = c.id
+            WHERE c.tenant_id = %s
+              AND (
+                COALESCE(da.demands_minor, 0) != 0
+                OR COALESCE(da.supplies_minor, 0) != 0
+                OR COALESCE(pa.payments_in_minor, 0) != 0
+                OR COALESCE(pa.payments_out_minor, 0) != 0
+              )
+            ORDER BY c.name ASC
+            """,
+            (tenant_id, tenant_id, tenant_id),
+        )
+        rows = await cur.fetchall()
+
+    out: list[CounterpartySettlementRow] = []
+    for r in rows:
+        dem = int(r["demands_minor"])
+        sup = int(r["supplies_minor"])
+        pin = int(r["payments_in_minor"])
+        pout = int(r["payments_out_minor"])
+        bal = dem - sup - pin + pout
+        out.append(
+            CounterpartySettlementRow(
+                counterparty_id=r["counterparty_id"],
+                counterparty_name=str(r["counterparty_name"]),
+                demands_minor=MinorMoney(dem),
+                supplies_minor=MinorMoney(sup),
+                payments_in_minor=MinorMoney(pin),
+                payments_out_minor=MinorMoney(pout),
+                balance_minor=MinorMoney(bal),
             )
         )
     return out

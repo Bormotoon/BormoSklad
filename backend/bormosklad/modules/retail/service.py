@@ -175,20 +175,51 @@ async def close_retail_shift(
     return RetailShiftRead.model_validate(row) if row is not None else None
 
 
+class RetailShiftContext(BaseModel):
+    shift_id: UUID
+    retail_store_id: UUID
+    warehouse_id: UUID
+    organization_id: UUID
+    allow_negative_stock: bool
+
+
+async def require_open_shift_context(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    shift_id: UUID,
+) -> RetailShiftContext:
+    """Ensure retail_shift exists, is OPEN, and return its retail_store context."""
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT s.id AS shift_id, s.status, s.retail_store_id,
+                   st.warehouse_id, st.organization_id, st.allow_negative_stock
+            FROM retail_shifts AS s
+            JOIN retail_stores AS st
+              ON st.tenant_id = s.tenant_id AND st.id = s.retail_store_id
+            WHERE s.tenant_id = %s AND s.id = %s
+            """,
+            (tenant_id, shift_id),
+        )
+        row = await cur.fetchone()
+    if row is None or str(row["status"]) != "OPEN":
+        raise BormoSkladError("Retail shift does not exist or is not OPEN", code=3050)
+    return RetailShiftContext(
+        shift_id=row["shift_id"],
+        retail_store_id=row["retail_store_id"],
+        warehouse_id=row["warehouse_id"],
+        organization_id=row["organization_id"],
+        allow_negative_stock=bool(row["allow_negative_stock"]),
+    )
+
+
 async def require_open_shift(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
     shift_id: UUID,
 ) -> None:
     """Ensure retail_shift exists for tenant and has status == 'OPEN'."""
-    async with tenant_tx(pool, tenant_id) as conn:
-        cur = await conn.execute(
-            "SELECT status FROM retail_shifts WHERE tenant_id = %s AND id = %s",
-            (tenant_id, shift_id),
-        )
-        row = await cur.fetchone()
-    if row is None or str(row[0]) != "OPEN":
-        raise BormoSkladError("Retail shift does not exist or is not OPEN", code=3050)
+    await require_open_shift_context(pool, tenant_id, shift_id)
 
 
 async def record_fiscal_receipt_in_tx(
@@ -207,7 +238,7 @@ async def record_fiscal_receipt_in_tx(
     """Record a fiscal receipt inside an existing `tenant_tx`."""
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
-            "SELECT status FROM retail_shifts WHERE tenant_id = %s AND id = %s",
+            "SELECT status FROM retail_shifts WHERE tenant_id = %s AND id = %s FOR UPDATE",
             (tenant_id, retail_shift_id),
         )
         shift_row = await cur.fetchone()

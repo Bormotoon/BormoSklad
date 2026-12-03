@@ -164,11 +164,25 @@ async def run_matching_scenarios(
                     (uuid7(), tenant_id, doc_type, entity_id, f"scenario:{name}"),
                 )
             elif action_type == "ENQUEUE_WEBHOOK":
+                raw_doc_id = context.get("doc_id")
+                entity_id = (
+                    raw_doc_id
+                    if isinstance(raw_doc_id, UUID)
+                    else UUID(str(raw_doc_id))
+                    if raw_doc_id
+                    else uuid7()
+                )
                 await enqueue_task(
                     conn,
                     queue_name="webhooks",
-                    task_name="integrations.deliver_webhook",
-                    args={"tenant_id": str(tenant_id), "scenario": name, "context": context},
+                    task_name="integrations.dispatch_scenario_webhook",
+                    args={
+                        "tenant_id": str(tenant_id),
+                        "entity_type": doc_type,
+                        "entity_id": str(entity_id),
+                        "action": "UPDATE" if event == "POST" else "CREATE",
+                        "payload": {"scenario": name, "event": event, "doc_id": str(entity_id)},
+                    },
                 )
             triggered.append(f"{name}:{action_type}")
     return triggered

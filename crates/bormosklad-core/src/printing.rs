@@ -112,6 +112,62 @@ fn val_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
     None
 }
 
+fn compute_selling_line_sum_minor(pos: &Value, root: &Value, price_minor: i64) -> i64 {
+    if let Some(explicit_sum) = val_i64(pos, &["sum_minor"]) {
+        return explicit_sum;
+    }
+    let qty_scaled: i128 = pos
+        .get("quantity")
+        .and_then(|q| {
+            q.as_str()
+                .map(ToString::to_string)
+                .or_else(|| Some(q.to_string()))
+        })
+        .and_then(|s| parse_decimal_scaled(&s))
+        .unwrap_or(1_000_000);
+    let discount_bps = i128::from(val_i64(pos, &["discount_bps"]).unwrap_or(0));
+    let vat_rate = i128::from(val_i64(pos, &["vat_rate", "vat"]).unwrap_or(0));
+    let vat_enabled = root
+        .get("vat_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let vat_included = root
+        .get("vat_included")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let gross = (qty_scaled * i128::from(price_minor) + 500_000) / 1_000_000;
+    let mut net = if discount_bps > 0 {
+        (gross * (10_000 - discount_bps) + 5_000) / 10_000
+    } else {
+        gross
+    };
+    if vat_enabled && !vat_included && vat_rate > 0 {
+        net = (net * (100 + vat_rate) + 50) / 100;
+    }
+    i64::try_from(net).unwrap_or(price_minor)
+}
+
+fn parse_decimal_scaled(raw: &str) -> Option<i128> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (int_part, frac_part) = trimmed.split_once('.').unwrap_or((trimmed, ""));
+    let whole: i128 = int_part.parse().ok()?;
+    let mut frac_digits = String::with_capacity(6);
+    for ch in frac_part.chars().take(6) {
+        if ch.is_ascii_digit() {
+            frac_digits.push(ch);
+        }
+    }
+    while frac_digits.len() < 6 {
+        frac_digits.push('0');
+    }
+    let frac: i128 = frac_digits.parse().ok()?;
+    Some(whole * 1_000_000 + frac)
+}
+
 fn build_pdf_lines(template_name: &str, root: &Value) -> Vec<String> {
     let title = TEMPLATE_TITLES
         .iter()
@@ -140,7 +196,7 @@ fn build_pdf_lines(template_name: &str, root: &Value) -> Vec<String> {
     ];
 
     if let Some(positions) = root.get("positions").and_then(Value::as_array) {
-        for (idx, pos) in positions.iter().take(28).enumerate() {
+        for (idx, pos) in positions.iter().enumerate() {
             let item =
                 val_str(pos, &["assortment_name", "name", "assortment_id"]).unwrap_or("Item");
             let qty = pos.get("quantity").map_or_else(
@@ -151,8 +207,7 @@ fn build_pdf_lines(template_name: &str, root: &Value) -> Vec<String> {
                 },
             );
             let price_minor = val_i64(pos, &["price_minor", "price"]).unwrap_or(0);
-            let line_sum =
-                val_i64(pos, &["computed_cost_minor", "sum_minor"]).unwrap_or(price_minor);
+            let line_sum = compute_selling_line_sum_minor(pos, root, price_minor);
             lines.push(format!(
                 "{} | {} | {} | {} | {}",
                 idx + 1,
@@ -178,59 +233,99 @@ fn build_pdf_bytes(template_name: &str, data_json: &str) -> Result<Vec<u8>, Stri
         serde_json::from_str(data_json).map_err(|err| format!("Invalid document JSON: {err}"))?;
     let lines = build_pdf_lines(template_name, &root);
 
-    let mut stream = Vec::<u8>::with_capacity(512);
-    stream.extend_from_slice(b"BT\n/F1 10 Tf\n40 780 Td\n");
-    for (idx, line) in lines.iter().enumerate() {
-        if idx > 0 {
-            stream.extend_from_slice(b"0 -16 Td\n");
-        }
-        stream.push(b'(');
-        stream.extend_from_slice(&escape_pdf_cp1251(line));
-        stream.extend_from_slice(b") Tj\n");
-    }
-    stream.extend_from_slice(b"ET\n");
+    let page_chunks: Vec<&[String]> = if lines.is_empty() {
+        vec![&[]]
+    } else {
+        lines.chunks(42).collect()
+    };
 
-    let mut pdf = Vec::<u8>::with_capacity(2048);
+    let mut pdf = Vec::<u8>::with_capacity(4096);
     pdf.extend_from_slice(b"%PDF-1.4\n");
 
-    let mut offsets: Vec<usize> = Vec::with_capacity(6);
+    // Object layout:
+    // 1: Catalog
+    // 2: Pages
+    // 3: Font
+    // 4: Encoding
+    // 5..: Pairs of (Page obj, Content stream obj)
+    let page_count = page_chunks.len();
+    let total_objs = 4 + page_count * 2;
+    let mut offsets: Vec<usize> = vec![0; total_objs];
 
-    offsets.push(pdf.len());
+    offsets[0] = pdf.len();
     pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
 
-    offsets.push(pdf.len());
-    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
-
-    offsets.push(pdf.len());
+    let mut kids = String::new();
+    for i in 0..page_count {
+        let page_obj_id = 5 + i * 2;
+        if i > 0 {
+            kids.push(' ');
+        }
+        let _ = write!(kids, "{page_obj_id} 0 R");
+    }
+    offsets[1] = pdf.len();
     pdf.extend_from_slice(
-        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
+            .as_bytes(),
     );
 
-    offsets.push(pdf.len());
+    offsets[2] = pdf.len();
     pdf.extend_from_slice(
-        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding 6 0 R >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding 4 0 R >>\nendobj\n",
     );
 
-    offsets.push(pdf.len());
-    let obj5_header = format!("5 0 obj\n<< /Length {} >>\nstream\n", stream.len());
-    pdf.extend_from_slice(obj5_header.as_bytes());
-    pdf.extend_from_slice(&stream);
-    pdf.extend_from_slice(b"endstream\nendobj\n");
-
-    offsets.push(pdf.len());
+    offsets[3] = pdf.len();
     let diff = build_cp1251_differences();
-    let obj6 = format!(
-        "6 0 obj\n<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ {diff} ] >>\nendobj\n"
+    pdf.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ {diff} ] >>\nendobj\n"
+        )
+        .as_bytes(),
     );
-    pdf.extend_from_slice(obj6.as_bytes());
+
+    for (page_idx, chunk) in page_chunks.iter().enumerate() {
+        let page_obj_id = 5 + page_idx * 2;
+        let stream_obj_id = page_obj_id + 1;
+
+        let mut stream = Vec::<u8>::with_capacity(512);
+        stream.extend_from_slice(b"BT\n/F1 10 Tf\n40 780 Td\n");
+        for (idx, line) in chunk.iter().enumerate() {
+            if idx > 0 {
+                stream.extend_from_slice(b"0 -16 Td\n");
+            }
+            stream.push(b'(');
+            stream.extend_from_slice(&escape_pdf_cp1251(line));
+            stream.extend_from_slice(b") Tj\n");
+        }
+        stream.extend_from_slice(b"ET\n");
+
+        offsets[page_obj_id - 1] = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "{page_obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {stream_obj_id} 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+
+        offsets[stream_obj_id - 1] = pdf.len();
+        let header = format!(
+            "{stream_obj_id} 0 obj\n<< /Length {} >>\nstream\n",
+            stream.len()
+        );
+        pdf.extend_from_slice(header.as_bytes());
+        pdf.extend_from_slice(&stream);
+        pdf.extend_from_slice(b"endstream\nendobj\n");
+    }
 
     let xref_offset = pdf.len();
-    pdf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+    let xref_size = total_objs + 1;
+    pdf.extend_from_slice(format!("xref\n0 {xref_size}\n0000000000 65535 f \n").as_bytes());
     for off in offsets {
         pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     pdf.extend_from_slice(
-        format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+        format!("trailer\n<< /Size {xref_size} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
+            .as_bytes(),
     );
 
     Ok(pdf)

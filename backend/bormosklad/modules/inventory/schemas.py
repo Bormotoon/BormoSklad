@@ -27,6 +27,8 @@ class LedgerEntryCreate(BaseModel):
     qty_delta: Qty
     inward_unit_cost_minor: MinorMoney | None = None
     computed_cost_minor: MinorMoney = MinorMoney(0)
+    orig_doc_line_id: UUID | None = None
+    linked_ledger_seq: int | None = None
 
 
 class LedgerEntryRead(BaseModel):
@@ -48,6 +50,8 @@ class LedgerEntryRead(BaseModel):
     inward_unit_cost_minor: MinorMoney | None
     computed_cost_minor: MinorMoney
     is_active: bool
+    orig_doc_line_id: UUID | None = None
+    linked_ledger_seq: int | None = None
 
 
 class StockBalanceRead(BaseModel):

@@ -37,6 +37,8 @@ stock_ledger_table = sa.Table(
     sa.Column("inward_unit_cost_minor", sa.BigInteger, nullable=True),
     sa.Column("computed_cost_minor", sa.BigInteger, nullable=False),
     sa.Column("is_active", sa.Boolean, nullable=False),
+    sa.Column("orig_doc_line_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("linked_ledger_seq", sa.BigInteger, nullable=True),
 )
 
 stock_balances_table = sa.Table(

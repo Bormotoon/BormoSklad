@@ -8,6 +8,8 @@ from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from psycopg import AsyncConnection
 
 
@@ -20,6 +22,7 @@ async def enqueue_task(
     lock: str | None = None,
     queueing_lock: str | None = None,
     priority: int = 0,
+    scheduled_at: datetime | None = None,
 ) -> int | None:
     """Enqueue a Procrastinate job inside the caller's active PostgreSQL transaction.
 
@@ -38,13 +41,13 @@ async def enqueue_task(
                             %s::text,
                             %s::text,
                             %s::jsonb,
-                            NULL::timestamptz,
+                            %s::timestamptz,
                             'mutex'::procrastinate_lock_mode
                         )::procrastinate_job_to_defer_v2
                     ]
                 )
                 """,
-                (queue_name, task_name, priority, lock, queueing_lock, Jsonb(args)),
+                (queue_name, task_name, priority, lock, queueing_lock, Jsonb(args), scheduled_at),
             )
             row = await cur.fetchone()
             if row is not None and row[0]:

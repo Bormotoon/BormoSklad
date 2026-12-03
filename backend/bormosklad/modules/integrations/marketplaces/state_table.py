@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
 from bormosklad.core.db import tenant_tx
+from bormosklad.core.outbox import enqueue_task
 from bormosklad.core.uuid7 import uuid7
 
 if TYPE_CHECKING:
@@ -157,9 +158,31 @@ async def bump_sync_state_in_tx(
           AND s.channel_id = t.channel_id
           AND s.warehouse_id = t.warehouse_id
           AND s.assortment_id = t.assortment_id
+        RETURNING s.channel_id
         """,
         (tenant_id, warehouse_id, list(assortment_ids), tenant_id),
     )
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT DISTINCT channel_id
+            FROM stock_sync_state
+            WHERE tenant_id = %s
+              AND warehouse_id = %s
+              AND assortment_id = ANY(%s)
+              AND dirty = TRUE
+            """,
+            (tenant_id, warehouse_id, list(assortment_ids)),
+        )
+        dirty_channels = [r[0] for r in await cur.fetchall()]
+    for ch_id in dirty_channels:
+        await enqueue_task(
+            conn,
+            queue_name="marketplaces",
+            task_name="integrations.sync_marketplace_channel",
+            args={"tenant_id": str(tenant_id), "channel_id": str(ch_id)},
+            queueing_lock=f"q:mp_sync:{tenant_id}:{ch_id}",
+        )
 
 
 async def claim_dirty_sync_batch(

@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+from uuid import UUID
 
 import bormosklad_core
 import orjson
+from psycopg.rows import dict_row
+
+if TYPE_CHECKING:
+    from psycopg import AsyncConnection
 
 
 def _strip_cost(data: Any) -> Any:
@@ -30,3 +35,50 @@ def render_document_pdf_bytes(
     sanitized = document_data if can_view_cost else _strip_cost(document_data)
     data_json = orjson.dumps(sanitized, default=str).decode("utf-8")
     return bytes(bormosklad_core.render_document_pdf(template_name, data_json))
+
+
+async def enrich_document_for_print(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    doc_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Populate `organization_name`, `counterparty_name`, and `assortment_name` for PDF output."""
+    enriched = dict(doc_data)
+    org_id = enriched.get("organization_id")
+    cp_id = enriched.get("counterparty_id")
+    positions = list(cast("list[dict[str, Any]]", enriched.get("positions") or []))
+
+    async with conn.cursor(row_factory=dict_row) as cur:
+        if org_id is not None:
+            await cur.execute(
+                "SELECT name FROM organizations WHERE tenant_id = %s AND id = %s",
+                (tenant_id, UUID(str(org_id))),
+            )
+            org_row = await cur.fetchone()
+            if org_row is not None:
+                enriched["organization_name"] = str(org_row["name"])
+        if cp_id is not None:
+            await cur.execute(
+                "SELECT name FROM counterparties WHERE tenant_id = %s AND id = %s",
+                (tenant_id, UUID(str(cp_id))),
+            )
+            cp_row = await cur.fetchone()
+            if cp_row is not None:
+                enriched["counterparty_name"] = str(cp_row["name"])
+        item_ids = [UUID(str(p["assortment_id"])) for p in positions if p.get("assortment_id")]
+        if item_ids:
+            await cur.execute(
+                "SELECT id, name FROM assortment WHERE tenant_id = %s AND id = ANY(%s)",
+                (tenant_id, item_ids),
+            )
+            names = {str(r["id"]): str(r["name"]) for r in await cur.fetchall()}
+            enriched["positions"] = [
+                {
+                    **p,
+                    "assortment_name": names.get(
+                        str(p.get("assortment_id")), str(p.get("assortment_id", ""))
+                    ),
+                }
+                for p in positions
+            ]
+    return enriched

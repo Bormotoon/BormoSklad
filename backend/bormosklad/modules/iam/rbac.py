@@ -298,6 +298,7 @@ async def check_employee_abac(
     stmt = sa.select(employees_table).where(
         employees_table.c.tenant_id == tenant_id,
         employees_table.c.id == employee_id,
+        employees_table.c.archived.is_(False),
     )
     row = await fetch_one_sa(conn, stmt)
     if row is None:

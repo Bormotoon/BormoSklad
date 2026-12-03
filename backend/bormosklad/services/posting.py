@@ -86,6 +86,13 @@ async def create_document_in_tx(
             return existing
 
     doc = await docs_repo.insert_document(conn, tenant_id, payload)
+    await run_matching_scenarios(
+        conn,
+        tenant_id=tenant_id,
+        doc_type=doc.doc_type,
+        event="CREATE",
+        context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+    )
     if payload.applicable:
         await post_document_in_tx(
             conn,
@@ -305,7 +312,7 @@ async def post_document_in_tx(
             tenant_id=tenant_id,
             doc_type=doc.doc_type,
             event="POST",
-            context={"doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+            context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
         )
         metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
         return
@@ -318,7 +325,7 @@ async def post_document_in_tx(
             tenant_id=tenant_id,
             doc_type=doc.doc_type,
             event="POST",
-            context={"doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+            context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
         )
         metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
         return
@@ -330,16 +337,17 @@ async def post_document_in_tx(
 
     costing_method, stock_policy = await _get_tenant_settings(conn, tenant_id)
 
-    # Allocate overhead across document lines via Rust Largest Remainder.
+    # Allocate overhead across document lines via Rust Largest Remainder (batched UNNEST).
     allocated_overheads = await _allocate_doc_overhead(conn, tenant_id, doc)
-    for line, ovh in zip(doc.positions, allocated_overheads, strict=True):
+    if doc.positions and any(ovh != 0 for ovh in allocated_overheads):
         await conn.execute(
             """
-            UPDATE document_lines
-            SET allocated_overhead_minor = %s
-            WHERE tenant_id = %s AND id = %s
+            UPDATE document_lines AS dl
+            SET allocated_overhead_minor = v.ovh
+            FROM unnest(%s::uuid[], %s::bigint[]) AS v(line_id, ovh)
+            WHERE dl.tenant_id = %s AND dl.id = v.line_id
             """,
-            (ovh, tenant_id, line.id),
+            ([ln.id for ln in doc.positions], allocated_overheads, tenant_id),
         )
 
     overhead_by_line = {
@@ -412,7 +420,7 @@ async def post_document_in_tx(
         tenant_id=tenant_id,
         doc_type=doc.doc_type,
         event="POST",
-        context={"doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+        context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
     )
     metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
 
@@ -561,6 +569,7 @@ async def _post_single_warehouse_moves(
                 direction=1 if direction == 1 else -1,
                 qty_delta=qty,
                 inward_unit_cost_minor=unit_cost,
+                orig_doc_line_id=line.id,
             )
         )
         cost_moves.append(
@@ -603,28 +612,43 @@ async def _post_single_warehouse_moves(
         ledger_seq_by_line=seq_by_line,
     )
 
-    # Update stock_ledger.computed_cost_minor & document_lines.computed_cost_minor
+    # Batch-update stock_ledger.computed_cost_minor & document_lines.computed_cost_minor via UNNEST
     cost_by_orig_line: dict[UUID, int] = {}
     neg_by_orig_line: dict[UUID, bool] = {}
+    ledger_seqs_upd: list[int] = []
+    ledger_costs_upd: list[int] = []
     for res in cost_out.line_results:
-        seq_id = seq_by_line[res.doc_line_id]
-        await conn.execute(
-            "UPDATE stock_ledger SET computed_cost_minor = %s WHERE tenant_id = %s AND seq_id = %s",
-            (res.computed_cost_minor, tenant_id, seq_id),
-        )
+        ledger_seqs_upd.append(seq_by_line[res.doc_line_id])
+        ledger_costs_upd.append(res.computed_cost_minor)
         orig_id = orig_line_by_move_id[res.doc_line_id]
         cost_by_orig_line[orig_id] = cost_by_orig_line.get(orig_id, 0) + res.computed_cost_minor
         neg_by_orig_line[orig_id] = neg_by_orig_line.get(orig_id, False) or res.has_negative_cost
 
-    for orig_id, total_cost in cost_by_orig_line.items():
-        final_line_cost = total_cost + bundle_ovh_by_orig_line.get(orig_id, 0)
+    if ledger_seqs_upd:
         await conn.execute(
             """
-            UPDATE document_lines
-            SET computed_cost_minor = %s, has_negative_cost = %s
-            WHERE tenant_id = %s AND id = %s
+            UPDATE stock_ledger AS sl
+            SET computed_cost_minor = v.cost_minor
+            FROM unnest(%s::bigint[], %s::bigint[]) AS v(seq_id, cost_minor)
+            WHERE sl.tenant_id = %s AND sl.seq_id = v.seq_id
             """,
-            (final_line_cost, neg_by_orig_line[orig_id], tenant_id, orig_id),
+            (ledger_seqs_upd, ledger_costs_upd, tenant_id),
+        )
+
+    if cost_by_orig_line:
+        orig_ids_upd = list(cost_by_orig_line.keys())
+        orig_costs_upd = [
+            cost_by_orig_line[oid] + bundle_ovh_by_orig_line.get(oid, 0) for oid in orig_ids_upd
+        ]
+        orig_negs_upd = [neg_by_orig_line[oid] for oid in orig_ids_upd]
+        await conn.execute(
+            """
+            UPDATE document_lines AS dl
+            SET computed_cost_minor = v.cost_minor, has_negative_cost = v.has_neg
+            FROM unnest(%s::uuid[], %s::bigint[], %s::boolean[]) AS v(line_id, cost_minor, has_neg)
+            WHERE dl.tenant_id = %s AND dl.id = v.line_id
+            """,
+            (orig_ids_upd, orig_costs_upd, orig_negs_upd, tenant_id),
         )
 
     await update_stock_balances_batch(
@@ -708,6 +732,7 @@ async def _post_move_document(
                 moment=doc.moment,
                 direction=-1,
                 qty_delta=qty,
+                orig_doc_line_id=line.id,
             )
         )
         out_cost_moves.append(
@@ -750,13 +775,23 @@ async def _post_move_document(
 
     out_cost_by_move_id: dict[UUID, int] = {}
     neg_by_orig_line: dict[UUID, bool] = {}
+    out_seqs_upd: list[int] = []
+    out_costs_upd: list[int] = []
     for r in out_res.line_results:
         out_cost_by_move_id[r.doc_line_id] = r.computed_cost_minor
         orig_id = orig_line_by_move_id[r.doc_line_id]
         neg_by_orig_line[orig_id] = neg_by_orig_line.get(orig_id, False) or r.has_negative_cost
+        out_seqs_upd.append(out_seq_by_line[r.doc_line_id])
+        out_costs_upd.append(r.computed_cost_minor)
+    if out_seqs_upd:
         await conn.execute(
-            "UPDATE stock_ledger SET computed_cost_minor = %s WHERE tenant_id = %s AND seq_id = %s",
-            (r.computed_cost_minor, tenant_id, out_seq_by_line[r.doc_line_id]),
+            """
+            UPDATE stock_ledger AS sl
+            SET computed_cost_minor = v.cost_minor
+            FROM unnest(%s::bigint[], %s::bigint[]) AS v(seq_id, cost_minor)
+            WHERE sl.tenant_id = %s AND sl.seq_id = v.seq_id
+            """,
+            (out_seqs_upd, out_costs_upd, tenant_id),
         )
     for b in out_res.updated_balances:
         snaps[(b.warehouse_id, b.assortment_id)] = b
@@ -810,6 +845,8 @@ async def _post_move_document(
                 direction=1,
                 qty_delta=qty,
                 inward_unit_cost_minor=unit_cost,
+                orig_doc_line_id=line.id,
+                linked_ledger_seq=out_seq_by_line[out_move.doc_line_id],
             )
         )
         in_cost_moves.append(
@@ -841,22 +878,36 @@ async def _post_move_document(
     )
 
     in_cost_by_orig_line: dict[UUID, int] = {}
+    in_seqs_upd: list[int] = []
+    in_costs_upd: list[int] = []
     for r in in_res.line_results:
-        await conn.execute(
-            "UPDATE stock_ledger SET computed_cost_minor = %s WHERE tenant_id = %s AND seq_id = %s",
-            (r.computed_cost_minor, tenant_id, in_seq_by_line[r.doc_line_id]),
-        )
+        in_seqs_upd.append(in_seq_by_line[r.doc_line_id])
+        in_costs_upd.append(r.computed_cost_minor)
         orig_id = in_orig_line_by_move_id[r.doc_line_id]
         in_cost_by_orig_line[orig_id] = in_cost_by_orig_line.get(orig_id, 0) + r.computed_cost_minor
 
-    for orig_id, total_cost in in_cost_by_orig_line.items():
+    if in_seqs_upd:
         await conn.execute(
             """
-            UPDATE document_lines
-            SET computed_cost_minor = %s, has_negative_cost = %s
-            WHERE tenant_id = %s AND id = %s
+            UPDATE stock_ledger AS sl
+            SET computed_cost_minor = v.cost_minor
+            FROM unnest(%s::bigint[], %s::bigint[]) AS v(seq_id, cost_minor)
+            WHERE sl.tenant_id = %s AND sl.seq_id = v.seq_id
             """,
-            (total_cost, neg_by_orig_line.get(orig_id, False), tenant_id, orig_id),
+            (in_seqs_upd, in_costs_upd, tenant_id),
+        )
+    if in_cost_by_orig_line:
+        in_orig_ids = list(in_cost_by_orig_line.keys())
+        in_orig_costs = [in_cost_by_orig_line[oid] for oid in in_orig_ids]
+        in_orig_negs = [neg_by_orig_line.get(oid, False) for oid in in_orig_ids]
+        await conn.execute(
+            """
+            UPDATE document_lines AS dl
+            SET computed_cost_minor = v.cost_minor, has_negative_cost = v.has_neg
+            FROM unnest(%s::uuid[], %s::bigint[], %s::boolean[]) AS v(line_id, cost_minor, has_neg)
+            WHERE dl.tenant_id = %s AND dl.id = v.line_id
+            """,
+            (in_orig_ids, in_orig_costs, in_orig_negs, tenant_id),
         )
 
     await update_stock_balances_batch(
@@ -937,13 +988,28 @@ async def _release_linked_reserves(
         return
     for link in links:
         parent = await docs_repo.get_document_by_id(conn, tenant_id, link.parent_doc_id)
-        if parent is None or parent.doc_type != "customerorder" or not parent.applicable:
+        if (
+            parent is None
+            or parent.doc_type != "customerorder"
+            or not parent.applicable
+            or parent.reserve_mode == "NONE"
+        ):
             continue
+        order_reserved: dict[UUID, Decimal] = {}
+        for pl in parent.positions:
+            r_qty = pl.quantity if parent.reserve_mode == "ALL" else pl.reserve_qty
+            if r_qty > 0:
+                order_reserved[pl.assortment_id] = (
+                    order_reserved.get(pl.assortment_id, Decimal("0")) + r_qty
+                )
         for line in doc.positions:
             key = (doc.warehouse_id, line.assortment_id)
             bal = locked.get(key)
-            if bal is not None and bal.reserve_qty > 0:
-                release = min(bal.reserve_qty, line.quantity)
+            avail_order_res = order_reserved.get(line.assortment_id, Decimal("0"))
+            if bal is not None and bal.reserve_qty > 0 and avail_order_res > 0:
+                release = min(bal.reserve_qty, line.quantity, avail_order_res)
+                if release <= 0:
+                    continue
                 await conn.execute(
                     """
                     UPDATE stock_balances
@@ -952,7 +1018,24 @@ async def _release_linked_reserves(
                     """,
                     (release, tenant_id, doc.warehouse_id, line.assortment_id),
                 )
+                await conn.execute(
+                    """
+                    INSERT INTO document_commitment_releases (
+                        tenant_id, document_id, order_doc_id, warehouse_id,
+                        assortment_id, commitment_type, released_qty
+                    ) VALUES (%s, %s, %s, %s, %s, 'RESERVE', %s)
+                    ON CONFLICT (
+                        tenant_id, document_id, order_doc_id,
+                        warehouse_id, assortment_id, commitment_type
+                    ) DO UPDATE SET
+                        released_qty = (
+                            document_commitment_releases.released_qty + EXCLUDED.released_qty
+                        )
+                    """,
+                    (tenant_id, doc.id, parent.id, doc.warehouse_id, line.assortment_id, release),
+                )
                 bal.reserve_qty = bal.reserve_qty - release
+                order_reserved[line.assortment_id] = avail_order_res - release
 
 
 async def _release_linked_intransit(
@@ -968,11 +1051,21 @@ async def _release_linked_intransit(
         parent = await docs_repo.get_document_by_id(conn, tenant_id, link.parent_doc_id)
         if parent is None or parent.doc_type != "purchaseorder" or not parent.applicable:
             continue
+        order_intransit: dict[UUID, Decimal] = {}
+        for pl in parent.positions:
+            i_qty = pl.intransit_qty if pl.intransit_qty > 0 else pl.quantity
+            if i_qty > 0:
+                order_intransit[pl.assortment_id] = (
+                    order_intransit.get(pl.assortment_id, Decimal("0")) + i_qty
+                )
         for line in doc.positions:
             key = (doc.warehouse_id, line.assortment_id)
             bal = locked.get(key)
-            if bal is not None and bal.intransit_qty > 0:
-                release = min(bal.intransit_qty, line.quantity)
+            avail_order_in = order_intransit.get(line.assortment_id, Decimal("0"))
+            if bal is not None and bal.intransit_qty > 0 and avail_order_in > 0:
+                release = min(bal.intransit_qty, line.quantity, avail_order_in)
+                if release <= 0:
+                    continue
                 await conn.execute(
                     """
                     UPDATE stock_balances
@@ -981,7 +1074,24 @@ async def _release_linked_intransit(
                     """,
                     (release, tenant_id, doc.warehouse_id, line.assortment_id),
                 )
+                await conn.execute(
+                    """
+                    INSERT INTO document_commitment_releases (
+                        tenant_id, document_id, order_doc_id, warehouse_id,
+                        assortment_id, commitment_type, released_qty
+                    ) VALUES (%s, %s, %s, %s, %s, 'INTRANSIT', %s)
+                    ON CONFLICT (
+                        tenant_id, document_id, order_doc_id,
+                        warehouse_id, assortment_id, commitment_type
+                    ) DO UPDATE SET
+                        released_qty = (
+                            document_commitment_releases.released_qty + EXCLUDED.released_qty
+                        )
+                    """,
+                    (tenant_id, doc.id, parent.id, doc.warehouse_id, line.assortment_id, release),
+                )
                 bal.intransit_qty = bal.intransit_qty - release
+                order_intransit[line.assortment_id] = avail_order_in - release
 
 
 async def unpost_document_in_tx(
@@ -1098,8 +1208,50 @@ async def unpost_document_in_tx(
         for wh_id, item_ids in sync_by_wh.items():
             await bump_sync_state_in_tx(conn, tenant_id, wh_id, item_ids)
 
+    # Restore any reserves/intransit released when this document was posted.
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT r.warehouse_id, r.assortment_id, r.commitment_type, r.released_qty
+            FROM document_commitment_releases AS r
+            JOIN documents AS ord
+              ON ord.tenant_id = r.tenant_id AND ord.id = r.order_doc_id
+            WHERE r.tenant_id = %s
+              AND r.document_id = %s
+              AND ord.applicable = TRUE
+              AND ord.deleted_at IS NULL
+            """,
+            (tenant_id, doc.id),
+        )
+        releases = await cur.fetchall()
+    if releases:
+        await lock_stock_balances(
+            conn, tenant_id, [(r["warehouse_id"], r["assortment_id"]) for r in releases]
+        )
+        for rel in releases:
+            col = "reserve_qty" if rel["commitment_type"] == "RESERVE" else "intransit_qty"
+            await conn.execute(
+                f"""
+                UPDATE stock_balances
+                SET {col} = {col} + %s
+                WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                """,  # noqa: S608
+                (rel["released_qty"], tenant_id, rel["warehouse_id"], rel["assortment_id"]),
+            )
+    await conn.execute(
+        "DELETE FROM document_commitment_releases WHERE tenant_id = %s AND document_id = %s",
+        (tenant_id, doc.id),
+    )
+
     await docs_repo.set_document_applicable(
         conn, tenant_id, doc.id, applicable=False, bump_revision=True
+    )
+    await run_matching_scenarios(
+        conn,
+        tenant_id=tenant_id,
+        doc_type=doc.doc_type,
+        event="UNPOST",
+        context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
     )
 
 

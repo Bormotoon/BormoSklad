@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID
 
 from psycopg.rows import dict_row
@@ -110,6 +110,12 @@ async def execute_mcp_tool(
     """Execute an MCP tool inside `tenant_tx` enforcing `can_view_cost` and audit logging."""
     if tool_name == "get_stock_balances":
         wh_id = UUID(str(arguments["warehouse_id"])) if arguments.get("warehouse_id") else None
+        raw_allowed = arguments.get("_allowed_warehouse_ids")
+        allowed_wh_ids = (
+            [UUID(str(w)) for w in cast("list[Any]", raw_allowed)]
+            if isinstance(raw_allowed, list) and raw_allowed
+            else None
+        )
         async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
@@ -119,10 +125,11 @@ async def execute_mcp_tool(
                 JOIN assortment AS a ON a.tenant_id = sb.tenant_id AND a.id = sb.assortment_id
                 WHERE sb.tenant_id = %s
                   AND (%s::uuid IS NULL OR sb.warehouse_id = %s::uuid)
+                  AND (%s::uuid[] IS NULL OR sb.warehouse_id = ANY(%s::uuid[]))
                 ORDER BY a.name
                 LIMIT 100
                 """,
-                (tenant_id, wh_id, wh_id),
+                (tenant_id, wh_id, wh_id, allowed_wh_ids, allowed_wh_ids),
             )
             rows = await cur.fetchall()
         return {
