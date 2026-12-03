@@ -38,13 +38,21 @@ if TYPE_CHECKING:
     )
 
 
+async def create_warehouse_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    payload: WarehouseCreate,
+) -> WarehouseRead:
+    return await repository.insert_warehouse(conn, tenant_id, payload)
+
+
 async def create_warehouse(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
     payload: WarehouseCreate,
 ) -> WarehouseRead:
     async with tenant_tx(pool, tenant_id) as conn:
-        return await repository.insert_warehouse(conn, tenant_id, payload)
+        return await create_warehouse_in_tx(conn, tenant_id, payload)
 
 
 async def get_warehouse(
@@ -70,6 +78,15 @@ async def list_warehouses(
         )
 
 
+async def update_warehouse_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    warehouse_id: UUID,
+    payload: WarehouseUpdate,
+) -> WarehouseRead | None:
+    return await repository.update_warehouse(conn, tenant_id, warehouse_id, payload)
+
+
 async def update_warehouse(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
@@ -77,7 +94,15 @@ async def update_warehouse(
     payload: WarehouseUpdate,
 ) -> WarehouseRead | None:
     async with tenant_tx(pool, tenant_id) as conn:
-        return await repository.update_warehouse(conn, tenant_id, warehouse_id, payload)
+        return await update_warehouse_in_tx(conn, tenant_id, warehouse_id, payload)
+
+
+async def create_assortment_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    payload: AssortmentCreate,
+) -> AssortmentRead:
+    return await repository.insert_assortment(conn, tenant_id, payload)
 
 
 async def create_assortment(
@@ -86,7 +111,7 @@ async def create_assortment(
     payload: AssortmentCreate,
 ) -> AssortmentRead:
     async with tenant_tx(pool, tenant_id) as conn:
-        return await repository.insert_assortment(conn, tenant_id, payload)
+        return await create_assortment_in_tx(conn, tenant_id, payload)
 
 
 async def get_assortment(
@@ -118,6 +143,15 @@ async def list_assortment(
         )
 
 
+async def update_assortment_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    assortment_id: UUID,
+    payload: AssortmentUpdate,
+) -> AssortmentRead | None:
+    return await repository.update_assortment(conn, tenant_id, assortment_id, payload)
+
+
 async def update_assortment(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
@@ -125,7 +159,7 @@ async def update_assortment(
     payload: AssortmentUpdate,
 ) -> AssortmentRead | None:
     async with tenant_tx(pool, tenant_id) as conn:
-        return await repository.update_assortment(conn, tenant_id, assortment_id, payload)
+        return await update_assortment_in_tx(conn, tenant_id, assortment_id, payload)
 
 
 async def find_assortment_by_barcode(
@@ -190,13 +224,21 @@ async def list_price_types(
         return await entities_repo.list_price_types(conn, tenant_id)
 
 
+async def create_counterparty_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    payload: CounterpartyCreate,
+) -> CounterpartyRead:
+    return await entities_repo.insert_counterparty(conn, tenant_id, payload)
+
+
 async def create_counterparty(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
     payload: CounterpartyCreate,
 ) -> CounterpartyRead:
     async with tenant_tx(pool, tenant_id) as conn:
-        return await entities_repo.insert_counterparty(conn, tenant_id, payload)
+        return await create_counterparty_in_tx(conn, tenant_id, payload)
 
 
 async def get_counterparty(
@@ -219,6 +261,15 @@ async def list_counterparties(
         return await entities_repo.list_counterparties(conn, tenant_id, limit=limit, offset=offset)
 
 
+async def update_counterparty_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    counterparty_id: UUID,
+    payload: CounterpartyUpdate,
+) -> CounterpartyRead | None:
+    return await entities_repo.update_counterparty(conn, tenant_id, counterparty_id, payload)
+
+
 async def update_counterparty(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
@@ -226,7 +277,15 @@ async def update_counterparty(
     payload: CounterpartyUpdate,
 ) -> CounterpartyRead | None:
     async with tenant_tx(pool, tenant_id) as conn:
-        return await entities_repo.update_counterparty(conn, tenant_id, counterparty_id, payload)
+        return await update_counterparty_in_tx(conn, tenant_id, counterparty_id, payload)
+
+
+async def create_organization_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    payload: OrganizationCreate,
+) -> OrganizationRead:
+    return await entities_repo.insert_organization(conn, tenant_id, payload)
 
 
 async def create_organization(
@@ -235,7 +294,7 @@ async def create_organization(
     payload: OrganizationCreate,
 ) -> OrganizationRead:
     async with tenant_tx(pool, tenant_id) as conn:
-        return await entities_repo.insert_organization(conn, tenant_id, payload)
+        return await create_organization_in_tx(conn, tenant_id, payload)
 
 
 async def get_organization(

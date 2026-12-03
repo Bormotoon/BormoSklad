@@ -6,10 +6,11 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 from uuid import UUID  # noqa: TC003
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.money import MinorMoney
+from bormosklad.modules.inventory.lots_slots import ZERO_UUID
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
 class CountedItem(BaseModel):
     assortment_id: UUID
     slot_id: UUID | None = None
-    counted_qty: Decimal
+    counted_qty: Decimal = Field(ge=Decimal("0"))
     unit_cost_minor: MinorMoney = MinorMoney(0)
 
 
@@ -53,9 +54,11 @@ async def compute_inventory_discrepancies(
             """,
             (tenant_id, warehouse_id),
         )
-        slot_balances: dict[tuple[UUID, UUID | None], Decimal] = {
-            (r[0], r[1]): Decimal(r[2]) for r in await slot_cur.fetchall()
-        }
+        slot_balances: dict[tuple[UUID, UUID | None], Decimal] = {}
+        for r in await slot_cur.fetchall():
+            norm_slot = None if r[1] is None or r[1] == ZERO_UUID else r[1]
+            key = (r[0], norm_slot)
+            slot_balances[key] = slot_balances.get(key, Decimal("0")) + Decimal(r[2])
 
         wh_cur = await conn.execute(
             """
@@ -67,32 +70,43 @@ async def compute_inventory_discrepancies(
         )
         wh_balances: dict[UUID, Decimal] = {r[0]: Decimal(r[1]) for r in await wh_cur.fetchall()}
 
+    # Aggregate duplicate (assortment_id, slot_id) entries in counted_items.
+    aggregated: dict[tuple[UUID, UUID | None], tuple[Decimal, MinorMoney]] = {}
+    for item in counted_items:
+        norm_slot = None if item.slot_id is None or item.slot_id == ZERO_UUID else item.slot_id
+        key = (item.assortment_id, norm_slot)
+        prev_qty, prev_cost = aggregated.get(key, (Decimal("0"), item.unit_cost_minor))
+        aggregated[key] = (
+            prev_qty + item.counted_qty,
+            item.unit_cost_minor if item.unit_cost_minor != 0 else prev_cost,
+        )
+
     seen_slots: set[tuple[UUID, UUID | None]] = set()
     seen_assortments: set[UUID] = set()
 
-    for item in counted_items:
-        if item.slot_id is not None:
-            expected = slot_balances.get((item.assortment_id, item.slot_id), Decimal("0"))
-            seen_slots.add((item.assortment_id, item.slot_id))
+    for (a_id, s_id), (counted_qty, unit_cost_minor) in aggregated.items():
+        if s_id is not None:
+            expected = slot_balances.get((a_id, s_id), Decimal("0"))
+            seen_slots.add((a_id, s_id))
         else:
-            expected = wh_balances.get(item.assortment_id, Decimal("0"))
-            seen_assortments.add(item.assortment_id)
-        delta = item.counted_qty - expected
+            expected = wh_balances.get(a_id, Decimal("0"))
+            seen_assortments.add(a_id)
+        delta = counted_qty - expected
         action = "enter" if delta > 0 else "loss" if delta < 0 else "match"
         out.append(
             InventoryDiscrepancy(
-                assortment_id=item.assortment_id,
-                slot_id=item.slot_id,
+                assortment_id=a_id,
+                slot_id=s_id,
                 expected_qty=expected,
-                counted_qty=item.counted_qty,
+                counted_qty=counted_qty,
                 delta_qty=abs(delta),
                 action=action,
-                unit_cost_minor=item.unit_cost_minor,
+                unit_cost_minor=unit_cost_minor,
             )
         )
 
     if full_warehouse_count:
-        has_slot_items = any(it.slot_id is not None for it in counted_items)
+        has_slot_items = any(s_id is not None for _, s_id in aggregated)
         if has_slot_items:
             for (a_id, s_id), expected in slot_balances.items():
                 if expected > 0 and (a_id, s_id) not in seen_slots:

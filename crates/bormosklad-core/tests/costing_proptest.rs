@@ -2,7 +2,8 @@ use std::time::Instant;
 
 use bormosklad_core::costing::{
     CostLayerInput, LedgerMoveInput, QTY_SCALE, allocate_overhead_exact, run_deterministic_avco,
-    run_deterministic_fefo, run_deterministic_fifo,
+    run_deterministic_fefo, run_deterministic_fefo_with_deficit, run_deterministic_fifo,
+    run_deterministic_fifo_with_deficit,
 };
 use proptest::prelude::*;
 
@@ -49,8 +50,13 @@ proptest! {
 
         let prefix = run_deterministic_fifo(Vec::new(), moves[..split_at].to_vec())
             .expect("prefix replay succeeds");
-        let suffix = run_deterministic_fifo(prefix.remaining_layers, moves[split_at..].to_vec())
-            .expect("suffix replay succeeds");
+        let init_deficit = (-prefix.final_qty_scaled).max(0);
+        let suffix = run_deterministic_fifo_with_deficit(
+            prefix.remaining_layers,
+            moves[split_at..].to_vec(),
+            init_deficit,
+        )
+        .expect("suffix replay succeeds");
 
         prop_assert_eq!(full.final_qty_scaled, suffix.final_qty_scaled);
         prop_assert_eq!(full.final_cost_minor, suffix.final_cost_minor);
@@ -88,8 +94,13 @@ proptest! {
         let split_at = split_ratio.min(moves.len() - 1);
         let full = run_deterministic_fefo(Vec::new(), moves.clone()).expect("fefo full");
         let prefix = run_deterministic_fefo(Vec::new(), moves[..split_at].to_vec()).expect("prefix");
-        let suffix = run_deterministic_fefo(prefix.remaining_layers, moves[split_at..].to_vec())
-            .expect("suffix");
+        let init_deficit = (-prefix.final_qty_scaled).max(0);
+        let suffix = run_deterministic_fefo_with_deficit(
+            prefix.remaining_layers,
+            moves[split_at..].to_vec(),
+            init_deficit,
+        )
+        .expect("suffix");
 
         prop_assert_eq!(full.final_qty_scaled, suffix.final_qty_scaled);
         prop_assert_eq!(full.final_cost_minor, suffix.final_cost_minor);
@@ -131,6 +142,63 @@ proptest! {
 
         prop_assert_eq!(full.final_qty_scaled, suffix.final_qty_scaled);
         prop_assert_eq!(full.final_cost_minor, suffix.final_cost_minor);
+    }
+
+    /// Exact value conservation on fractional quantities (FIFO & FEFO):
+    /// When stock never goes negative, sum(inward_costs) == sum(outward_costs) + final_cost_minor.
+    #[test]
+    fn fifo_and_fefo_exact_conservation_on_fractional_qty(
+        ops in prop::collection::vec(
+            (prop::bool::ANY, 1_i64..=50_000_000_i64, 100_i64..=500_000_i64, 1_i32..=365_i32),
+            2..60
+        ),
+    ) {
+        let mut moves = Vec::with_capacity(ops.len());
+        let mut running_qty: i64 = 0;
+        let mut total_inward_cost: i128 = 0;
+
+        for (idx, (want_in, qty_scaled, unit_cost, exp_days)) in ops.into_iter().enumerate() {
+            let seq = i64::try_from(idx + 1).expect("fits i64");
+            let is_in = want_in || running_qty == 0;
+            let actual_qty = if is_in {
+                running_qty += qty_scaled;
+                total_inward_cost += (i128::from(qty_scaled) * i128::from(unit_cost)) / QTY_SCALE;
+                qty_scaled
+            } else {
+                let take = qty_scaled.min(running_qty);
+                running_qty -= take;
+                take
+            };
+            moves.push(LedgerMoveInput {
+                seq_id: seq,
+                moment_micros: seq * 1_000_000,
+                direction: if is_in { 1 } else { -1 },
+                qty_scaled: actual_qty,
+                inward_unit_cost_minor: if is_in { Some(unit_cost) } else { None },
+                is_sales_return: false,
+                expiry_date_days: if is_in { Some(exp_days) } else { None },
+            });
+        }
+
+        let fifo = run_deterministic_fifo(Vec::new(), moves.clone()).expect("fifo exact");
+        let fifo_out: i128 = moves
+            .iter()
+            .zip(fifo.line_costs.iter())
+            .filter(|(m, _)| m.direction == -1)
+            .map(|(_, (_, c, _))| i128::from(*c))
+            .sum();
+        prop_assert_eq!(fifo.final_qty_scaled, running_qty);
+        prop_assert_eq!(total_inward_cost, fifo_out + i128::from(fifo.final_cost_minor));
+
+        let fefo = run_deterministic_fefo(Vec::new(), moves.clone()).expect("fefo exact");
+        let fefo_out: i128 = moves
+            .iter()
+            .zip(fefo.line_costs.iter())
+            .filter(|(m, _)| m.direction == -1)
+            .map(|(_, (_, c, _))| i128::from(*c))
+            .sum();
+        prop_assert_eq!(fefo.final_qty_scaled, running_qty);
+        prop_assert_eq!(total_inward_cost, fefo_out + i128::from(fefo.final_cost_minor));
     }
 }
 

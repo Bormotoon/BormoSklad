@@ -2,26 +2,38 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-from decimal import Decimal
+import time
+from datetime import UTC, date, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from psycopg.rows import dict_row
 
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import BormoSkladError, InsufficientStockError
 from bormosklad.core.money import QTY_SCALE, MinorMoney, Qty, qty_to_scaled_int
+from bormosklad.core.observability import metrics_registry
 from bormosklad.core.outbox import enqueue_task
 from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.catalog import repository as catalog_repo
+from bormosklad.modules.costing.repository import mark_checkpoints_dirty_from
 from bormosklad.modules.costing.schemas import (
     CostBalanceSnapshot,
     CostingMethod,
     PostingMoveInput,
     StockPolicy,
 )
-from bormosklad.modules.costing.service import post_costing_moves
+from bormosklad.modules.costing.service import calc_line_cost_minor, post_costing_moves
 from bormosklad.modules.docs import repository as docs_repo
+from bormosklad.modules.docs.scenarios import run_matching_scenarios
+from bormosklad.modules.docs.schemas import (
+    DocumentCreate,
+    DocumentLineCreate,
+    DocumentLineRead,
+    DocumentRead,
+    DocumentUpdate,
+)
 from bormosklad.modules.docs.service import allocate_overhead
 from bormosklad.modules.iam.rbac import enforce_closed_period
 from bormosklad.modules.integrations.marketplaces.state_table import bump_sync_state_in_tx
@@ -35,24 +47,56 @@ from bormosklad.modules.inventory.repository import (
     lock_stock_balances,
     update_stock_balances_batch,
 )
-from bormosklad.modules.inventory.schemas import LedgerEntryCreate, StockBalanceUpdate
+from bormosklad.modules.inventory.schemas import (
+    LedgerEntryCreate,
+    StockBalanceRead,
+    StockBalanceUpdate,
+)
+from bormosklad.modules.mrp.service import (
+    ProductionTaskRead,
+    allocate_processing_output_costs,
+    get_production_task_bundle_in_tx,
+    mark_production_task_done_in_tx,
+)
 
 if TYPE_CHECKING:
-    from uuid import UUID
-
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
-    from bormosklad.modules.docs.schemas import (
-        DocumentCreate,
-        DocumentLineRead,
-        DocumentRead,
-        DocumentUpdate,
-    )
-    from bormosklad.modules.inventory.schemas import StockBalanceRead
-
 INWARD_DOC_TYPES = frozenset({"supply", "enter", "salesreturn", "retailsalesreturn"})
 OUTWARD_DOC_TYPES = frozenset({"demand", "loss", "purchasereturn", "retaildemand"})
+
+
+async def create_document_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    payload: DocumentCreate,
+    *,
+    block_reserved_shipment: bool = False,
+) -> DocumentRead:
+    """Create a document (idempotent by sync_id) and post it inside an existing `tenant_tx`."""
+    await enforce_closed_period(
+        conn, tenant_id, payload.doc_type, payload.moment or datetime.now(UTC)
+    )
+    if payload.sync_id is not None:
+        existing = await docs_repo.get_document_by_sync_id(
+            conn, tenant_id, payload.doc_type, payload.sync_id
+        )
+        if existing is not None:
+            return existing
+
+    doc = await docs_repo.insert_document(conn, tenant_id, payload)
+    if payload.applicable:
+        await post_document_in_tx(
+            conn,
+            tenant_id,
+            doc,
+            block_reserved_shipment=block_reserved_shipment,
+        )
+        refreshed = await docs_repo.get_document_by_id(conn, tenant_id, doc.id)
+        assert refreshed is not None
+        return refreshed
+    return doc
 
 
 async def create_document(
@@ -64,28 +108,52 @@ async def create_document(
 ) -> DocumentRead:
     """Create a document (idempotent by sync_id) and post it if `applicable=True`."""
     async with tenant_tx(pool, tenant_id) as conn:
-        await enforce_closed_period(
-            conn, tenant_id, payload.doc_type, payload.moment or datetime.now(UTC)
+        return await create_document_in_tx(
+            conn,
+            tenant_id,
+            payload,
+            block_reserved_shipment=block_reserved_shipment,
         )
-        if payload.sync_id is not None:
-            existing = await docs_repo.get_document_by_sync_id(
-                conn, tenant_id, payload.doc_type, payload.sync_id
-            )
-            if existing is not None:
-                return existing
 
-        doc = await docs_repo.insert_document(conn, tenant_id, payload)
-        if payload.applicable:
-            await post_document_in_tx(
-                conn,
-                tenant_id,
-                doc,
-                block_reserved_shipment=block_reserved_shipment,
-            )
-            refreshed = await docs_repo.get_document_by_id(conn, tenant_id, doc.id)
-            assert refreshed is not None
-            return refreshed
-        return doc
+
+async def update_document_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    document_id: UUID,
+    payload: DocumentUpdate,
+    *,
+    block_reserved_shipment: bool = False,
+) -> DocumentRead | None:
+    """Update a document inside an existing `tenant_tx` and re-post if applicable."""
+    current = await docs_repo.get_document_by_id(conn, tenant_id, document_id)
+    if current is None:
+        return None
+    await enforce_closed_period(conn, tenant_id, current.doc_type, current.moment)
+    if payload.moment is not None:
+        await enforce_closed_period(conn, tenant_id, current.doc_type, payload.moment)
+
+    target_applicable = (
+        payload.applicable
+        if "applicable" in payload.model_fields_set and payload.applicable is not None
+        else current.applicable
+    )
+
+    if current.applicable:
+        await unpost_document_in_tx(conn, tenant_id, current)
+
+    updated = await docs_repo.update_document_fields(conn, tenant_id, document_id, payload)
+    if updated is None:
+        return None
+
+    if target_applicable:
+        await post_document_in_tx(
+            conn,
+            tenant_id,
+            updated,
+            block_reserved_shipment=block_reserved_shipment,
+        )
+
+    return await docs_repo.get_document_by_id(conn, tenant_id, document_id)
 
 
 async def update_document(
@@ -98,35 +166,13 @@ async def update_document(
 ) -> DocumentRead | None:
     """Update a document honoring `model_fields_set` and re-posting if applicable."""
     async with tenant_tx(pool, tenant_id) as conn:
-        current = await docs_repo.get_document_by_id(conn, tenant_id, document_id)
-        if current is None:
-            return None
-        await enforce_closed_period(
-            conn, tenant_id, current.doc_type, payload.moment or current.moment
+        return await update_document_in_tx(
+            conn,
+            tenant_id,
+            document_id,
+            payload,
+            block_reserved_shipment=block_reserved_shipment,
         )
-
-        target_applicable = (
-            payload.applicable
-            if "applicable" in payload.model_fields_set and payload.applicable is not None
-            else current.applicable
-        )
-
-        if current.applicable:
-            await unpost_document_in_tx(conn, tenant_id, current)
-
-        updated = await docs_repo.update_document_fields(conn, tenant_id, document_id, payload)
-        if updated is None:
-            return None
-
-        if target_applicable:
-            await post_document_in_tx(
-                conn,
-                tenant_id,
-                updated,
-                block_reserved_shipment=block_reserved_shipment,
-            )
-
-        return await docs_repo.get_document_by_id(conn, tenant_id, document_id)
 
 
 async def delete_document_in_tx(
@@ -138,6 +184,7 @@ async def delete_document_in_tx(
     current = await docs_repo.get_document_by_id(conn, tenant_id, document_id)
     if current is None:
         return False
+    await enforce_closed_period(conn, tenant_id, current.doc_type, current.moment)
     if current.applicable:
         await unpost_document_in_tx(conn, tenant_id, current)
     return await docs_repo.soft_delete_document(conn, tenant_id, document_id)
@@ -182,7 +229,7 @@ async def _expand_lines_for_posting(
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT id, kind, tracking_type, weight_grams, volume_ml
+            SELECT id, kind, tracking_type, weight_grams, volume_ml, bundle_overhead_minor
             FROM assortment
             WHERE tenant_id = %s AND id = ANY(%s)
             """,
@@ -204,6 +251,7 @@ async def _expand_lines_for_posting(
             comps = await catalog_repo.get_bundle_components(conn, tenant_id, line.assortment_id)
             if not comps:
                 raise BormoSkladError(f"Bundle {line.assortment_id} has no components", code=3014)
+            bundle_ovh = MinorMoney(int(meta.get("bundle_overhead_minor") or 0))
             comp_ids = [c.component_id for c in comps]
             async with conn.cursor(row_factory=dict_row) as cur:
                 await cur.execute(
@@ -214,7 +262,7 @@ async def _expand_lines_for_posting(
                     (tenant_id, comp_ids),
                 )
                 comp_tracking = {r["id"]: r["tracking_type"] for r in await cur.fetchall()}
-            for comp in comps:
+            for idx, comp in enumerate(comps):
                 comp_qty = Qty(line.quantity * comp.quantity)
                 expanded.append(
                     (
@@ -222,7 +270,7 @@ async def _expand_lines_for_posting(
                         comp.component_id,
                         comp_qty,
                         comp_tracking.get(comp.component_id, "NONE"),
-                        None,
+                        bundle_ovh if idx == 0 and bundle_ovh > 0 else None,
                     )
                 )
             continue
@@ -242,14 +290,37 @@ async def post_document_in_tx(
     block_reserved_shipment: bool = False,
 ) -> None:
     """Post a document inside an active `tenant_tx`."""
+    t0 = time.monotonic_ns()
+    if doc.doc_type in ("processing", "inventory"):
+        raise BormoSkladError(
+            f"Document type '{doc.doc_type}' must be posted via its dedicated service",
+            code=3025,
+        )
+
     if doc.doc_type == "customerorder":
         await _post_customerorder(conn, tenant_id, doc)
         await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
+        await run_matching_scenarios(
+            conn,
+            tenant_id=tenant_id,
+            doc_type=doc.doc_type,
+            event="POST",
+            context={"doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+        )
+        metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
         return
 
     if doc.doc_type == "purchaseorder":
         await _post_purchaseorder(conn, tenant_id, doc)
         await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
+        await run_matching_scenarios(
+            conn,
+            tenant_id=tenant_id,
+            doc_type=doc.doc_type,
+            event="POST",
+            context={"doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+        )
+        metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
         return
 
     if doc.warehouse_id is None:
@@ -311,6 +382,7 @@ async def post_document_in_tx(
             doc.warehouse_id,
             doc.target_wh_id,
             expanded,
+            overhead_by_line,
             locked,
             costing_method,
             stock_policy,
@@ -335,6 +407,14 @@ async def post_document_in_tx(
     await bump_sync_state_in_tx(conn, tenant_id, doc.warehouse_id, affected_items)
     if doc.doc_type == "move" and doc.target_wh_id is not None:
         await bump_sync_state_in_tx(conn, tenant_id, doc.target_wh_id, affected_items)
+    await run_matching_scenarios(
+        conn,
+        tenant_id=tenant_id,
+        doc_type=doc.doc_type,
+        event="POST",
+        context={"doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+    )
+    metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
 
 
 async def _allocate_doc_overhead(
@@ -390,8 +470,39 @@ async def _post_single_warehouse_moves(
     cost_moves: list[PostingMoveInput] = []
     # Map unique synthetic move line id -> original document_line.id
     orig_line_by_move_id: dict[UUID, UUID] = {}
+    bundle_ovh_by_orig_line: dict[UUID, int] = {}
 
-    for line, item_id, qty, tracking_type, _ in expanded:
+    lot_ids = list({line.lot_id for line, _, _, _, _ in expanded if line.lot_id is not None})
+    expiry_by_lot: dict[UUID, date | None] = {}
+    if lot_ids:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "SELECT id, expiry_date FROM assortment WHERE tenant_id = %s AND id = ANY(%s)",
+                (tenant_id, lot_ids),
+            )
+            expiry_by_lot = {r["id"]: r["expiry_date"] for r in await cur.fetchall()}
+
+    parent_unit_costs: dict[UUID, MinorMoney] = {}
+    is_return_doc = doc.doc_type in ("salesreturn", "retailsalesreturn")
+    if is_return_doc and direction == 1:
+        links = await docs_repo.get_parent_links(conn, tenant_id, doc.id)
+        for link in links:
+            parent_doc = await docs_repo.get_document_by_id(conn, tenant_id, link.parent_doc_id)
+            if parent_doc is not None and parent_doc.doc_type in ("demand", "retaildemand"):
+                for p_line in parent_doc.positions:
+                    p_qty_scaled = qty_to_scaled_int(p_line.quantity)
+                    if p_qty_scaled > 0 and p_line.assortment_id not in parent_unit_costs:
+                        parent_unit_costs[p_line.assortment_id] = MinorMoney(
+                            (p_line.computed_cost_minor * QTY_SCALE) // p_qty_scaled
+                        )
+
+    currency_rate = (
+        doc.currency_rate if doc.currency_rate and doc.currency_rate > 0 else Decimal("1")
+    )
+
+    for line, item_id, qty, tracking_type, bundle_ovh in expanded:
+        if bundle_ovh is not None and bundle_ovh > 0:
+            bundle_ovh_by_orig_line[line.id] = int(calc_line_cost_minor(line.quantity, bundle_ovh))
         await validate_tracking_codes(
             conn,
             tenant_id=tenant_id,
@@ -417,11 +528,23 @@ async def _post_single_warehouse_moves(
 
         unit_cost: MinorMoney | None = None
         if direction == 1:
-            qty_scaled = qty_to_scaled_int(qty)
-            ovh = overhead_by_line.get(line.id, 0)
-            ovh_per_unit = (ovh * QTY_SCALE) // qty_scaled if qty_scaled > 0 else 0
-            unit_price_net = (line.price_minor * (10_000 - line.discount_bps)) // 10_000
-            unit_cost = MinorMoney(unit_price_net + ovh_per_unit)
+            if is_return_doc:
+                unit_cost = parent_unit_costs.get(item_id)
+            else:
+                qty_scaled = qty_to_scaled_int(qty)
+                ovh = overhead_by_line.get(line.id, 0)
+                ovh_per_unit = (ovh * QTY_SCALE) // qty_scaled if qty_scaled > 0 else 0
+                unit_price_net_dec = (
+                    Decimal(line.price_minor)
+                    * Decimal(10_000 - line.discount_bps)
+                    / Decimal(10_000)
+                ) * currency_rate
+                unit_price_net = int(
+                    unit_price_net_dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                )
+                unit_cost = MinorMoney(unit_price_net + ovh_per_unit)
+
+        lot_expiry = expiry_by_lot.get(line.lot_id) if line.lot_id is not None else None
 
         ledger_inputs.append(
             LedgerEntryCreate(
@@ -446,12 +569,13 @@ async def _post_single_warehouse_moves(
                 assortment_id=item_id,
                 lot_id=line.lot_id,
                 slot_id=line.slot_id,
+                expiry_date=lot_expiry,
                 doc_line_id=move_line_id,
                 direction=1 if direction == 1 else -1,
                 qty=qty,
                 inward_unit_cost_minor=unit_cost,
                 tracking_type=tracking_type,  # type: ignore[arg-type]
-                is_sales_return=(doc.doc_type in ("salesreturn", "retailsalesreturn")),
+                is_sales_return=is_return_doc,
             )
         )
 
@@ -493,13 +617,14 @@ async def _post_single_warehouse_moves(
         neg_by_orig_line[orig_id] = neg_by_orig_line.get(orig_id, False) or res.has_negative_cost
 
     for orig_id, total_cost in cost_by_orig_line.items():
+        final_line_cost = total_cost + bundle_ovh_by_orig_line.get(orig_id, 0)
         await conn.execute(
             """
             UPDATE document_lines
             SET computed_cost_minor = %s, has_negative_cost = %s
             WHERE tenant_id = %s AND id = %s
             """,
-            (total_cost, neg_by_orig_line[orig_id], tenant_id, orig_id),
+            (final_line_cost, neg_by_orig_line[orig_id], tenant_id, orig_id),
         )
 
     await update_stock_balances_batch(
@@ -526,6 +651,7 @@ async def _post_move_document(
     source_wh_id: UUID,
     target_wh_id: UUID,
     expanded: list[tuple[DocumentLineRead, UUID, Qty, str, MinorMoney | None]],
+    overhead_by_line: dict[UUID, int],
     locked: dict[tuple[UUID, UUID], StockBalanceRead],
     costing_method: CostingMethod,
     stock_policy: StockPolicy,
@@ -533,11 +659,41 @@ async def _post_move_document(
     """Paired transfer: outward from `source_wh_id`, inward to `target_wh_id` at actual cost."""
     out_ledger_inputs: list[LedgerEntryCreate] = []
     out_cost_moves: list[PostingMoveInput] = []
-    qty_by_move_id: dict[UUID, Qty] = {}
+    orig_line_by_move_id: dict[UUID, UUID] = {}
+
+    lot_ids = list({line.lot_id for line, _, _, _, _ in expanded if line.lot_id is not None})
+    expiry_by_lot: dict[UUID, date | None] = {}
+    if lot_ids:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "SELECT id, expiry_date FROM assortment WHERE tenant_id = %s AND id = ANY(%s)",
+                (tenant_id, lot_ids),
+            )
+            expiry_by_lot = {r["id"]: r["expiry_date"] for r in await cur.fetchall()}
 
     for line, item_id, qty, tracking_type, _ in expanded:
+        await validate_tracking_codes(
+            conn,
+            tenant_id=tenant_id,
+            assortment_id=item_id,
+            tracking_type=tracking_type,
+            direction=-1,
+            qty=qty,
+            tracking_codes=line.tracking_codes,
+            warehouse_id=source_wh_id,
+        )
+        if line.lot_id is not None or line.slot_id is not None:
+            await upsert_lot_slot_balance(
+                conn,
+                tenant_id=tenant_id,
+                warehouse_id=source_wh_id,
+                assortment_id=item_id,
+                lot_id=line.lot_id,
+                slot_id=line.slot_id,
+                qty_delta=-qty,
+            )
         move_id = line.id if item_id == line.assortment_id else uuid7()
-        qty_by_move_id[move_id] = qty
+        orig_line_by_move_id[move_id] = line.id
         out_ledger_inputs.append(
             LedgerEntryCreate(
                 tenant_id=tenant_id,
@@ -559,6 +715,8 @@ async def _post_move_document(
                 warehouse_id=source_wh_id,
                 assortment_id=item_id,
                 lot_id=line.lot_id,
+                slot_id=line.slot_id,
+                expiry_date=expiry_by_lot.get(line.lot_id) if line.lot_id is not None else None,
                 doc_line_id=move_id,
                 direction=-1,
                 qty=qty,
@@ -590,23 +748,58 @@ async def _post_move_document(
         ledger_seq_by_line=out_seq_by_line,
     )
 
-    out_cost_by_move_id = {r.doc_line_id: r.computed_cost_minor for r in out_res.line_results}
+    out_cost_by_move_id: dict[UUID, int] = {}
+    neg_by_orig_line: dict[UUID, bool] = {}
+    for r in out_res.line_results:
+        out_cost_by_move_id[r.doc_line_id] = r.computed_cost_minor
+        orig_id = orig_line_by_move_id[r.doc_line_id]
+        neg_by_orig_line[orig_id] = neg_by_orig_line.get(orig_id, False) or r.has_negative_cost
+        await conn.execute(
+            "UPDATE stock_ledger SET computed_cost_minor = %s WHERE tenant_id = %s AND seq_id = %s",
+            (r.computed_cost_minor, tenant_id, out_seq_by_line[r.doc_line_id]),
+        )
     for b in out_res.updated_balances:
         snaps[(b.warehouse_id, b.assortment_id)] = b
 
     in_ledger_inputs: list[LedgerEntryCreate] = []
     in_cost_moves: list[PostingMoveInput] = []
+    in_orig_line_by_move_id: dict[UUID, UUID] = {}
     for (line, item_id, qty, tracking_type, _), out_move in zip(
         expanded, out_cost_moves, strict=True
     ):
+        await validate_tracking_codes(
+            conn,
+            tenant_id=tenant_id,
+            assortment_id=item_id,
+            tracking_type=tracking_type,
+            direction=1,
+            qty=qty,
+            tracking_codes=line.tracking_codes,
+            warehouse_id=target_wh_id,
+        )
+        if line.lot_id is not None or line.slot_id is not None:
+            await upsert_lot_slot_balance(
+                conn,
+                tenant_id=tenant_id,
+                warehouse_id=target_wh_id,
+                assortment_id=item_id,
+                lot_id=line.lot_id,
+                slot_id=line.slot_id,
+                qty_delta=qty,
+            )
         actual_cost = out_cost_by_move_id[out_move.doc_line_id]
+        ovh = overhead_by_line.get(line.id, 0)
         qty_scaled = qty_to_scaled_int(qty)
-        unit_cost = MinorMoney((actual_cost * QTY_SCALE) // qty_scaled if qty_scaled > 0 else 0)
+        unit_cost = MinorMoney(
+            ((actual_cost + ovh) * QTY_SCALE) // qty_scaled if qty_scaled > 0 else 0
+        )
         in_move_id = uuid7()
+        in_orig_line_by_move_id[in_move_id] = line.id
         in_ledger_inputs.append(
             LedgerEntryCreate(
                 tenant_id=tenant_id,
                 warehouse_id=target_wh_id,
+                slot_id=line.slot_id,
                 assortment_id=item_id,
                 lot_id=line.lot_id,
                 document_id=doc.id,
@@ -624,6 +817,8 @@ async def _post_move_document(
                 warehouse_id=target_wh_id,
                 assortment_id=item_id,
                 lot_id=line.lot_id,
+                slot_id=line.slot_id,
+                expiry_date=expiry_by_lot.get(line.lot_id) if line.lot_id is not None else None,
                 doc_line_id=in_move_id,
                 direction=1,
                 qty=qty,
@@ -644,6 +839,25 @@ async def _post_move_document(
         balances=snaps,
         ledger_seq_by_line=in_seq_by_line,
     )
+
+    in_cost_by_orig_line: dict[UUID, int] = {}
+    for r in in_res.line_results:
+        await conn.execute(
+            "UPDATE stock_ledger SET computed_cost_minor = %s WHERE tenant_id = %s AND seq_id = %s",
+            (r.computed_cost_minor, tenant_id, in_seq_by_line[r.doc_line_id]),
+        )
+        orig_id = in_orig_line_by_move_id[r.doc_line_id]
+        in_cost_by_orig_line[orig_id] = in_cost_by_orig_line.get(orig_id, 0) + r.computed_cost_minor
+
+    for orig_id, total_cost in in_cost_by_orig_line.items():
+        await conn.execute(
+            """
+            UPDATE document_lines
+            SET computed_cost_minor = %s, has_negative_cost = %s
+            WHERE tenant_id = %s AND id = %s
+            """,
+            (total_cost, neg_by_orig_line.get(orig_id, False), tenant_id, orig_id),
+        )
 
     await update_stock_balances_batch(
         conn,
@@ -682,6 +896,9 @@ async def _post_customerorder(
                 """,
                 (res_qty, tenant_id, doc.warehouse_id, line.assortment_id),
             )
+    await bump_sync_state_in_tx(
+        conn, tenant_id, doc.warehouse_id, [line.assortment_id for line in doc.positions]
+    )
 
 
 async def _post_purchaseorder(
@@ -704,6 +921,9 @@ async def _post_purchaseorder(
                 """,
                 (in_qty, tenant_id, doc.warehouse_id, line.assortment_id),
             )
+    await bump_sync_state_in_tx(
+        conn, tenant_id, doc.warehouse_id, [line.assortment_id for line in doc.positions]
+    )
 
 
 async def _release_linked_reserves(
@@ -788,6 +1008,10 @@ async def unpost_document_in_tx(
         await docs_repo.set_document_applicable(
             conn, tenant_id, doc.id, applicable=False, bump_revision=True
         )
+        if doc.warehouse_id is not None and doc.positions:
+            await bump_sync_state_in_tx(
+                conn, tenant_id, doc.warehouse_id, [line.assortment_id for line in doc.positions]
+            )
         return
 
     if doc.doc_type == "purchaseorder":
@@ -808,13 +1032,17 @@ async def unpost_document_in_tx(
         await docs_repo.set_document_applicable(
             conn, tenant_id, doc.id, applicable=False, bump_revision=True
         )
+        if doc.warehouse_id is not None and doc.positions:
+            await bump_sync_state_in_tx(
+                conn, tenant_id, doc.warehouse_id, [line.assortment_id for line in doc.positions]
+            )
         return
 
     # Stock-moving document: fetch active ledger rows for this revision before deactivating.
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT warehouse_id, assortment_id, direction, qty_delta
+            SELECT warehouse_id, assortment_id, direction, qty_delta, lot_id, slot_id
             FROM stock_ledger
             WHERE tenant_id = %s AND document_id = %s AND doc_revision = %s AND is_active = TRUE
             """,
@@ -827,10 +1055,21 @@ async def unpost_document_in_tx(
         await lock_stock_balances(conn, tenant_id, keys)
         await deactivate_document_ledger_revision(conn, tenant_id, doc.id, doc.revision)
 
+        sync_by_wh: dict[UUID, list[UUID]] = {}
         for r in ledger_rows:
             wh_id = r["warehouse_id"]
             item_id = r["assortment_id"]
             delta = Decimal(r["qty_delta"]) * int(r["direction"])
+            if r["lot_id"] is not None or r["slot_id"] is not None:
+                await upsert_lot_slot_balance(
+                    conn,
+                    tenant_id=tenant_id,
+                    warehouse_id=wh_id,
+                    assortment_id=item_id,
+                    lot_id=r["lot_id"],
+                    slot_id=r["slot_id"],
+                    qty_delta=-delta,
+                )
             await conn.execute(
                 """
                 UPDATE stock_balances
@@ -841,6 +1080,8 @@ async def unpost_document_in_tx(
                 """,
                 (delta, doc.moment, doc.moment, tenant_id, wh_id, item_id),
             )
+            await mark_checkpoints_dirty_from(conn, tenant_id, wh_id, item_id, doc.moment)
+            sync_by_wh.setdefault(wh_id, []).append(item_id)
             lock_key = f"repost:{tenant_id}:{wh_id}:{item_id}"
             await enqueue_task(
                 conn,
@@ -854,8 +1095,103 @@ async def unpost_document_in_tx(
                 lock=lock_key,
                 queueing_lock=lock_key,
             )
+        for wh_id, item_ids in sync_by_wh.items():
+            await bump_sync_state_in_tx(conn, tenant_id, wh_id, item_ids)
 
     await docs_repo.set_document_applicable(
         conn, tenant_id, doc.id, applicable=False, bump_revision=True
     )
-    _ = datetime.now(UTC)
+
+
+async def execute_production_task(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    task_id: UUID,
+    *,
+    mode: str = "weighted",
+) -> ProductionTaskRead:
+    """Execute a production task atomically: consume materials, allocate cost, produce outputs."""
+    async with tenant_tx(pool, tenant_id) as conn:
+        bundle = await get_production_task_bundle_in_tx(conn, tenant_id, task_id)
+        if bundle is None:
+            raise BormoSkladError(f"Production task {task_id} not found", code=3060)
+        task, plan, labor_sum = bundle
+        if task.status == "DONE":
+            return task
+
+        mat_lines: list[DocumentLineCreate] = []
+        for mat in plan.materials_json:
+            qty = Qty(Decimal(str(mat["quantity"])) * task.volume)
+            mat_lines.append(
+                DocumentLineCreate(
+                    assortment_id=UUID(str(mat["assortment_id"])),
+                    quantity=qty,
+                    price_minor=MinorMoney(0),
+                )
+            )
+
+        total_input_cost = MinorMoney(0)
+        if mat_lines:
+            loss_doc = await create_document_in_tx(
+                conn,
+                tenant_id,
+                DocumentCreate(
+                    doc_type="loss",
+                    doc_number=f"MRP-OUT-{str(task.id)[:8]}",
+                    applicable=True,
+                    organization_id=task.organization_id,
+                    warehouse_id=task.warehouse_id,
+                    positions=mat_lines,
+                ),
+            )
+            total_input_cost = MinorMoney(
+                sum(int(ln.computed_cost_minor) for ln in loss_doc.positions)
+            )
+
+        total_overhead = MinorMoney(int(plan.processing_overhead_minor) + int(labor_sum))
+        output_qtys: list[Decimal] = [
+            Decimal(str(p["quantity"])) * task.volume for p in plan.products_json
+        ]
+        weight_coeffs = [int(p.get("cost_weight", 100)) for p in plan.products_json]
+        alloc_mode = "remap_equal" if mode == "remap_equal" else "weighted"
+        allocated = allocate_processing_output_costs(
+            total_input_cost,
+            total_overhead,
+            output_qtys,
+            weight_coeffs,
+            mode=alloc_mode,
+        )
+
+        out_lines: list[DocumentLineCreate] = []
+        for prod, out_qty, alloc_cost in zip(
+            plan.products_json, output_qtys, allocated, strict=True
+        ):
+            qty_scaled = qty_to_scaled_int(out_qty)
+            unit_price = (
+                MinorMoney((int(alloc_cost) * QTY_SCALE + (qty_scaled // 2)) // qty_scaled)
+                if qty_scaled > 0
+                else MinorMoney(0)
+            )
+            out_lines.append(
+                DocumentLineCreate(
+                    assortment_id=UUID(str(prod["assortment_id"])),
+                    quantity=Qty(out_qty),
+                    price_minor=unit_price,
+                )
+            )
+
+        if out_lines:
+            await create_document_in_tx(
+                conn,
+                tenant_id,
+                DocumentCreate(
+                    doc_type="enter",
+                    doc_number=f"MRP-IN-{str(task.id)[:8]}",
+                    applicable=True,
+                    organization_id=task.organization_id,
+                    warehouse_id=task.target_wh_id,
+                    positions=out_lines,
+                ),
+            )
+
+        return await mark_production_task_done_in_tx(conn, tenant_id, task_id)

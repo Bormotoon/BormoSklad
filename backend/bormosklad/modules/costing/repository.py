@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC
 from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
     from psycopg import AsyncConnection
 
     from bormosklad.core.money import MinorMoney
+else:
+    from datetime import date
 
 
 async def fetch_open_layers_for_update(
@@ -194,19 +197,22 @@ async def get_latest_clean_checkpoint(
     tenant_id: UUID,
     warehouse_id: UUID,
     assortment_id: UUID,
-    before_date: date,
+    before_moment: datetime,
 ) -> MonthlyCheckpointRead | None:
-    """Find the nearest clean (`is_dirty = FALSE`) checkpoint on or before `before_date`."""
+    """Find the nearest clean (`is_dirty = FALSE`) checkpoint strictly before `before_moment`."""
     stmt = (
         sa.select(monthly_cost_checkpoints_table)
         .where(
             monthly_cost_checkpoints_table.c.tenant_id == tenant_id,
             monthly_cost_checkpoints_table.c.warehouse_id == warehouse_id,
             monthly_cost_checkpoints_table.c.assortment_id == assortment_id,
-            monthly_cost_checkpoints_table.c.checkpoint_month <= before_date,
+            monthly_cost_checkpoints_table.c.cutoff_moment < before_moment,
             monthly_cost_checkpoints_table.c.is_dirty.is_(False),
         )
-        .order_by(monthly_cost_checkpoints_table.c.checkpoint_month.desc())
+        .order_by(
+            monthly_cost_checkpoints_table.c.cutoff_moment.desc(),
+            monthly_cost_checkpoints_table.c.cutoff_seq_id.desc(),
+        )
         .limit(1)
     )
     row = await fetch_one_sa(conn, stmt)
@@ -218,16 +224,21 @@ async def mark_checkpoints_dirty_from(
     tenant_id: UUID,
     warehouse_id: UUID,
     assortment_id: UUID,
-    from_month: date,
+    from_moment: datetime,
 ) -> None:
-    """Mark checkpoints on or after `from_month` as dirty."""
+    """Mark checkpoints with cutoff_moment >= from_moment or month >= from_moment's month dirty."""
+    utc_date = from_moment.astimezone(UTC).date()
+    from_month = date(utc_date.year, utc_date.month, 1)
     stmt = (
         sa.update(monthly_cost_checkpoints_table)
         .where(
             monthly_cost_checkpoints_table.c.tenant_id == tenant_id,
             monthly_cost_checkpoints_table.c.warehouse_id == warehouse_id,
             monthly_cost_checkpoints_table.c.assortment_id == assortment_id,
-            monthly_cost_checkpoints_table.c.checkpoint_month >= from_month,
+            sa.or_(
+                monthly_cost_checkpoints_table.c.cutoff_moment >= from_moment,
+                monthly_cost_checkpoints_table.c.checkpoint_month >= from_month,
+            ),
         )
         .values(is_dirty=True)
     )

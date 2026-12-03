@@ -182,6 +182,14 @@ async def validate_tracking_codes(
                         WHEN d.doc_type IN ('demand', 'loss', 'retaildemand', 'purchasereturn')
                              AND (%s::uuid IS NULL OR d.warehouse_id = %s::uuid)
                         THEN -1
+                        WHEN d.doc_type = 'move'
+                             AND %s::uuid IS NOT NULL
+                             AND d.target_wh_id = %s::uuid
+                        THEN 1
+                        WHEN d.doc_type = 'move'
+                             AND %s::uuid IS NOT NULL
+                             AND d.warehouse_id = %s::uuid
+                        THEN -1
                         ELSE 0
                     END
                 ), 0) AS bal
@@ -196,6 +204,10 @@ async def validate_tracking_codes(
             GROUP BY code
             """,
             (
+                warehouse_id,
+                warehouse_id,
+                warehouse_id,
+                warehouse_id,
                 warehouse_id,
                 warehouse_id,
                 warehouse_id,

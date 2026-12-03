@@ -587,3 +587,575 @@ async def test_p1_04_domain_bugs_fixed(
             ):
                 await conn.execute(f"DELETE FROM {tbl} WHERE tenant_id = %s", (tenant.id,))  # noqa: S608
             await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
+
+
+@pytest.mark.integration
+async def test_f2_02_checkpoint_cutoff_invalidation(
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+    app_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    """Verify F2-02: checkpoint cutoff_moment=2026-04-02 invalidated by 2026-04-01 doc."""
+    from datetime import date
+
+    from bormosklad.core.db import tenant_tx
+    from bormosklad.modules.costing.checkpoints import generate_monthly_checkpoint
+    from bormosklad.modules.costing.replay import replay_sku_from_checkpoint
+
+    tenant = await create_tenant(
+        admin_pool, TenantCreate(name="F2-02 Tenant", slug=f"f2-02-{uuid7().hex[:8]}")
+    )
+    try:
+        org = await create_organization(app_pool, tenant.id, OrganizationCreate(name="Org F2-02"))
+        wh = await create_warehouse(app_pool, tenant.id, WarehouseCreate(name="WH F2-02"))
+        sku = await create_assortment(
+            app_pool, tenant.id, AssortmentCreate(name="SKU F2-02", kind="product")
+        )
+        t_apr02 = datetime(2026, 4, 2, 10, 0, tzinfo=UTC)
+        t_apr01 = datetime(2026, 4, 1, 10, 0, tzinfo=UTC)
+
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="supply",
+                doc_number="SUP-APR02",
+                moment=t_apr02,
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("5")),
+                        price_minor=MinorMoney(100_0000),
+                    )
+                ],
+            ),
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            await generate_monthly_checkpoint(
+                conn,
+                tenant_id=tenant.id,
+                warehouse_id=wh.id,
+                assortment_id=sku.id,
+                checkpoint_month=date(2026, 3, 1),
+            )
+
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="supply",
+                doc_number="SUP-APR01",
+                moment=t_apr01,
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("3")),
+                        price_minor=MinorMoney(200_0000),
+                    )
+                ],
+            ),
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    SELECT is_dirty FROM monthly_cost_checkpoints
+                    WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                      AND checkpoint_month = %s
+                    """,
+                    (tenant.id, wh.id, sku.id, date(2026, 3, 1)),
+                )
+            ).fetchone()
+            assert row is not None
+            assert row[0] is True
+
+            await replay_sku_from_checkpoint(
+                conn,
+                tenant_id=tenant.id,
+                warehouse_id=wh.id,
+                assortment_id=sku.id,
+            )
+            bal = await (
+                await conn.execute(
+                    """
+                    SELECT stock_qty, total_cost_minor
+                    FROM stock_balances
+                    WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                    """,
+                    (tenant.id, wh.id, sku.id),
+                )
+            ).fetchone()
+            assert bal is not None
+            assert Decimal(bal[0]) == Decimal("8")
+            assert int(bal[1]) == 1100_0000
+    finally:
+        async with admin_pool.connection() as conn, conn.transaction():
+            for tbl in (
+                "monthly_cost_checkpoints",
+                "fifo_cost_layers",
+                "stock_ledger",
+                "stock_balances",
+                "stock_sync_state",
+                "document_lines",
+                "documents",
+                "assortment",
+                "warehouses",
+                "organizations",
+            ):
+                await conn.execute(f"DELETE FROM {tbl} WHERE tenant_id = %s", (tenant.id,))  # noqa: S608
+            await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
+
+
+@pytest.mark.integration
+async def test_f2_03_posting_returns_currency_fefo_move_closed_sync(
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+    app_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    """Verify F2-03: returns, currency_rate, FEFO expiry, serial move, closed period, sync."""
+    from datetime import date, timedelta
+
+    from bormosklad.core.db import tenant_tx
+    from bormosklad.core.errors import ClosedPeriodError
+    from bormosklad.modules.docs.schemas import DocumentUpdate
+    from bormosklad.modules.iam.rbac import set_closed_period
+    from bormosklad.services.posting import delete_document, unpost_document_in_tx, update_document
+
+    tenant = await create_tenant(
+        admin_pool, TenantCreate(name="F2-03 Tenant", slug=f"f2-03-{uuid7().hex[:8]}")
+    )
+    try:
+        org = await create_organization(app_pool, tenant.id, OrganizationCreate(name="Org F2-03"))
+        wh1 = await create_warehouse(app_pool, tenant.id, WarehouseCreate(name="WH1 F2-03"))
+        wh2 = await create_warehouse(app_pool, tenant.id, WarehouseCreate(name="WH2 F2-03"))
+        sku = await create_assortment(
+            app_pool, tenant.id, AssortmentCreate(name="SKU F2-03", kind="product")
+        )
+        lot = await create_assortment(
+            app_pool,
+            tenant.id,
+            AssortmentCreate(name="Lot F2-03", kind="consignment", expiry_date=date(2027, 1, 15)),
+        )
+        sku_ser = await create_assortment(
+            app_pool,
+            tenant.id,
+            AssortmentCreate(name="Serial F2-03", kind="product", tracking_type="SERIAL"),
+        )
+        t0 = datetime(2026, 5, 1, 10, 0, tzinfo=UTC)
+
+        sup = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="supply",
+                doc_number="SUP-FX",
+                moment=t0,
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh1.id,
+                currency_rate=Decimal("90"),
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("2")),
+                        price_minor=MinorMoney(100_0000),
+                    ),
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        lot_id=lot.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(1_0000),
+                    ),
+                ],
+            ),
+        )
+        assert sup.positions[0].computed_cost_minor == 18_000_0000
+        async with admin_pool.connection() as conn:
+            lot_layer = await (
+                await conn.execute(
+                    "SELECT expiry_date FROM fifo_cost_layers WHERE tenant_id = %s AND lot_id = %s",
+                    (tenant.id, lot.id),
+                )
+            ).fetchone()
+            assert lot_layer is not None
+            assert lot_layer[0] == date(2027, 1, 15)
+
+        sku_ret = await create_assortment(
+            app_pool, tenant.id, AssortmentCreate(name="Ret SKU", kind="product")
+        )
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="supply",
+                doc_number="SUP-RET-1",
+                moment=t0 + timedelta(minutes=1),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh1.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku_ret.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(100_0000),
+                    )
+                ],
+            ),
+        )
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="demand",
+                doc_number="DEM-RET-1",
+                moment=t0 + timedelta(minutes=2),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh1.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku_ret.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(500_0000),
+                    )
+                ],
+            ),
+        )
+        ret = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="salesreturn",
+                doc_number="SRET-1",
+                moment=t0 + timedelta(minutes=3),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh1.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku_ret.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(500_0000),
+                    )
+                ],
+            ),
+        )
+        assert ret.positions[0].computed_cost_minor == 100_0000
+
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="supply",
+                doc_number="SUP-SER",
+                moment=t0 + timedelta(minutes=4),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh1.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku_ser.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(50_0000),
+                        tracking_codes=["SER-001"],
+                    )
+                ],
+            ),
+        )
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="move",
+                doc_number="MOV-SER",
+                moment=t0 + timedelta(minutes=5),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh1.id,
+                target_wh_id=wh2.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku_ser.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(0),
+                        tracking_codes=["SER-001"],
+                    )
+                ],
+            ),
+        )
+        dem_ser = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="demand",
+                doc_number="DEM-SER-WH2",
+                moment=t0 + timedelta(minutes=6),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh2.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku_ser.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(100_0000),
+                        tracking_codes=["SER-001"],
+                    )
+                ],
+            ),
+        )
+        assert dem_ser.positions[0].computed_cost_minor == 50_0000
+
+        from bormosklad.modules.integrations.marketplaces.state_table import (
+            create_marketplace_channel,
+        )
+
+        ch = await create_marketplace_channel(
+            app_pool,
+            tenant.id,
+            provider="ozon",
+            name="Ozon F2-03",
+            warehouse_id=wh1.id,
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            await conn.execute(
+                """
+                INSERT INTO stock_sync_state (
+                    tenant_id, channel_id, warehouse_id, assortment_id, external_sku, version
+                ) VALUES (%s, %s, %s, %s, %s, 1)
+                """,
+                (tenant.id, ch.id, wh1.id, sku.id, "SKU-F203"),
+            )
+
+        co = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="customerorder",
+                doc_number="CO-SYNC",
+                moment=t0 + timedelta(minutes=7),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh1.id,
+                reserve_mode="ALL",
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(200_0000),
+                    )
+                ],
+            ),
+        )
+        async with admin_pool.connection() as conn:
+            v1_row = await (
+                await conn.execute(
+                    """
+                    SELECT version FROM stock_sync_state
+                    WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                    """,
+                    (tenant.id, wh1.id, sku.id),
+                )
+            ).fetchone()
+            assert v1_row is not None
+            v1 = int(v1_row[0])
+
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            await unpost_document_in_tx(conn, tenant.id, co)
+        async with admin_pool.connection() as conn:
+            v2_row = await (
+                await conn.execute(
+                    """
+                    SELECT version FROM stock_sync_state
+                    WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                    """,
+                    (tenant.id, wh1.id, sku.id),
+                )
+            ).fetchone()
+            assert v2_row is not None
+            assert int(v2_row[0]) > v1
+
+        await set_closed_period(admin_pool, tenant.id, "supply", t0 + timedelta(hours=1))
+        with pytest.raises(ClosedPeriodError):
+            await update_document(
+                app_pool,
+                tenant.id,
+                sup.id,
+                DocumentUpdate(moment=t0 + timedelta(days=10)),
+            )
+        with pytest.raises(ClosedPeriodError):
+            await delete_document(app_pool, tenant.id, sup.id)
+    finally:
+        async with admin_pool.connection() as conn, conn.transaction():
+            for tbl in (
+                "stock_lot_slot_balances",
+                "fifo_cost_layers",
+                "stock_ledger",
+                "stock_balances",
+                "stock_sync_state",
+                "marketplace_channels",
+                "document_lines",
+                "documents",
+                "assortment",
+                "warehouses",
+                "organizations",
+            ):
+                await conn.execute(f"DELETE FROM {tbl} WHERE tenant_id = %s", (tenant.id,))  # noqa: S608
+            await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
+
+
+@pytest.mark.integration
+async def test_f2_04_profitability_employee_owner_isolation(
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+    app_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    """Verify F2-04: demand stays on demand owner; linked return maps to demand owner."""
+    from datetime import timedelta
+
+    from bormosklad.core.db import tenant_tx
+    from bormosklad.modules.docs.repository import link_documents
+    from bormosklad.modules.iam.rbac import EmployeeCreate, create_employee
+    from bormosklad.modules.reporting.service import get_profitability_report
+
+    tenant = await create_tenant(
+        admin_pool, TenantCreate(name="F2-04 Tenant", slug=f"f2-04-{uuid7().hex[:8]}")
+    )
+    try:
+        org = await create_organization(app_pool, tenant.id, OrganizationCreate(name="Org F2-04"))
+        wh = await create_warehouse(app_pool, tenant.id, WarehouseCreate(name="WH F2-04"))
+        sku = await create_assortment(
+            app_pool, tenant.id, AssortmentCreate(name="SKU F2-04", kind="product")
+        )
+        mgr_a = await create_employee(
+            app_pool,
+            tenant.id,
+            EmployeeCreate(login="mgr_a", password="p", name="Manager A"),
+        )
+        mgr_b = await create_employee(
+            app_pool,
+            tenant.id,
+            EmployeeCreate(login="mgr_b", password="p", name="Manager B"),
+        )
+        cash_c = await create_employee(
+            app_pool,
+            tenant.id,
+            EmployeeCreate(login="cash_c", password="p", name="Cashier C"),
+        )
+        t0 = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="supply",
+                doc_number="SUP-F204",
+                moment=t0,
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("10")),
+                        price_minor=MinorMoney(100_0000),
+                    )
+                ],
+            ),
+        )
+        co = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="customerorder",
+                doc_number="CO-F204",
+                moment=t0 + timedelta(minutes=1),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh.id,
+                owner_id=mgr_a.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("3")),
+                        price_minor=MinorMoney(300_0000),
+                    )
+                ],
+            ),
+        )
+        dem = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="demand",
+                doc_number="DEM-F204",
+                moment=t0 + timedelta(minutes=2),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh.id,
+                owner_id=mgr_b.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("3")),
+                        price_minor=MinorMoney(300_0000),
+                    )
+                ],
+            ),
+        )
+        ret = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="salesreturn",
+                doc_number="RET-F204",
+                moment=t0 + timedelta(minutes=3),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh.id,
+                owner_id=cash_c.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(300_0000),
+                    )
+                ],
+            ),
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            await link_documents(conn, tenant.id, parent_doc_id=co.id, child_doc_id=dem.id)
+            await link_documents(conn, tenant.id, parent_doc_id=dem.id, child_doc_id=ret.id)
+
+        rows = await get_profitability_report(
+            app_pool,
+            tenant.id,
+            t0 - timedelta(days=1),
+            t0 + timedelta(days=1),
+            group_by="employee",
+        )
+        by_id = {r.group_id: r for r in rows}
+        assert mgr_a.id not in by_id
+        assert cash_c.id not in by_id
+        assert mgr_b.id in by_id
+        assert by_id[mgr_b.id].revenue_minor == 600_0000
+        assert by_id[mgr_b.id].cogs_minor == 200_0000
+    finally:
+        async with admin_pool.connection() as conn, conn.transaction():
+            for tbl in (
+                "document_links",
+                "fifo_cost_layers",
+                "stock_ledger",
+                "stock_balances",
+                "stock_sync_state",
+                "document_lines",
+                "documents",
+                "assortment",
+                "warehouses",
+                "organizations",
+                "employees",
+            ):
+                await conn.execute(f"DELETE FROM {tbl} WHERE tenant_id = %s", (tenant.id,))  # noqa: S608
+            await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))

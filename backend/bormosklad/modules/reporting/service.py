@@ -17,6 +17,7 @@ from bormosklad.modules.reporting.schemas import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from uuid import UUID
 
     from psycopg import AsyncConnection
@@ -91,8 +92,11 @@ async def get_turnover_report(
     from_dt: datetime,
     to_dt: datetime,
     *,
+    warehouse_id: UUID | None = None,
+    allowed_warehouse_ids: Sequence[UUID] | None = None,
     can_view_cost: bool = True,
 ) -> list[TurnoverReportRow]:
+    allowed_arr = list(allowed_warehouse_ids) if allowed_warehouse_ids else None
     async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
@@ -118,10 +122,12 @@ async def get_turnover_report(
               AND sl.is_active = TRUE
               AND sl.moment >= %s
               AND sl.moment <= %s
+              AND (%s::uuid IS NULL OR sl.warehouse_id = %s::uuid)
+              AND (%s::uuid[] IS NULL OR sl.warehouse_id = ANY(%s::uuid[]))
             GROUP BY sl.assortment_id, a.name
             ORDER BY a.name ASC
             """,
-            (tenant_id, from_dt, to_dt),
+            (tenant_id, from_dt, to_dt, warehouse_id, warehouse_id, allowed_arr, allowed_arr),
         )
         rows = await cur.fetchall()
 
@@ -187,12 +193,19 @@ async def get_profitability_report(
                 LEFT JOIN LATERAL (
                     SELECT lnk.parent_doc_id
                     FROM document_links AS lnk
-                    WHERE lnk.tenant_id = d.tenant_id AND lnk.child_doc_id = d.id
+                    JOIN documents AS p
+                      ON p.tenant_id = lnk.tenant_id AND p.id = lnk.parent_doc_id
+                    WHERE lnk.tenant_id = d.tenant_id
+                      AND lnk.child_doc_id = d.id
+                      AND d.doc_type IN ('salesreturn', 'retailsalesreturn')
+                      AND p.doc_type IN ('demand', 'retaildemand')
                     ORDER BY lnk.parent_doc_id
                     LIMIT 1
                 ) AS lnk ON TRUE
                 LEFT JOIN documents AS orig
-                  ON orig.tenant_id = d.tenant_id AND orig.id = lnk.parent_doc_id
+                  ON orig.tenant_id = d.tenant_id
+                 AND orig.id = lnk.parent_doc_id
+                 AND orig.doc_type IN ('demand', 'retaildemand')
                 LEFT JOIN employees AS e
                   ON e.tenant_id = d.tenant_id AND e.id = COALESCE(orig.owner_id, d.owner_id)
                 WHERE d.tenant_id = %s

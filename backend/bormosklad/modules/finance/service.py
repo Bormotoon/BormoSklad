@@ -230,7 +230,7 @@ async def get_pnl_report(
             """
             SELECT COALESCE(SUM(fl.amount_minor), 0) AS expenses
             FROM finance_ledger AS fl
-            JOIN payment_articles AS pa
+            LEFT JOIN payment_articles AS pa
               ON pa.tenant_id = fl.tenant_id AND pa.id = fl.article_id
             LEFT JOIN documents AS ld
               ON ld.tenant_id = fl.tenant_id AND ld.id = fl.linked_doc_id
@@ -238,8 +238,14 @@ async def get_pnl_report(
               AND fl.is_active = TRUE
               AND fl.applicable = TRUE
               AND fl.direction = -1
-              AND pa.kind IN ('EXPENSE', 'BOTH')
+              AND (pa.id IS NULL OR pa.kind IN ('EXPENSE', 'BOTH'))
               AND (ld.id IS NULL OR ld.doc_type NOT IN ('supply', 'purchaseorder'))
+              AND NOT (
+                  pa.id IS NULL
+                  AND fl.counterparty_id IS NOT NULL
+                  AND fl.linked_doc_id IS NOT NULL
+                  AND ld.doc_type IN ('supply', 'enter', 'purchaseorder')
+              )
               AND fl.moment >= %s
               AND fl.moment <= %s
             """,

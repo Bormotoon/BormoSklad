@@ -39,13 +39,13 @@ async def find_clean_checkpoint_before(
     assortment_id: UUID,
     recalc_from: datetime,
 ) -> MonthlyCheckpointRead | None:
-    """Return the nearest clean checkpoint on or before `recalc_from`'s month."""
+    """Return the nearest clean checkpoint strictly before `recalc_from`."""
     return await repository.get_latest_clean_checkpoint(
         conn,
         tenant_id,
         warehouse_id,
         assortment_id,
-        month_start_utc(recalc_from.astimezone(UTC).date()),
+        recalc_from,
     )
 
 

@@ -99,9 +99,10 @@ def test_p1_03_fifo_fast_path_matches_rust_replay_exact_conservation(
                 continue
             uc = MinorMoney(int(layer[2]))
             take = min(to_consume, rem)
-            lc = int(calc_line_cost_minor(take, uc))
+            new_rem = rem - take
+            lc = int(calc_line_cost_minor(rem, uc)) - int(calc_line_cost_minor(new_rem, uc))
             consumed_cost += lc
-            layer[1] = rem - take
+            layer[1] = new_rem
             to_consume -= take
 
         total_stock -= out_qty

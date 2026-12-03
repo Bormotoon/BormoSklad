@@ -245,20 +245,23 @@ async def replay_sku_from_checkpoint(
                     if r["inward_unit_cost_minor"] is not None
                     else None
                 ),
-                is_sales_return=(r["doc_type"] == "salesreturn"),
+                is_sales_return=(r["doc_type"] in ("salesreturn", "retailsalesreturn")),
                 expiry_date_days=exp_days,
             )
         )
 
     # Single batch call into Rust (GIL released).
+    init_deficit = (
+        max(0, -qty_to_scaled_int(checkpoint.balance_qty)) if checkpoint is not None else 0
+    )
     if costing_method == "AVCO":
         init_qty = qty_to_scaled_int(checkpoint.balance_qty) if checkpoint is not None else 0
         init_cost = int(checkpoint.balance_cost_minor) if checkpoint is not None else 0
         replay = bormosklad_core.replay_avco_batch(init_qty, init_cost, moves)
     elif tracking_type == "LOT":
-        replay = bormosklad_core.replay_fefo_batch(initial_layers, moves)
+        replay = bormosklad_core.replay_fefo_batch(initial_layers, moves, init_deficit)
     else:
-        replay = bormosklad_core.replay_fifo_batch(initial_layers, moves)
+        replay = bormosklad_core.replay_fifo_batch(initial_layers, moves, init_deficit)
 
     seq_ids = [seq for seq, _, _ in replay.line_costs]
     costs = [cost for _, cost, _ in replay.line_costs]

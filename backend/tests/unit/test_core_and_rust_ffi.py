@@ -48,7 +48,7 @@ def test_rust_fifo_batch_and_negative_stock() -> None:
     ]
     res = bormosklad_core.replay_fifo_batch([], moves)
     assert res.line_costs == [(1, 1000_0000, False), (2, 1000_0000, True)]
-    assert res.final_qty_scaled == 0
+    assert res.final_qty_scaled == -5_000_000
     assert res.final_cost_minor == 0
     assert res.remaining_layers == []
 

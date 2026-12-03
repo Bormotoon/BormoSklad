@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -12,7 +11,6 @@ from bormosklad.core.errors import InsufficientStockError
 from bormosklad.core.money import QTY_SCALE, MinorMoney, qty_to_scaled_int
 from bormosklad.core.outbox import enqueue_task
 from bormosklad.modules.costing import repository
-from bormosklad.modules.costing.checkpoints import month_start_utc
 from bormosklad.modules.costing.schemas import (
     CostBalanceSnapshot,
     CostingMethod,
@@ -68,12 +66,34 @@ async def post_costing_moves(
         is_backdated = bal.last_moment is not None and moment < bal.last_moment
 
         if is_backdated:
-            if stock_policy == "STRICT_BLOCK" and move.direction == -1 and bal.stock_qty < move.qty:
-                raise InsufficientStockError(
-                    f"Insufficient stock for backdated move on assortment {move.assortment_id} "
-                    f"in warehouse {move.warehouse_id}: "
-                    f"available={bal.stock_qty}, requested={move.qty}"
-                )
+            if stock_policy == "STRICT_BLOCK" and move.direction == -1:
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        SELECT COALESCE(MIN(running_qty), 0) AS min_running_qty
+                        FROM (
+                            SELECT
+                                moment,
+                                SUM(CASE WHEN direction = 1 THEN qty_delta ELSE -qty_delta END)
+                                    OVER (ORDER BY moment ASC, seq_id ASC) AS running_qty
+                            FROM stock_ledger
+                            WHERE tenant_id = %s
+                              AND warehouse_id = %s
+                              AND assortment_id = %s
+                              AND is_active = TRUE
+                        ) s
+                        WHERE moment >= %s
+                        """,
+                        (tenant_id, move.warehouse_id, move.assortment_id, moment),
+                    )
+                    min_row = await cur.fetchone()
+                min_running = Decimal(min_row["min_running_qty"]) if min_row else Decimal("0")
+                if min_running < 0:
+                    raise InsufficientStockError(
+                        f"Insufficient stock for backdated move on assortment "
+                        f"{move.assortment_id} in warehouse {move.warehouse_id}: "
+                        f"min_running_qty={min_running}, requested={move.qty}"
+                    )
             # Backdated posting: update quantity delta and enqueue deduplicated async replay.
             delta = move.qty if move.direction == 1 else -move.qty
             bal.stock_qty = bal.stock_qty + delta
@@ -82,13 +102,12 @@ async def post_costing_moves(
 
             if key not in repost_keys:
                 repost_keys.add(key)
-                month_start = month_start_utc(moment.astimezone(UTC).date())
                 await repository.mark_checkpoints_dirty_from(
                     conn,
                     tenant_id,
                     move.warehouse_id,
                     move.assortment_id,
-                    month_start,
+                    moment,
                 )
                 lock_key = f"repost:{tenant_id}:{move.warehouse_id}:{move.assortment_id}"
                 await enqueue_task(
@@ -128,9 +147,12 @@ async def post_costing_moves(
                 )
             else:
                 unit_cost = MinorMoney(0)
-            total_cost = calc_line_cost_minor(move.qty, unit_cost)
+            effective_qty = (
+                max(Decimal("0"), bal.stock_qty + move.qty) if bal.stock_qty < 0 else move.qty
+            )
+            total_cost = calc_line_cost_minor(effective_qty, unit_cost)
 
-            if costing_method == "FIFO":
+            if costing_method == "FIFO" and effective_qty > 0:
                 seq = ledger_seq_by_line[move.doc_line_id]
                 await repository.insert_cost_layer(
                     conn,
@@ -141,8 +163,8 @@ async def post_costing_moves(
                     expiry_date=move.expiry_date,
                     source_ledger_seq=seq,
                     receipt_moment=moment,
-                    initial_qty=move.qty,
-                    remaining_qty=move.qty,
+                    initial_qty=effective_qty,
+                    remaining_qty=effective_qty,
                     unit_cost_minor=unit_cost,
                 )
 
@@ -201,10 +223,12 @@ async def post_costing_moves(
                 )
                 continue
             take = min(to_consume, layer.remaining_qty)
-            layer_cost = calc_line_cost_minor(take, layer.unit_cost_minor)
+            new_remaining = layer.remaining_qty - take
+            layer_cost = calc_line_cost_minor(
+                layer.remaining_qty, layer.unit_cost_minor
+            ) - calc_line_cost_minor(new_remaining, layer.unit_cost_minor)
 
             total_consumed_cost += layer_cost
-            new_remaining = layer.remaining_qty - take
             await repository.update_layer_remaining_qty(conn, tenant_id, layer.id, new_remaining)
             if new_remaining > 0:
                 remaining_layers_cost += calc_line_cost_minor(new_remaining, layer.unit_cost_minor)

@@ -51,10 +51,12 @@ class FilterClause:
 def replay_fifo_batch(
     initial_layers: list[CostLayerInput],
     moves: list[LedgerMoveInput],
+    initial_deficit_qty_scaled: int = 0,
 ) -> ReplayResult: ...
 def replay_fefo_batch(
     initial_layers: list[CostLayerInput],
     moves: list[LedgerMoveInput],
+    initial_deficit_qty_scaled: int = 0,
 ) -> ReplayResult: ...
 def replay_avco_batch(
     initial_qty_scaled: int,
