@@ -34,4 +34,6 @@ monthly_cost_checkpoints_table = sa.Table(
     sa.Column("balance_cost_minor", sa.BigInteger, nullable=False),
     sa.Column("open_layers_state", postgresql.JSONB, nullable=False),
     sa.Column("is_dirty", sa.Boolean, nullable=False),
+    sa.Column("cutoff_moment", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("cutoff_seq_id", sa.BigInteger, nullable=False),
 )

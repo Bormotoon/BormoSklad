@@ -153,8 +153,9 @@ async def validate_tracking_codes(
     direction: int,
     qty: Decimal,
     tracking_codes: list[str],
+    warehouse_id: UUID | None = None,
 ) -> None:
-    """Validate serial/marking code count and uniqueness for SERIAL/MARKING items."""
+    """Validate serial/marking code count, uniqueness, and balance for SERIAL/MARKING items."""
     if tracking_type not in ("SERIAL", "MARKING"):
         return
     if qty != int(qty):
@@ -168,21 +169,56 @@ async def validate_tracking_codes(
     if len(set(tracking_codes)) != len(tracking_codes):
         raise BormoSkladError("Duplicate tracking codes within document line", code=3042)
 
-    if direction == 1:
-        # Ensure codes are not already in active stock for this tenant.
-        cur = await conn.execute(
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
             """
-            SELECT 1
+            SELECT
+                code,
+                COALESCE(SUM(
+                    CASE
+                        WHEN d.doc_type IN ('supply', 'enter', 'salesreturn', 'retailsalesreturn')
+                             AND (%s::uuid IS NULL OR d.warehouse_id = %s::uuid)
+                        THEN 1
+                        WHEN d.doc_type IN ('demand', 'loss', 'retaildemand', 'purchasereturn')
+                             AND (%s::uuid IS NULL OR d.warehouse_id = %s::uuid)
+                        THEN -1
+                        ELSE 0
+                    END
+                ), 0) AS bal
             FROM document_lines AS dl
             JOIN documents AS d ON d.tenant_id = dl.tenant_id AND d.id = dl.document_id
+            CROSS JOIN LATERAL unnest(dl.tracking_codes) AS code
             WHERE dl.tenant_id = %s
               AND dl.assortment_id = %s
               AND d.applicable = TRUE
               AND d.deleted_at IS NULL
-              AND dl.tracking_codes && %s::text[]
-            LIMIT 1
+              AND code = ANY(%s::text[])
+            GROUP BY code
             """,
-            (tenant_id, assortment_id, tracking_codes),
+            (
+                warehouse_id,
+                warehouse_id,
+                warehouse_id,
+                warehouse_id,
+                tenant_id,
+                assortment_id,
+                tracking_codes,
+            ),
         )
-        if await cur.fetchone() is not None:
-            raise BormoSkladError("Tracking code already registered in active documents", code=3043)
+        rows = await cur.fetchall()
+
+    balances = {str(r["code"]): int(r["bal"]) for r in rows}
+    if direction == 1:
+        for code in tracking_codes:
+            if balances.get(code, 0) != 0:
+                raise BormoSkladError(
+                    f"Tracking code {code} is already in active stock",
+                    code=3043,
+                )
+    else:
+        for code in tracking_codes:
+            if balances.get(code, 0) != 1:
+                raise BormoSkladError(
+                    f"Tracking code {code} is not available in stock on warehouse",
+                    code=3044,
+                )

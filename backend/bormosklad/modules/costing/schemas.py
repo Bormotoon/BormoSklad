@@ -73,6 +73,8 @@ class MonthlyCheckpointRead(BaseModel):
     balance_cost_minor: MinorMoney
     open_layers_state: list[dict[str, Any]]
     is_dirty: bool
+    cutoff_moment: datetime
+    cutoff_seq_id: int
 
 
 class CostingPostingOutput(BaseModel):

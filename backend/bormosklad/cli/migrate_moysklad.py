@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
-import time
+from decimal import Decimal
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -43,7 +44,7 @@ def transform_opening_enter_payload(
             "assortment": {"meta": r["assortment"]["meta"]},
         }
         for r in stock_rows
-        if float(r.get("stock", 0)) > 0
+        if Decimal(str(r.get("stock", "0"))) > Decimal("0")
     ]
     return {
         "name": f"OPENING-ENTER-{batch_index:04d}",
@@ -78,19 +79,24 @@ class MoySkladMigrator:
         client: httpx.AsyncClient,
         url: str,
         payload: Any,
+        *,
+        max_retries: int = 5,
     ) -> httpx.Response:
-        while True:
+        for attempt in range(max_retries + 1):
             resp = await client.post(
                 url,
                 json=payload,
                 headers={"Authorization": f"Bearer {self.target_token}"},
             )
             if resp.status_code == 429:
+                if attempt >= max_retries:
+                    resp.raise_for_status()
                 retry_ms = int(resp.headers.get("X-Lognex-Retry-After", "1000"))
                 await asyncio.sleep(max(0.05, retry_ms / 1000.0))
                 continue
             resp.raise_for_status()
             return resp
+        raise RuntimeError("Exceeded max_retries in _post_with_ratelimit")
 
     async def migrate_products_batch(
         self,
@@ -119,10 +125,33 @@ class MoySkladMigrator:
         return migrated
 
 
-def main() -> int:
-    t0 = time.monotonic()
-    _ = t0
-    print("bormosklad-migrate CLI ready. Use MoySkladMigrator for Remap 1.2 -> BormoSklad.")
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bormosklad-migrate",
+        description="Migrate catalog and opening balances from MoySklad Remap 1.2 to BormoSklad.",
+    )
+    parser.add_argument("--source-url", default="https://api.moysklad.ru/api/remap/1.2")
+    parser.add_argument("--source-token", default="")
+    parser.add_argument("--target-url", default="http://localhost:8000")
+    parser.add_argument("--target-token", default="")
+    parser.add_argument("--bulk-size", type=int, default=500)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    migrator = MoySkladMigrator(
+        source_base_url=str(args.source_url),
+        source_token=str(args.source_token),
+        target_base_url=str(args.target_url),
+        target_token=str(args.target_token),
+        bulk_size=int(args.bulk_size),
+    )
+    print(
+        f"bormosklad-migrate configured: source={migrator.source_base_url} "
+        f"target={migrator.target_base_url} bulk_size={migrator.bulk_size}"
+    )
     return 0
 
 

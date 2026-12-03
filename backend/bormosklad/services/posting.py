@@ -391,6 +391,7 @@ async def _post_single_warehouse_moves(
             direction=direction,
             qty=qty,
             tracking_codes=line.tracking_codes,
+            warehouse_id=warehouse_id,
         )
         if line.lot_id is not None or line.slot_id is not None:
             await upsert_lot_slot_balance(

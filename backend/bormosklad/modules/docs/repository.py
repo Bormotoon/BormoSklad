@@ -36,14 +36,21 @@ if TYPE_CHECKING:
     from psycopg import AsyncConnection
 
 
-def calc_line_sum_minor(line: DocumentLineCreate) -> MinorMoney:
+def calc_line_sum_minor(
+    line: DocumentLineCreate | DocumentLineRead,
+    *,
+    vat_enabled: bool = False,
+    vat_included: bool = True,
+) -> MinorMoney:
     """Compute line monetary total in MinorMoney (integer fixed-point, zero float)."""
     qty_scaled = qty_to_scaled_int(line.quantity)
     gross = (qty_scaled * line.price_minor + (QTY_SCALE // 2)) // QTY_SCALE
-    if line.discount_bps > 0:
-        discounted = (gross * (10_000 - line.discount_bps) + 5_000) // 10_000
-        return MinorMoney(discounted)
-    return MinorMoney(gross)
+    net = (
+        (gross * (10_000 - line.discount_bps) + 5_000) // 10_000 if line.discount_bps > 0 else gross
+    )
+    if vat_enabled and not vat_included and line.vat_rate > 0:
+        net = (net * (100 + line.vat_rate) + 50) // 100
+    return MinorMoney(net)
 
 
 async def get_document_by_sync_id(
@@ -134,7 +141,16 @@ async def insert_document(
 
     doc_id = uuid7()
     now = datetime.now(UTC)
-    sum_minor = MinorMoney(sum(calc_line_sum_minor(line) for line in payload.positions))
+    sum_minor = MinorMoney(
+        sum(
+            calc_line_sum_minor(
+                line,
+                vat_enabled=payload.vat_enabled,
+                vat_included=payload.vat_included,
+            )
+            for line in payload.positions
+        )
+    )
 
     stmt = (
         sa.insert(documents_table)
@@ -242,9 +258,34 @@ async def update_document_fields(
         else:
             values[field] = val
 
-    if payload.positions is not None:
-        lines = await _replace_lines(conn, tenant_id, document_id, payload.positions)
-        values["sum_minor"] = sum(calc_line_sum_minor(line) for line in payload.positions)
+    if (
+        payload.positions is not None
+        or "vat_enabled" in payload.model_fields_set
+        or "vat_included" in payload.model_fields_set
+    ):
+        existing_doc = await get_document_by_id(conn, tenant_id, document_id)
+        eff_vat_enabled = (
+            payload.vat_enabled
+            if payload.vat_enabled is not None
+            else (existing_doc.vat_enabled if existing_doc is not None else False)
+        )
+        eff_vat_included = (
+            payload.vat_included
+            if payload.vat_included is not None
+            else (existing_doc.vat_included if existing_doc is not None else True)
+        )
+        if payload.positions is not None:
+            lines = await _replace_lines(conn, tenant_id, document_id, payload.positions)
+        else:
+            lines = await get_document_lines(conn, tenant_id, document_id)
+        values["sum_minor"] = sum(
+            calc_line_sum_minor(
+                line,
+                vat_enabled=eff_vat_enabled,
+                vat_included=eff_vat_included,
+            )
+            for line in lines
+        )
     else:
         lines = await get_document_lines(conn, tenant_id, document_id)
 

@@ -155,6 +155,8 @@ async def upsert_monthly_checkpoint(
     balance_qty: Decimal,
     balance_cost_minor: MinorMoney,
     open_layers_state: list[dict[str, object]],
+    cutoff_moment: datetime,
+    cutoff_seq_id: int,
     is_dirty: bool = False,
 ) -> None:
     """Insert or update a monthly cost checkpoint."""
@@ -168,6 +170,8 @@ async def upsert_monthly_checkpoint(
             balance_qty=balance_qty,
             balance_cost_minor=balance_cost_minor,
             open_layers_state=Jsonb(open_layers_state),
+            cutoff_moment=cutoff_moment,
+            cutoff_seq_id=cutoff_seq_id,
             is_dirty=is_dirty,
         )
         .on_conflict_do_update(
@@ -176,6 +180,8 @@ async def upsert_monthly_checkpoint(
                 "balance_qty": balance_qty,
                 "balance_cost_minor": balance_cost_minor,
                 "open_layers_state": Jsonb(open_layers_state),
+                "cutoff_moment": cutoff_moment,
+                "cutoff_seq_id": cutoff_seq_id,
                 "is_dirty": is_dirty,
             },
         )

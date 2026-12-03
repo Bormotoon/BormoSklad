@@ -316,24 +316,34 @@ async def set_bundle_components(
         )
 
     if components:
+        if any(c.component_id == bundle_id for c in components):
+            raise BormoSkladError("Bundle cannot contain itself", code=3015)
         comp_ids = [c.component_id for c in components]
         async with conn.cursor(row_factory=dict_row) as ccur:
             await ccur.execute(
                 """
-                SELECT id, tracking_type
+                SELECT id, kind, tracking_type
                 FROM assortment
                 WHERE tenant_id = %s AND id = ANY(%s)
                 """,
                 (tenant_id, comp_ids),
             )
-            found = {row["id"]: row["tracking_type"] for row in await ccur.fetchall()}
+            found = {
+                row["id"]: (row["kind"], row["tracking_type"]) for row in await ccur.fetchall()
+            }
         for comp in components:
             if comp.component_id not in found:
                 raise BormoSkladError(f"Component {comp.component_id} not found", code=3012)
-            if found[comp.component_id] in ("SERIAL", "MARKING"):
+            comp_kind, comp_tracking = found[comp.component_id]
+            if comp_kind == "bundle":
+                raise BormoSkladError(
+                    f"Component {comp.component_id} cannot be a nested bundle",
+                    code=3015,
+                )
+            if comp_tracking in ("SERIAL", "MARKING"):
                 raise BormoSkladError(
                     f"Component {comp.component_id} has forbidden tracking_type "
-                    f"{found[comp.component_id]} for bundles",
+                    f"{comp_tracking} for bundles",
                     code=3013,
                 )
 

@@ -9,6 +9,7 @@ import sqlalchemy as sa
 from psycopg.rows import dict_row
 
 from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
+from bormosklad.core.errors import ClosedPeriodError
 from bormosklad.core.money import MinorMoney
 from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.finance.schemas import (
@@ -62,8 +63,26 @@ async def create_payment(
 ) -> PaymentRead:
     direction = 1 if payload.doc_type in ("paymentin", "cashin") else -1
     now = datetime.now(UTC)
+    effective_moment = payload.moment or now
 
     async with tenant_tx(pool, tenant_id) as conn:
+        cp_cur = await conn.execute(
+            "SELECT closed_periods FROM tenants WHERE id = %s",
+            (tenant_id,),
+        )
+        cp_row = await cp_cur.fetchone()
+        if cp_row is not None and cp_row[0]:
+            periods: dict[str, str] = cp_row[0]
+            candidates = [
+                datetime.fromisoformat(periods[k]).astimezone(UTC)
+                for k in (payload.doc_type, "*")
+                if periods.get(k)
+            ]
+            if candidates and effective_moment.astimezone(UTC) <= max(candidates):
+                raise ClosedPeriodError(
+                    f"Payment {payload.doc_type} at {effective_moment.isoformat()} "
+                    f"is in closed period"
+                )
         if payload.sync_id is not None:
             existing_stmt = sa.select(finance_ledger_table).where(
                 finance_ledger_table.c.tenant_id == tenant_id,
@@ -173,8 +192,10 @@ async def get_pnl_report(
             """
             SELECT
                 COALESCE(SUM(
-                    CASE WHEN d.doc_type IN ('demand', 'retaildemand') THEN d.sum_minor
-                         WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn') THEN -d.sum_minor
+                    CASE WHEN d.doc_type IN ('demand', 'retaildemand')
+                         THEN ROUND(d.sum_minor * d.currency_rate)::bigint
+                         WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
+                         THEN -ROUND(d.sum_minor * d.currency_rate)::bigint
                          ELSE 0 END
                 ), 0) AS revenue,
                 COALESCE((
@@ -207,14 +228,20 @@ async def get_pnl_report(
 
         await cur.execute(
             """
-            SELECT COALESCE(SUM(amount_minor), 0) AS expenses
-            FROM finance_ledger
-            WHERE tenant_id = %s
-              AND is_active = TRUE
-              AND applicable = TRUE
-              AND direction = -1
-              AND moment >= %s
-              AND moment <= %s
+            SELECT COALESCE(SUM(fl.amount_minor), 0) AS expenses
+            FROM finance_ledger AS fl
+            JOIN payment_articles AS pa
+              ON pa.tenant_id = fl.tenant_id AND pa.id = fl.article_id
+            LEFT JOIN documents AS ld
+              ON ld.tenant_id = fl.tenant_id AND ld.id = fl.linked_doc_id
+            WHERE fl.tenant_id = %s
+              AND fl.is_active = TRUE
+              AND fl.applicable = TRUE
+              AND fl.direction = -1
+              AND pa.kind IN ('EXPENSE', 'BOTH')
+              AND (ld.id IS NULL OR ld.doc_type NOT IN ('supply', 'purchaseorder'))
+              AND fl.moment >= %s
+              AND fl.moment <= %s
             """,
             (tenant_id, from_dt, to_dt),
         )

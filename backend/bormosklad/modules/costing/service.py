@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC
+from decimal import Decimal
 from typing import TYPE_CHECKING
+
+from psycopg.rows import dict_row
 
 from bormosklad.core.errors import InsufficientStockError
 from bormosklad.core.money import QTY_SCALE, MinorMoney, qty_to_scaled_int
 from bormosklad.core.outbox import enqueue_task
 from bormosklad.modules.costing import repository
+from bormosklad.modules.costing.checkpoints import month_start_utc
 from bormosklad.modules.costing.schemas import (
     CostBalanceSnapshot,
     CostingMethod,
@@ -21,7 +25,6 @@ from bormosklad.modules.costing.schemas import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import datetime
-    from decimal import Decimal
     from uuid import UUID
 
     from psycopg import AsyncConnection
@@ -30,10 +33,10 @@ if TYPE_CHECKING:
 def calc_line_cost_minor(qty: Decimal, unit_cost_minor: MinorMoney) -> MinorMoney:
     """Compute total cost in MinorMoney from `NUMERIC(18,6)` qty and unit_cost_minor.
 
-    Uses exact 10^6 integer scaling with half-up rounding; zero floats.
+    Uses exact 10^6 integer scaling matching Rust `bormosklad_core` replay; zero floats.
     """
     qty_scaled = qty_to_scaled_int(qty)
-    total = (qty_scaled * unit_cost_minor + (QTY_SCALE // 2)) // QTY_SCALE
+    total = (qty_scaled * unit_cost_minor) // QTY_SCALE
     return MinorMoney(total)
 
 
@@ -65,6 +68,12 @@ async def post_costing_moves(
         is_backdated = bal.last_moment is not None and moment < bal.last_moment
 
         if is_backdated:
+            if stock_policy == "STRICT_BLOCK" and move.direction == -1 and bal.stock_qty < move.qty:
+                raise InsufficientStockError(
+                    f"Insufficient stock for backdated move on assortment {move.assortment_id} "
+                    f"in warehouse {move.warehouse_id}: "
+                    f"available={bal.stock_qty}, requested={move.qty}"
+                )
             # Backdated posting: update quantity delta and enqueue deduplicated async replay.
             delta = move.qty if move.direction == 1 else -move.qty
             bal.stock_qty = bal.stock_qty + delta
@@ -73,7 +82,7 @@ async def post_costing_moves(
 
             if key not in repost_keys:
                 repost_keys.add(key)
-                month_start = date(moment.year, moment.month, 1)
+                month_start = month_start_utc(moment.astimezone(UTC).date())
                 await repository.mark_checkpoints_dirty_from(
                     conn,
                     tenant_id,
@@ -107,7 +116,18 @@ async def post_costing_moves(
 
         # Fast-Path (moment >= last_moment)
         if move.direction == 1:
-            unit_cost = move.inward_unit_cost_minor or MinorMoney(0)
+            if move.inward_unit_cost_minor is not None:
+                unit_cost = move.inward_unit_cost_minor
+            elif move.is_sales_return:
+                unit_cost = await _get_last_outward_unit_cost(
+                    conn,
+                    tenant_id=tenant_id,
+                    warehouse_id=move.warehouse_id,
+                    assortment_id=move.assortment_id,
+                    at_or_before=moment,
+                )
+            else:
+                unit_cost = MinorMoney(0)
             total_cost = calc_line_cost_minor(move.qty, unit_cost)
 
             if costing_method == "FIFO":
@@ -173,24 +193,27 @@ async def post_costing_moves(
         )
         to_consume = move.qty
         total_consumed_cost = 0
+        remaining_layers_cost = 0
         for layer in layers:
             if to_consume <= 0:
-                break
+                remaining_layers_cost += calc_line_cost_minor(
+                    layer.remaining_qty, layer.unit_cost_minor
+                )
+                continue
             take = min(to_consume, layer.remaining_qty)
-            if take == layer.remaining_qty:
-                layer_cost = calc_line_cost_minor(layer.remaining_qty, layer.unit_cost_minor)
-            else:
-                layer_cost = calc_line_cost_minor(take, layer.unit_cost_minor)
+            layer_cost = calc_line_cost_minor(take, layer.unit_cost_minor)
 
             total_consumed_cost += layer_cost
             new_remaining = layer.remaining_qty - take
             await repository.update_layer_remaining_qty(conn, tenant_id, layer.id, new_remaining)
+            if new_remaining > 0:
+                remaining_layers_cost += calc_line_cost_minor(new_remaining, layer.unit_cost_minor)
             to_consume = to_consume - take
 
         has_negative = to_consume > 0
         computed_cost = MinorMoney(total_consumed_cost)
         bal.stock_qty = bal.stock_qty - move.qty
-        bal.total_cost_minor = MinorMoney(max(0, bal.total_cost_minor - computed_cost))
+        bal.total_cost_minor = MinorMoney(remaining_layers_cost)
         bal.last_moment = moment
 
         results.append(
@@ -223,3 +246,39 @@ def consume_avco(bal: CostBalanceSnapshot, qty: Decimal) -> tuple[MinorMoney, bo
 
     cost = (bal.total_cost_minor * covered_scaled + (stock_scaled // 2)) // stock_scaled
     return MinorMoney(cost), has_negative
+
+
+async def _get_last_outward_unit_cost(
+    conn: AsyncConnection,
+    *,
+    tenant_id: UUID,
+    warehouse_id: UUID,
+    assortment_id: UUID,
+    at_or_before: datetime,
+) -> MinorMoney:
+    """Resolve the latest outward unit cost for sales return restoration."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT qty_delta, computed_cost_minor
+            FROM stock_ledger
+            WHERE tenant_id = %s
+              AND warehouse_id = %s
+              AND assortment_id = %s
+              AND is_active = TRUE
+              AND direction = -1
+              AND moment <= %s
+              AND qty_delta > 0
+            ORDER BY moment DESC, seq_id DESC
+            LIMIT 1
+            """,
+            (tenant_id, warehouse_id, assortment_id, at_or_before),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        return MinorMoney(0)
+    qty_scaled = qty_to_scaled_int(Decimal(row["qty_delta"]))
+    if qty_scaled <= 0:
+        return MinorMoney(0)
+    cost_minor = int(row["computed_cost_minor"])
+    return MinorMoney((cost_minor * QTY_SCALE + (qty_scaled // 2)) // qty_scaled)

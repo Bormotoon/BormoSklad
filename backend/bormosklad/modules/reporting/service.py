@@ -138,6 +138,19 @@ async def get_turnover_report(
     ]
 
 
+_LINE_NET_REV_SQL = """
+    ROUND(
+        (dl.quantity * dl.price_minor * (10000 - dl.discount_bps)) / 10000.0
+        * CASE
+            WHEN d.vat_enabled AND NOT d.vat_included AND dl.vat_rate > 0
+            THEN (100 + dl.vat_rate) / 100.0
+            ELSE 1.0
+          END
+        * d.currency_rate
+    )::bigint
+"""
+
+
 async def get_profitability_report(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
@@ -151,14 +164,15 @@ async def get_profitability_report(
     async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
         if group_by == "employee":
             await cur.execute(
-                """
+                f"""
                 SELECT
                     COALESCE(orig.owner_id, d.owner_id) AS group_id,
                     COALESCE(e.name, 'Unassigned') AS group_name,
                     COALESCE(SUM(
-                        CASE WHEN d.doc_type IN ('demand', 'retaildemand') THEN d.sum_minor
+                        CASE WHEN d.doc_type IN ('demand', 'retaildemand')
+                             THEN ({_LINE_NET_REV_SQL})
                              WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
-                             THEN -d.sum_minor
+                             THEN -({_LINE_NET_REV_SQL})
                              ELSE 0 END
                     ), 0) AS revenue,
                     COALESCE(SUM(
@@ -170,8 +184,13 @@ async def get_profitability_report(
                     ), 0) AS cogs
                 FROM documents AS d
                 JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
-                LEFT JOIN document_links AS lnk
-                  ON lnk.tenant_id = d.tenant_id AND lnk.child_doc_id = d.id
+                LEFT JOIN LATERAL (
+                    SELECT lnk.parent_doc_id
+                    FROM document_links AS lnk
+                    WHERE lnk.tenant_id = d.tenant_id AND lnk.child_doc_id = d.id
+                    ORDER BY lnk.parent_doc_id
+                    LIMIT 1
+                ) AS lnk ON TRUE
                 LEFT JOIN documents AS orig
                   ON orig.tenant_id = d.tenant_id AND orig.id = lnk.parent_doc_id
                 LEFT JOIN employees AS e
@@ -183,19 +202,20 @@ async def get_profitability_report(
                   AND d.moment >= %s
                   AND d.moment <= %s
                 GROUP BY COALESCE(orig.owner_id, d.owner_id), COALESCE(e.name, 'Unassigned')
-                """,
+                """,  # noqa: S608
                 (tenant_id, from_dt, to_dt),
             )
         elif group_by == "counterparty":
             await cur.execute(
-                """
+                f"""
                 SELECT
                     d.counterparty_id AS group_id,
                     COALESCE(c.name, 'Retail / Anonymous') AS group_name,
                     COALESCE(SUM(
-                        CASE WHEN d.doc_type IN ('demand', 'retaildemand') THEN d.sum_minor
+                        CASE WHEN d.doc_type IN ('demand', 'retaildemand')
+                             THEN ({_LINE_NET_REV_SQL})
                              WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
-                             THEN -d.sum_minor
+                             THEN -({_LINE_NET_REV_SQL})
                              ELSE 0 END
                     ), 0) AS revenue,
                     COALESCE(SUM(
@@ -216,20 +236,20 @@ async def get_profitability_report(
                   AND d.moment >= %s
                   AND d.moment <= %s
                 GROUP BY d.counterparty_id, COALESCE(c.name, 'Retail / Anonymous')
-                """,
+                """,  # noqa: S608
                 (tenant_id, from_dt, to_dt),
             )
         else:
             await cur.execute(
-                """
+                f"""
                 SELECT
                     dl.assortment_id AS group_id,
                     a.name AS group_name,
                     COALESCE(SUM(
                         CASE WHEN d.doc_type IN ('demand', 'retaildemand')
-                             THEN (dl.quantity * dl.price_minor)::bigint
+                             THEN ({_LINE_NET_REV_SQL})
                              WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
-                             THEN -(dl.quantity * dl.price_minor)::bigint
+                             THEN -({_LINE_NET_REV_SQL})
                              ELSE 0 END
                     ), 0) AS revenue,
                     COALESCE(SUM(
@@ -249,7 +269,7 @@ async def get_profitability_report(
                   AND d.moment >= %s
                   AND d.moment <= %s
                 GROUP BY dl.assortment_id, a.name
-                """,
+                """,  # noqa: S608
                 (tenant_id, from_dt, to_dt),
             )
         rows = await cur.fetchall()

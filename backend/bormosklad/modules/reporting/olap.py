@@ -34,15 +34,43 @@ async def build_olap_profit_mart(
             SELECT
                 date_trunc('month', d.moment) AS month_bucket,
                 dl.assortment_id,
-                SUM(dl.quantity) AS total_qty,
-                SUM((dl.quantity * dl.price_minor)::bigint) AS revenue_minor,
-                SUM(dl.computed_cost_minor) AS cogs_minor
+                SUM(
+                    CASE WHEN d.doc_type IN ('demand', 'retaildemand') THEN dl.quantity
+                         ELSE -dl.quantity END
+                ) AS total_qty,
+                COALESCE(SUM(
+                    CASE WHEN d.doc_type IN ('demand', 'retaildemand') THEN
+                        ROUND(
+                            (dl.quantity * dl.price_minor * (10000 - dl.discount_bps)) / 10000.0
+                            * CASE
+                                WHEN d.vat_enabled AND NOT d.vat_included AND dl.vat_rate > 0
+                                THEN (100 + dl.vat_rate) / 100.0
+                                ELSE 1.0
+                              END
+                            * d.currency_rate
+                        )::bigint
+                    ELSE
+                        -ROUND(
+                            (dl.quantity * dl.price_minor * (10000 - dl.discount_bps)) / 10000.0
+                            * CASE
+                                WHEN d.vat_enabled AND NOT d.vat_included AND dl.vat_rate > 0
+                                THEN (100 + dl.vat_rate) / 100.0
+                                ELSE 1.0
+                              END
+                            * d.currency_rate
+                        )::bigint
+                    END
+                ), 0) AS revenue_minor,
+                COALESCE(SUM(
+                    CASE WHEN d.doc_type IN ('demand', 'retaildemand') THEN dl.computed_cost_minor
+                         ELSE -dl.computed_cost_minor END
+                ), 0) AS cogs_minor
             FROM documents AS d
             JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
             WHERE d.tenant_id = %s
               AND d.applicable = TRUE
               AND d.deleted_at IS NULL
-              AND d.doc_type IN ('demand', 'retaildemand')
+              AND d.doc_type IN ('demand', 'retaildemand', 'salesreturn', 'retailsalesreturn')
               AND d.moment >= %s
               AND d.moment <= %s
             GROUP BY date_trunc('month', d.moment), dl.assortment_id

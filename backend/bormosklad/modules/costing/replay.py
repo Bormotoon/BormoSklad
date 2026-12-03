@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 import bormosklad_core
 from psycopg.rows import dict_row
@@ -14,15 +15,15 @@ from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.costing.checkpoints import find_clean_checkpoint_before
 
 if TYPE_CHECKING:
-    from uuid import UUID
-
     from psycopg import AsyncConnection
 
 _EPOCH_DATE = date(1970, 1, 1)
+_EPOCH_DT = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def _dt_to_micros(dt: datetime) -> int:
-    return int(dt.astimezone(UTC).timestamp() * 1_000_000)
+    delta = dt.astimezone(UTC) - _EPOCH_DT
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
 def _micros_to_dt(micros: int) -> datetime:
@@ -71,16 +72,8 @@ async def replay_sku_from_checkpoint(
             else None
         )
 
-        since_ts = (
-            datetime(
-                checkpoint.checkpoint_month.year,
-                checkpoint.checkpoint_month.month,
-                1,
-                tzinfo=UTC,
-            )
-            if checkpoint is not None
-            else datetime(1970, 1, 1, tzinfo=UTC)
-        )
+        cutoff_moment = checkpoint.cutoff_moment if checkpoint is not None else _EPOCH_DT
+        cutoff_seq_id = checkpoint.cutoff_seq_id if checkpoint is not None else 0
 
         await cur.execute(
             """
@@ -92,6 +85,7 @@ async def replay_sku_from_checkpoint(
                 sl.direction,
                 sl.qty_delta,
                 sl.inward_unit_cost_minor,
+                sl.lot_id,
                 lot.expiry_date
             FROM stock_ledger AS sl
             LEFT JOIN assortment AS lot
@@ -100,14 +94,113 @@ async def replay_sku_from_checkpoint(
               AND sl.warehouse_id = %s
               AND sl.assortment_id = %s
               AND sl.is_active = TRUE
-              AND sl.moment >= %s
+              AND (sl.moment, sl.seq_id) > (%s, %s)
             ORDER BY sl.moment ASC, sl.seq_id ASC
             """,
-            (tenant_id, warehouse_id, assortment_id, since_ts),
+            (tenant_id, warehouse_id, assortment_id, cutoff_moment, cutoff_seq_id),
         )
         ledger_rows = await cur.fetchall()
 
+    lot_by_seq: dict[int, UUID | None] = {}
+    init_qty_by_seq: dict[int, Decimal] = {}
+    if checkpoint is not None:
+        for layer in checkpoint.open_layers_state:
+            lseq = int(layer["layer_seq"])
+            raw_lot = layer.get("lot_id")
+            lot_by_seq[lseq] = UUID(str(raw_lot)) if raw_lot is not None else None
+            init_scaled = layer.get("initial_qty_scaled")
+            init_qty_by_seq[lseq] = scaled_int_to_qty(
+                int(init_scaled if init_scaled is not None else layer["remaining_qty_scaled"])
+            )
+
     if not ledger_rows:
+        await conn.execute(
+            """
+            DELETE FROM fifo_cost_layers
+            WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+            """,
+            (tenant_id, warehouse_id, assortment_id),
+        )
+        if checkpoint is not None and checkpoint.open_layers_state:
+            layer_ids = [uuid7() for _ in checkpoint.open_layers_state]
+            layer_seqs = [int(layer["layer_seq"]) for layer in checkpoint.open_layers_state]
+            layer_lots = [lot_by_seq.get(seq) for seq in layer_seqs]
+            layer_moments = [
+                _micros_to_dt(int(layer["receipt_ts_micros"]))
+                for layer in checkpoint.open_layers_state
+            ]
+            layer_init_qtys = [
+                init_qty_by_seq.get(seq, scaled_int_to_qty(int(layer["remaining_qty_scaled"])))
+                for seq, layer in zip(layer_seqs, checkpoint.open_layers_state, strict=True)
+            ]
+            layer_rem_qtys = [
+                scaled_int_to_qty(int(layer["remaining_qty_scaled"]))
+                for layer in checkpoint.open_layers_state
+            ]
+            layer_costs = [int(layer["unit_cost_minor"]) for layer in checkpoint.open_layers_state]
+            layer_expiries = [
+                (_EPOCH_DATE + timedelta(days=int(layer["expiry_date_days"])))
+                if layer.get("expiry_date_days") is not None
+                else None
+                for layer in checkpoint.open_layers_state
+            ]
+            await conn.execute(
+                """
+                INSERT INTO fifo_cost_layers (
+                    id, tenant_id, warehouse_id, assortment_id, lot_id, expiry_date,
+                    source_ledger_seq, receipt_moment, initial_qty, remaining_qty, unit_cost_minor
+                )
+                SELECT
+                    v.id, %s, %s, %s, v.lot_id, v.expiry_date,
+                    v.seq_id, v.moment, v.init_qty, v.rem_qty, v.unit_cost
+                FROM unnest(
+                    %s::uuid[], %s::uuid[], %s::date[], %s::bigint[], %s::timestamptz[],
+                    %s::numeric(18,6)[], %s::numeric(18,6)[], %s::bigint[]
+                ) AS v(id, lot_id, expiry_date, seq_id, moment, init_qty, rem_qty, unit_cost)
+                """,
+                (
+                    tenant_id,
+                    warehouse_id,
+                    assortment_id,
+                    layer_ids,
+                    layer_lots,
+                    layer_expiries,
+                    layer_seqs,
+                    layer_moments,
+                    layer_init_qtys,
+                    layer_rem_qtys,
+                    layer_costs,
+                ),
+            )
+        bal_qty = checkpoint.balance_qty if checkpoint is not None else Decimal("0")
+        bal_cost = checkpoint.balance_cost_minor if checkpoint is not None else MinorMoney(0)
+        last_mom = (
+            checkpoint.cutoff_moment
+            if checkpoint is not None and checkpoint.cutoff_seq_id > 0
+            else None
+        )
+        await conn.execute(
+            """
+            UPDATE stock_balances
+            SET
+                stock_qty = %s,
+                total_cost_minor = %s,
+                last_moment = %s,
+                recalc_from = NULL
+            WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+            """,
+            (bal_qty, bal_cost, last_mom, tenant_id, warehouse_id, assortment_id),
+        )
+        await conn.execute(
+            """
+            DELETE FROM monthly_cost_checkpoints
+            WHERE tenant_id = %s
+              AND warehouse_id = %s
+              AND assortment_id = %s
+              AND is_dirty = TRUE
+            """,
+            (tenant_id, warehouse_id, assortment_id),
+        )
         return 0
 
     initial_layers: list[bormosklad_core.CostLayerInput] = []
@@ -134,7 +227,9 @@ async def replay_sku_from_checkpoint(
     for r in ledger_rows:
         seq_id = int(r["seq_id"])
         line_ids_by_seq[seq_id] = r["doc_line_id"]
+        lot_by_seq[seq_id] = r["lot_id"]
         qty = Decimal(r["qty_delta"])
+        init_qty_by_seq[seq_id] = qty
         direction = int(r["direction"])
         net_qty_delta += qty if direction == 1 else -qty
         exp_date: date | None = r["expiry_date"]
@@ -203,8 +298,13 @@ async def replay_sku_from_checkpoint(
     if replay.remaining_layers:
         layer_ids = [uuid7() for _ in replay.remaining_layers]
         layer_seqs = [layer.layer_seq for layer in replay.remaining_layers]
+        layer_lots = [lot_by_seq.get(seq) for seq in layer_seqs]
         layer_moments = [
             _micros_to_dt(layer.receipt_ts_micros) for layer in replay.remaining_layers
+        ]
+        layer_init_qtys = [
+            init_qty_by_seq.get(layer.layer_seq, scaled_int_to_qty(layer.remaining_qty_scaled))
+            for layer in replay.remaining_layers
         ]
         layer_qtys = [
             scaled_int_to_qty(layer.remaining_qty_scaled) for layer in replay.remaining_layers
@@ -219,25 +319,27 @@ async def replay_sku_from_checkpoint(
         await conn.execute(
             """
             INSERT INTO fifo_cost_layers (
-                id, tenant_id, warehouse_id, assortment_id, expiry_date,
+                id, tenant_id, warehouse_id, assortment_id, lot_id, expiry_date,
                 source_ledger_seq, receipt_moment, initial_qty, remaining_qty, unit_cost_minor
             )
             SELECT
-                v.id, %s, %s, %s, v.expiry_date,
-                v.seq_id, v.moment, v.qty, v.qty, v.unit_cost
+                v.id, %s, %s, %s, v.lot_id, v.expiry_date,
+                v.seq_id, v.moment, v.init_qty, v.rem_qty, v.unit_cost
             FROM unnest(
-                %s::uuid[], %s::date[], %s::bigint[], %s::timestamptz[],
-                %s::numeric(18,6)[], %s::bigint[]
-            ) AS v(id, expiry_date, seq_id, moment, qty, unit_cost)
+                %s::uuid[], %s::uuid[], %s::date[], %s::bigint[], %s::timestamptz[],
+                %s::numeric(18,6)[], %s::numeric(18,6)[], %s::bigint[]
+            ) AS v(id, lot_id, expiry_date, seq_id, moment, init_qty, rem_qty, unit_cost)
             """,
             (
                 tenant_id,
                 warehouse_id,
                 assortment_id,
                 layer_ids,
+                layer_lots,
                 layer_expiries,
                 layer_seqs,
                 layer_moments,
+                layer_init_qtys,
                 layer_qtys,
                 layer_costs,
             ),
@@ -245,16 +347,18 @@ async def replay_sku_from_checkpoint(
 
     final_qty = (checkpoint.balance_qty if checkpoint is not None else Decimal("0")) + net_qty_delta
     final_cost = MinorMoney(replay.final_cost_minor)
+    last_moment = ledger_rows[-1]["moment"]
     await conn.execute(
         """
         UPDATE stock_balances
         SET
             stock_qty = %s,
             total_cost_minor = %s,
+            last_moment = %s,
             recalc_from = NULL
         WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
         """,
-        (final_qty, final_cost, tenant_id, warehouse_id, assortment_id),
+        (final_qty, final_cost, last_moment, tenant_id, warehouse_id, assortment_id),
     )
 
     # Clear dirty flags on checkpoints that have now been replayed past.

@@ -19,6 +19,14 @@ if TYPE_CHECKING:
     from bormosklad.modules.costing.schemas import MonthlyCheckpointRead
 
 
+_EPOCH_DT = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _dt_to_micros(dt: datetime) -> int:
+    delta = dt.astimezone(UTC) - _EPOCH_DT
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
 def month_start_utc(d: date) -> date:
     """Return the 1st of the month for `d`."""
     return date(d.year, d.month, 1)
@@ -66,7 +74,26 @@ async def generate_monthly_checkpoint(
 
         await cur.execute(
             """
-            SELECT source_ledger_seq, receipt_moment, remaining_qty, unit_cost_minor, expiry_date
+            SELECT moment, seq_id
+            FROM stock_ledger
+            WHERE tenant_id = %s
+              AND warehouse_id = %s
+              AND assortment_id = %s
+              AND is_active = TRUE
+            ORDER BY moment DESC, seq_id DESC
+            LIMIT 1
+            """,
+            (tenant_id, warehouse_id, assortment_id),
+        )
+        last_move = await cur.fetchone()
+        cutoff_moment = last_move["moment"] if last_move else _EPOCH_DT
+        cutoff_seq_id = int(last_move["seq_id"]) if last_move else 0
+
+        await cur.execute(
+            """
+            SELECT
+                source_ledger_seq, receipt_moment, initial_qty, remaining_qty,
+                unit_cost_minor, lot_id, expiry_date
             FROM fifo_cost_layers
             WHERE tenant_id = %s
               AND warehouse_id = %s
@@ -81,9 +108,11 @@ async def generate_monthly_checkpoint(
     open_layers_state: list[dict[str, Any]] = [
         {
             "layer_seq": int(r["source_ledger_seq"]),
-            "receipt_ts_micros": int(r["receipt_moment"].timestamp() * 1_000_000),
+            "receipt_ts_micros": _dt_to_micros(r["receipt_moment"]),
+            "initial_qty_scaled": qty_to_scaled_int(Decimal(r["initial_qty"])),
             "remaining_qty_scaled": qty_to_scaled_int(Decimal(r["remaining_qty"])),
             "unit_cost_minor": int(r["unit_cost_minor"]),
+            "lot_id": str(r["lot_id"]) if r["lot_id"] is not None else None,
             "expiry_date_days": (
                 (r["expiry_date"] - date(1970, 1, 1)).days if r["expiry_date"] is not None else None
             ),
@@ -100,5 +129,7 @@ async def generate_monthly_checkpoint(
         balance_qty=balance_qty,
         balance_cost_minor=balance_cost,
         open_layers_state=open_layers_state,
+        cutoff_moment=cutoff_moment,
+        cutoff_seq_id=cutoff_seq_id,
         is_dirty=False,
     )

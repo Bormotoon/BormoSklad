@@ -357,12 +357,17 @@ async def enforce_closed_period(
     if row is None or not row[0]:
         return
     periods: dict[str, str] = row[0]
-    cutoff_raw = periods.get(doc_type) or periods.get("*")
-    if cutoff_raw:
-        cutoff = datetime.fromisoformat(cutoff_raw)
-        if moment.astimezone(UTC) <= cutoff.astimezone(UTC):
+    candidates: list[datetime] = []
+    if periods.get(doc_type):
+        candidates.append(datetime.fromisoformat(periods[doc_type]).astimezone(UTC))
+    if periods.get("*"):
+        candidates.append(datetime.fromisoformat(periods["*"]).astimezone(UTC))
+    if candidates:
+        cutoff = max(candidates)
+        if moment.astimezone(UTC) <= cutoff:
             raise ClosedPeriodError(
-                f"Document {doc_type} at {moment.isoformat()} is in closed period (<= {cutoff_raw})"
+                f"Document {doc_type} at {moment.isoformat()} is in closed period "
+                f"(<= {cutoff.isoformat()})"
             )
 
 

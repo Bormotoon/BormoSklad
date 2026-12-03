@@ -47,3 +47,12 @@ CREATE POLICY tenant_isolation_active_remap_tokens ON active_remap_tokens
     FOR ALL TO bormosklad_app
     USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
     WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+-- ============================================================================
+-- P1-02: Exact checkpoint cutoff cursor (cutoff_moment, cutoff_seq_id)
+-- ============================================================================
+ALTER TABLE monthly_cost_checkpoints
+    ADD COLUMN IF NOT EXISTS cutoff_moment TIMESTAMPTZ NOT NULL DEFAULT '1970-01-01T00:00:00Z';
+
+ALTER TABLE monthly_cost_checkpoints
+    ADD COLUMN IF NOT EXISTS cutoff_seq_id BIGINT NOT NULL DEFAULT 0;

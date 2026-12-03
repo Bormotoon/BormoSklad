@@ -122,14 +122,42 @@ async def execute_mcp_tool(
             await cur.execute(
                 """
                 SELECT
-                    COALESCE(SUM(d.sum_minor), 0) AS revenue,
-                    COALESCE(SUM(dl.computed_cost_minor), 0) AS cogs
+                    COALESCE(SUM(
+                        CASE WHEN d.doc_type IN ('demand', 'retaildemand') THEN
+                            ROUND(
+                                (dl.quantity * dl.price_minor * (10000 - dl.discount_bps)) / 10000.0
+                                * CASE
+                                    WHEN d.vat_enabled AND NOT d.vat_included AND dl.vat_rate > 0
+                                    THEN (100 + dl.vat_rate) / 100.0
+                                    ELSE 1.0
+                                  END
+                                * d.currency_rate
+                            )::bigint
+                        WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn') THEN
+                            -ROUND(
+                                (dl.quantity * dl.price_minor * (10000 - dl.discount_bps)) / 10000.0
+                                * CASE
+                                    WHEN d.vat_enabled AND NOT d.vat_included AND dl.vat_rate > 0
+                                    THEN (100 + dl.vat_rate) / 100.0
+                                    ELSE 1.0
+                                  END
+                                * d.currency_rate
+                            )::bigint
+                        ELSE 0 END
+                    ), 0) AS revenue,
+                    COALESCE(SUM(
+                        CASE WHEN d.doc_type IN ('demand', 'retaildemand')
+                             THEN dl.computed_cost_minor
+                             WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
+                             THEN -dl.computed_cost_minor
+                             ELSE 0 END
+                    ), 0) AS cogs
                 FROM documents AS d
                 JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
                 WHERE d.tenant_id = %s
                   AND d.applicable = TRUE
                   AND d.deleted_at IS NULL
-                  AND d.doc_type IN ('demand', 'retaildemand')
+                  AND d.doc_type IN ('demand', 'retaildemand', 'salesreturn', 'retailsalesreturn')
                   AND d.moment >= %s
                 """,
                 (tenant_id, since),
