@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime  # noqa: TC003
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 from uuid import UUID  # noqa: TC003
 
 import httpx
@@ -96,8 +96,32 @@ async def build_olap_profit_mart(
 class ClickHouseTier3Exporter:
     """Optional Tier 3 ClickHouse HTTP JSONEachRow exporter."""
 
-    def __init__(self, endpoint_url: str = "http://clickhouse:8123") -> None:
+    def __init__(
+        self,
+        endpoint_url: str = "http://clickhouse:8123",
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
         self.endpoint_url = endpoint_url.rstrip("/")
+        self._client = client
+        self._owns_client = client is None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=10.0)
+            self._owns_client = True
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        await self.aclose()
 
     async def export_rows(self, table: str, rows: list[dict[str, Any]]) -> int:
         if not _CLICKHOUSE_TABLE_RE.match(table):
@@ -105,10 +129,10 @@ class ClickHouseTier3Exporter:
         if not rows:
             return 0
         body = b"\n".join(orjson.dumps(r) for r in rows)
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                f"{self.endpoint_url}/?query=INSERT+INTO+{table}+FORMAT+JSONEachRow",
-                content=body,
-            )
-            resp.raise_for_status()
+        client = self._get_client()
+        resp = await client.post(
+            f"{self.endpoint_url}/?query=INSERT+INTO+{table}+FORMAT+JSONEachRow",
+            content=body,
+        )
+        resp.raise_for_status()
         return len(rows)

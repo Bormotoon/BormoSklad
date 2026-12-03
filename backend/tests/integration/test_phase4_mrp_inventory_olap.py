@@ -197,6 +197,7 @@ async def test_phase4_mrp_inventory_scenarios_and_olap(
         assert mart[0]["profit_minor"] == 210_0000
     finally:
         async with admin_pool.connection() as conn, conn.transaction():
+            await conn.execute("DELETE FROM audit_events WHERE tenant_id = %s", (tenant.id,))
             await conn.execute(
                 "DELETE FROM automation_scenarios WHERE tenant_id = %s", (tenant.id,)
             )
@@ -211,4 +212,199 @@ async def test_phase4_mrp_inventory_scenarios_and_olap(
             await conn.execute("DELETE FROM assortment WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM warehouses WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
+
+
+@pytest.mark.integration
+async def test_f4_01_and_f4_02_metrics_mrp_execution_and_scenarios(
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+    app_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    """Verify F4-01 (/metrics under FORCE RLS) and F4-02 (MRP execution & scenarios)."""
+    from httpx import ASGITransport, AsyncClient
+
+    from bormosklad.api.app import create_app
+    from bormosklad.core.observability import metrics_registry
+    from bormosklad.modules.integrations.marketplaces.state_table import create_marketplace_channel
+    from bormosklad.modules.mrp.service import (
+        ProcessingMaterialItem,
+        ProcessingPlanCreate,
+        ProcessingProductItem,
+        add_processing_stage,
+        create_processing_plan,
+        create_production_task,
+    )
+    from bormosklad.services.posting import execute_production_task
+
+    tenant = await create_tenant(
+        admin_pool, TenantCreate(name="F4 Tenant", slug=f"f4-{uuid7().hex[:8]}")
+    )
+    try:
+        org = await create_organization(app_pool, tenant.id, OrganizationCreate(name="Org F4"))
+        wh_raw = await create_warehouse(app_pool, tenant.id, WarehouseCreate(name="WH Raw"))
+        wh_fin = await create_warehouse(app_pool, tenant.id, WarehouseCreate(name="WH Fin"))
+        raw = await create_assortment(
+            app_pool, tenant.id, AssortmentCreate(name="Raw Beans", kind="product")
+        )
+        fin = await create_assortment(
+            app_pool, tenant.id, AssortmentCreate(name="Roasted Pack", kind="product")
+        )
+
+        # F4-01: insert dirty stock_sync_state row and verify /metrics under bormosklad_app
+        ch = await create_marketplace_channel(
+            app_pool, tenant.id, provider="ozon", name="Ozon F4", warehouse_id=wh_fin.id
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            await conn.execute(
+                """
+                INSERT INTO stock_sync_state (
+                    tenant_id, channel_id, warehouse_id, assortment_id, external_sku, version
+                ) VALUES (%s, %s, %s, %s, %s, 2)
+                """,
+                (tenant.id, ch.id, wh_fin.id, fin.id, "FIN-1"),
+            )
+
+        metrics_registry.observe_repost_sku_ms(7)
+        app = create_app()
+        app.state.db_pool = app_pool
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r_metrics = await client.get("/metrics")
+            assert r_metrics.status_code == 200
+            assert "bormosklad_repost_sku_sum_ms" in r_metrics.text
+            lag_line = next(
+                ln
+                for ln in r_metrics.text.splitlines()
+                if ln.startswith("bormosklad_stock_sync_lag_count ")
+            )
+            assert int(lag_line.split()[1]) >= 1
+
+        # F4-02: execute_production_task full cycle
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="supply",
+                doc_number="SUP-RAW-F4",
+                moment=datetime.now(UTC) - timedelta(hours=2),
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh_raw.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=raw.id,
+                        quantity=Qty(Decimal("10")),
+                        price_minor=MinorMoney(100_0000),
+                    )
+                ],
+            ),
+        )
+        plan = await create_processing_plan(
+            app_pool,
+            tenant.id,
+            ProcessingPlanCreate(
+                name="Roast Plan",
+                materials=[
+                    ProcessingMaterialItem(assortment_id=raw.id, quantity=Qty(Decimal("2")))
+                ],
+                products=[ProcessingProductItem(assortment_id=fin.id, quantity=Qty(Decimal("1")))],
+                processing_overhead_minor=MinorMoney(50_0000),
+            ),
+        )
+        await add_processing_stage(
+            app_pool,
+            tenant.id,
+            plan_id=plan.id,
+            stage_order=1,
+            name="Roasting",
+            labor_cost_minor=MinorMoney(30_0000),
+        )
+        task = await create_production_task(
+            app_pool,
+            tenant.id,
+            plan_id=plan.id,
+            warehouse_id=wh_raw.id,
+            target_wh_id=wh_fin.id,
+            organization_id=org.id,
+            volume=Decimal("2"),
+        )
+        done_task = await execute_production_task(app_pool, tenant.id, task.id)
+        assert done_task.status == "DONE"
+
+        # Raw consumed: 4 units -> 6 remaining; Fin produced: 2 units, cost = 4*100 + 50 + 30 = 480
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            raw_bal = await (
+                await conn.execute(
+                    """
+                    SELECT stock_qty FROM stock_balances
+                    WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                    """,
+                    (tenant.id, wh_raw.id, raw.id),
+                )
+            ).fetchone()
+            assert raw_bal is not None
+            assert Decimal(raw_bal[0]) == Decimal("6")
+
+            fin_bal = await (
+                await conn.execute(
+                    """
+                    SELECT stock_qty, total_cost_minor FROM stock_balances
+                    WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                    """,
+                    (tenant.id, wh_fin.id, fin.id),
+                )
+            ).fetchone()
+            assert fin_bal is not None
+            assert Decimal(fin_bal[0]) == Decimal("2")
+            assert int(fin_bal[1]) == 480_0000
+
+        # F4-02: AND/OR scenario with real audit_events insert
+        await create_scenario(
+            app_pool,
+            tenant.id,
+            ScenarioCreate(
+                name="Compound Alert",
+                trigger_doc_type="demand",
+                trigger_event="POST",
+                condition_expr="sum_minor >= 100000 AND doc_type == demand OR urgent == true",
+                action_type="LOG_AUDIT",
+            ),
+        )
+        doc_id = uuid7()
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            trig = await run_matching_scenarios(
+                conn,
+                tenant_id=tenant.id,
+                doc_type="demand",
+                event="POST",
+                context={"doc_id": doc_id, "doc_type": "demand", "sum_minor": 200_000},
+            )
+            assert trig == ["Compound Alert:LOG_AUDIT"]
+            audit_row = await (
+                await conn.execute(
+                    "SELECT action FROM audit_events WHERE tenant_id = %s AND entity_id = %s",
+                    (tenant.id, doc_id),
+                )
+            ).fetchone()
+            assert audit_row is not None
+            assert audit_row[0] == "scenario:Compound Alert"
+    finally:
+        async with admin_pool.connection() as conn, conn.transaction():
+            for tbl in (
+                "audit_events",
+                "automation_scenarios",
+                "production_tasks",
+                "processing_stages",
+                "processing_plans",
+                "stock_sync_state",
+                "marketplace_channels",
+                "fifo_cost_layers",
+                "stock_ledger",
+                "stock_balances",
+                "document_lines",
+                "documents",
+                "assortment",
+                "organizations",
+                "warehouses",
+            ):
+                await conn.execute(f"DELETE FROM {tbl} WHERE tenant_id = %s", (tenant.id,))  # noqa: S608
             await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))

@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import operator
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
-from uuid import UUID  # noqa: TC003
+from uuid import UUID
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict
 
 from bormosklad.core.db import tenant_tx
+from bormosklad.core.outbox import enqueue_task
 from bormosklad.core.uuid7 import uuid7
 
 if TYPE_CHECKING:
@@ -51,8 +52,7 @@ class ScenarioRead(BaseModel):
     enabled: bool
 
 
-def evaluate_safe_condition(expr: str, context: dict[str, Any]) -> bool:
-    """Evaluate a safe `field op value` expression without `eval()`."""
+def _eval_atomic_condition(expr: str, context: dict[str, Any]) -> bool:
     expr = expr.strip()
     if not expr or expr.lower() == "true":
         return True
@@ -67,8 +67,24 @@ def evaluate_safe_condition(expr: str, context: dict[str, Any]) -> bool:
             if isinstance(actual, bool):
                 return bool(fn(actual, raw_expected.lower() == "true"))
             if isinstance(actual, int | Decimal):
-                return bool(fn(Decimal(str(actual)), Decimal(raw_expected)))
+                try:
+                    return bool(fn(Decimal(str(actual)), Decimal(raw_expected)))
+                except InvalidOperation:
+                    return False
             return bool(fn(str(actual), raw_expected))
+    return False
+
+
+def evaluate_safe_condition(expr: str, context: dict[str, Any]) -> bool:
+    """Evaluate a safe `field op value` expression with `AND`/`OR` without `eval()`."""
+    expr = expr.strip()
+    if not expr or expr.lower() == "true":
+        return True
+    or_parts = [p for p in expr.replace(" or ", " OR ").split(" OR ") if p.strip()]
+    for or_part in or_parts:
+        and_parts = [p for p in or_part.replace(" and ", " AND ").split(" AND ") if p.strip()]
+        if and_parts and all(_eval_atomic_condition(ap, context) for ap in and_parts):
+            return True
     return False
 
 
@@ -128,5 +144,31 @@ async def run_matching_scenarios(
     triggered: list[str] = []
     for r in rows:
         if evaluate_safe_condition(str(r["condition_expr"]), context):
-            triggered.append(f"{r['name']}:{r['action_type']}")
+            action_type = str(r["action_type"])
+            name = str(r["name"])
+            if action_type == "LOG_AUDIT":
+                raw_doc_id = context.get("doc_id")
+                entity_id = (
+                    raw_doc_id
+                    if isinstance(raw_doc_id, UUID)
+                    else UUID(str(raw_doc_id))
+                    if raw_doc_id
+                    else uuid7()
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO audit_events (
+                        id, tenant_id, actor_id, entity_type, entity_id, action
+                    ) VALUES (%s, %s, NULL, %s, %s, %s)
+                    """,
+                    (uuid7(), tenant_id, doc_type, entity_id, f"scenario:{name}"),
+                )
+            elif action_type == "ENQUEUE_WEBHOOK":
+                await enqueue_task(
+                    conn,
+                    queue_name="webhooks",
+                    task_name="integrations.deliver_webhook",
+                    args={"tenant_id": str(tenant_id), "scenario": name, "context": context},
+                )
+            triggered.append(f"{name}:{action_type}")
     return triggered

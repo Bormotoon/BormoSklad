@@ -87,3 +87,52 @@ async def test_observability_metrics_sanitization_and_openapi_portal() -> None:
         r_oa = await client.get("/api/v2/openapi.json")
         assert r_oa.status_code == 200
         assert "/api/v2/documents" in r_oa.json()["paths"]
+
+
+@pytest.mark.unit
+async def test_f4_02_migrator_fetch_and_http_client_cleanup() -> None:
+    """Verify F4-02: MoySkladMigrator fetch/dry-run and Gotenberg/ClickHouse aclose."""
+    import httpx
+
+    from bormosklad.cli.migrate_moysklad import MoySkladMigrator
+    from bormosklad.modules.printing.gotenberg import GotenbergOfficeAdapter
+    from bormosklad.modules.reporting.olap import ClickHouseTier3Exporter
+
+    def src_handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path.endswith("/entity/product")
+        return httpx.Response(200, json={"rows": [{"id": "p-1", "name": "Coffee"}]})
+
+    posted: list[bytes] = []
+
+    def dst_handler(req: httpx.Request) -> httpx.Response:
+        posted.append(req.read())
+        return httpx.Response(200, json=[{"id": "p-1"}])
+
+    migrator = MoySkladMigrator(
+        source_base_url="https://src.example.com/api/remap/1.2",
+        source_token="src-tok",
+        target_base_url="https://dst.example.com",
+        target_token="dst-tok",
+    )
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(src_handler)) as src_http,
+        httpx.AsyncClient(transport=httpx.MockTransport(dst_handler)) as dst_http,
+    ):
+        dry = await migrator.run_catalog_migration(
+            dry_run=True, source_client=src_http, target_client=dst_http
+        )
+        assert dry == {"fetched": 1, "migrated": 0}
+        assert posted == []
+
+        live = await migrator.run_catalog_migration(
+            dry_run=False, source_client=src_http, target_client=dst_http
+        )
+        assert live == {"fetched": 1, "migrated": 1}
+        assert len(posted) == 1
+
+    async with GotenbergOfficeAdapter() as gotenberg:
+        await gotenberg.aclose()
+
+    async with ClickHouseTier3Exporter() as ch:
+        assert await ch.export_rows("olap_mart", []) == 0
+        await ch.aclose()

@@ -171,3 +171,67 @@ async def create_production_task(
         row = await cur.fetchone()
     assert row is not None
     return ProductionTaskRead.model_validate(row)
+
+
+async def get_production_task_bundle_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    task_id: UUID,
+) -> tuple[ProductionTaskRead, ProcessingPlanRead, MinorMoney] | None:
+    """Lock production task `FOR UPDATE` and load its plan + total stage labor cost."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT * FROM production_tasks
+            WHERE tenant_id = %s AND id = %s
+            FOR UPDATE
+            """,
+            (tenant_id, task_id),
+        )
+        t_row = await cur.fetchone()
+        if t_row is None:
+            return None
+        task = ProductionTaskRead.model_validate(t_row)
+
+        await cur.execute(
+            """
+            SELECT * FROM processing_plans
+            WHERE tenant_id = %s AND id = %s
+            """,
+            (tenant_id, task.plan_id),
+        )
+        p_row = await cur.fetchone()
+        assert p_row is not None
+        plan = ProcessingPlanRead.model_validate(p_row)
+
+        await cur.execute(
+            """
+            SELECT COALESCE(SUM(labor_cost_minor), 0) AS labor_sum
+            FROM processing_stages
+            WHERE tenant_id = %s AND plan_id = %s
+            """,
+            (tenant_id, task.plan_id),
+        )
+        s_row = await cur.fetchone()
+        labor_sum = MinorMoney(int(s_row["labor_sum"])) if s_row is not None else MinorMoney(0)
+    return task, plan, labor_sum
+
+
+async def mark_production_task_done_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    task_id: UUID,
+) -> ProductionTaskRead:
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            UPDATE production_tasks
+            SET status = 'DONE'
+            WHERE tenant_id = %s AND id = %s
+            RETURNING *
+            """,
+            (tenant_id, task_id),
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    return ProductionTaskRead.model_validate(row)

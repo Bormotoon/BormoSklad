@@ -124,6 +124,61 @@ class MoySkladMigrator:
                 await http.aclose()
         return migrated
 
+    async def fetch_source_entities(
+        self,
+        entity_type: str,
+        *,
+        client: httpx.AsyncClient | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Fetch all entities of `entity_type` from source MoySklad with 429 retry."""
+        own_client = client is None
+        http = client or httpx.AsyncClient(timeout=30.0)
+        out: list[dict[str, Any]] = []
+        offset = 0
+        try:
+            while True:
+                resp: httpx.Response | None = None
+                for attempt in range(6):
+                    resp = await http.get(
+                        f"{self.source_base_url}/entity/{entity_type}",
+                        params={"limit": limit, "offset": offset},
+                        headers={"Authorization": f"Bearer {self.source_token}"},
+                    )
+                    if resp.status_code == 429:
+                        if attempt >= 5:
+                            resp.raise_for_status()
+                        retry_ms = int(resp.headers.get("X-Lognex-Retry-After", "1000"))
+                        await asyncio.sleep(max(0.05, retry_ms / 1000.0))
+                        continue
+                    resp.raise_for_status()
+                    break
+                assert resp is not None
+                data: dict[str, Any] = resp.json()
+                rows: list[dict[str, Any]] = data.get("rows", [])
+                out.extend(rows)
+                if len(rows) < limit:
+                    break
+                offset += limit
+        finally:
+            if own_client:
+                await http.aclose()
+        return out
+
+    async def run_catalog_migration(
+        self,
+        *,
+        dry_run: bool = False,
+        source_client: httpx.AsyncClient | None = None,
+        target_client: httpx.AsyncClient | None = None,
+    ) -> dict[str, int]:
+        """Fetch source products and migrate them to target BormoSklad (unless dry_run=True)."""
+        products = await self.fetch_source_entities("product", client=source_client)
+        if dry_run:
+            return {"fetched": len(products), "migrated": 0}
+        migrated = await self.migrate_products_batch(products, client=target_client)
+        return {"fetched": len(products), "migrated": migrated}
+
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -135,6 +190,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-url", default="http://localhost:8000")
     parser.add_argument("--target-token", default="")
     parser.add_argument("--bulk-size", type=int, default=500)
+    parser.add_argument("--dry-run", action="store_true", default=False)
     return parser
 
 
@@ -148,10 +204,17 @@ def main(argv: list[str] | None = None) -> int:
         target_token=str(args.target_token),
         bulk_size=int(args.bulk_size),
     )
-    print(
-        f"bormosklad-migrate configured: source={migrator.source_base_url} "
-        f"target={migrator.target_base_url} bulk_size={migrator.bulk_size}"
-    )
+    if migrator.source_token:
+        summary = asyncio.run(migrator.run_catalog_migration(dry_run=bool(args.dry_run)))
+        print(
+            f"bormosklad-migrate completed: fetched={summary['fetched']} "
+            f"migrated={summary['migrated']} dry_run={bool(args.dry_run)}"
+        )
+    else:
+        print(
+            f"bormosklad-migrate configured: source={migrator.source_base_url} "
+            f"target={migrator.target_base_url} bulk_size={migrator.bulk_size}"
+        )
     return 0
 
 
