@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import bormosklad_core
 import sqlalchemy as sa
@@ -78,7 +79,18 @@ ENTITY_ALLOWLISTS: dict[str, dict[str, sa.Column[Any]]] = {
 }
 
 
-def _coerce_value(col: sa.Column[Any], raw: str, entity_type: str, field: str) -> Any:
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _coerce_value(
+    col: sa.Column[Any],
+    raw: str,
+    entity_type: str,
+    field: str,
+    *,
+    tz_name: str = "UTC",
+) -> Any:
     col_type = col.type
     if isinstance(col_type, sa.Boolean):
         return raw.lower() == "true"
@@ -86,7 +98,9 @@ def _coerce_value(col: sa.Column[Any], raw: str, entity_type: str, field: str) -
         # Remap 1.2 format: YYYY-MM-DD HH:MM:SS or ISO-8601
         cleaned = raw.replace(" ", "T")
         dt = datetime.fromisoformat(cleaned)
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=ZoneInfo(tz_name)).astimezone(UTC)
+        return dt.astimezone(UTC)
     if isinstance(col_type, sa.BigInteger | sa.Integer):
         if entity_type == "document" and field == "sum":
             return int(Decimal(raw) * 100)  # kopeks -> MinorMoney
@@ -99,9 +113,67 @@ def _coerce_value(col: sa.Column[Any], raw: str, entity_type: str, field: str) -
     return raw
 
 
+def _compile_attr_predicate(
+    eai: Any,
+    attr_type: str,
+    op: str,
+    raw_value: str,
+    *,
+    tz_name: str = "UTC",
+) -> ColumnElement[bool]:
+    if attr_type in ("long", "double"):
+        col = eai.c.val_num
+        val: Any = Decimal(raw_value)
+    elif attr_type == "time":
+        col = eai.c.val_ts
+        dt = datetime.fromisoformat(raw_value.replace(" ", "T"))
+        val = (
+            dt.replace(tzinfo=ZoneInfo(tz_name)).astimezone(UTC)
+            if dt.tzinfo is None
+            else dt.astimezone(UTC)
+        )
+    elif attr_type == "boolean":
+        col = eai.c.val_bool
+        val = raw_value.lower() == "true"
+    elif attr_type == "customentity":
+        col = eai.c.val_ref_id
+        val = extract_uuid_from_href(raw_value) if raw_value.startswith("http") else UUID(raw_value)
+    else:
+        col = eai.c.val_text
+        val = raw_value
+
+    if op == "=":
+        return col.is_(None) if raw_value == "" else (col == val)
+    if op == "!=":
+        return col.is_not(None) if raw_value == "" else (col != val)
+    if op == "<":
+        return col < val
+    if op == ">":
+        return col > val
+    if op == "<=":
+        return col <= val
+    if op == ">=":
+        return col >= val
+    if op == "~" and attr_type == "string":
+        return col.ilike(f"%{_escape_like(raw_value)}%", escape="\\")
+    if op == "~=" and attr_type == "string":
+        return col.ilike(f"{_escape_like(raw_value)}%", escape="\\")
+    if op == "=~" and attr_type == "string":
+        return col.ilike(f"%{_escape_like(raw_value)}", escape="\\")
+    if op == "!~" and attr_type == "string":
+        return ~col.ilike(f"%{_escape_like(raw_value)}%", escape="\\")
+    raise BormoSkladError(
+        f"Unsupported attribute filter operator '{op}' for '{attr_type}'",
+        code=1031,
+    )
+
+
 def compile_remap_filter(
     entity_type: str,
     raw_filter: str | None,
+    *,
+    tz_name: str = "UTC",
+    attr_types: dict[UUID, str] | None = None,
 ) -> list[ColumnElement[bool]]:
     """Parse Remap 1.2 `filter=...` via Rust AST and compile to SQLAlchemy Core predicates."""
     if not raw_filter:
@@ -113,6 +185,7 @@ def compile_remap_filter(
 
     clauses = bormosklad_core.parse_remap_filter(raw_filter)
     predicates: list[ColumnElement[bool]] = []
+    eq_groups: dict[str, list[Any]] = {}
 
     for clause in clauses:
         if clause.field.startswith("attr."):
@@ -132,6 +205,14 @@ def compile_remap_filter(
                 sa.column("entity_id"),
                 sa.column("attribute_id"),
                 sa.column("val_text"),
+                sa.column("val_num"),
+                sa.column("val_ts"),
+                sa.column("val_bool"),
+                sa.column("val_ref_id"),
+            )
+            resolved_type = (attr_types or {}).get(attr_uuid, "string")
+            attr_pred = _compile_attr_predicate(
+                eai, resolved_type, clause.operator, clause.value, tz_name=tz_name
             )
             predicates.append(
                 sa.exists(
@@ -140,7 +221,7 @@ def compile_remap_filter(
                         eai.c.entity_type == entity_type,
                         eai.c.entity_id == tbl_id_col,
                         eai.c.attribute_id == attr_uuid,
-                        eai.c.val_text == clause.value,
+                        attr_pred,
                     )
                 )
             )
@@ -158,10 +239,14 @@ def compile_remap_filter(
             predicates.append(col.is_not(None) if want_deleted else col.is_(None))
             continue
 
-        val = _coerce_value(col, clause.value, entity_type, clause.field)
         op = clause.operator
+        if clause.value == "" and op in ("=", "!="):
+            predicates.append(col.is_(None) if op == "=" else col.is_not(None))
+            continue
+
+        val = _coerce_value(col, clause.value, entity_type, clause.field, tz_name=tz_name)
         if op == "=":
-            predicates.append(col == val)
+            eq_groups.setdefault(clause.field, []).append(val)
         elif op == "!=":
             predicates.append(col != val)
         elif op == "<":
@@ -173,15 +258,22 @@ def compile_remap_filter(
         elif op == ">=":
             predicates.append(col >= val)
         elif op == "~":
-            predicates.append(col.ilike(f"{val}%"))
+            predicates.append(col.ilike(f"%{_escape_like(str(val))}%", escape="\\"))
         elif op == "~=":
-            predicates.append(col.ilike(f"%{val}%"))
+            predicates.append(col.ilike(f"{_escape_like(str(val))}%", escape="\\"))
         elif op == "=~":
-            predicates.append(col.ilike(f"%{val}"))
+            predicates.append(col.ilike(f"%{_escape_like(str(val))}", escape="\\"))
         elif op == "!~":
-            predicates.append(~col.ilike(f"%{val}%"))
+            predicates.append(~col.ilike(f"%{_escape_like(str(val))}%", escape="\\"))
         else:
             raise BormoSkladError(f"Unsupported filter operator: {op}", code=1031)
+
+    for field, vals in eq_groups.items():
+        col = allowlist[field]
+        if len(vals) == 1:
+            predicates.append(col == vals[0])
+        else:
+            predicates.append(sa.or_(*(col == v for v in vals)))
 
     return predicates
 

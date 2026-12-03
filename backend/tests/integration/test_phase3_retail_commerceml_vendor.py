@@ -55,7 +55,14 @@ async def test_phase3_pos_fiscal_marking_commerceml_and_vendor(
 
     # 3. CommerceML 2.0 round-trip
     imp_xml, off_xml = export_commerceml_catalog(
-        [{"id": "sku-1", "name": "Tea", "article": "T-1", "buy_price_minor": 100_0000}]
+        [
+            {
+                "id": "sku-1",
+                "name": "Tea",
+                "article": "T-1",
+                "sale_prices": [{"value": 100_00}],
+            }
+        ]
     )
     parsed_items = parse_commerceml_catalog(imp_xml, off_xml)
     assert len(parsed_items) == 1

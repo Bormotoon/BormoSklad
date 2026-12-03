@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from pydantic import BaseModel
 
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import PermissionDeniedError
@@ -20,17 +22,23 @@ from bormosklad.modules.integrations.vendor_api import (
 vendor10_router = APIRouter(prefix="/api/vendor/1.0", tags=["vendor1.0"])
 
 
+class VendorStatusUpdate(BaseModel):
+    status: str
+
+
 @vendor10_router.put("/apps/{app_uid}", response_model=VendorAppRead)
+@vendor10_router.put("/apps/{app_uid}/{account_id}", response_model=VendorAppRead)
 async def vendor_install_or_activate(
     app_uid: str,
     payload: VendorAppInstallRequest,
     request: Request,
     authorization: Annotated[str, Header()],
+    account_id: UUID | None = None,
 ) -> VendorAppRead:
     pool = request.app.state.db_pool
     tok = authorization.removeprefix("Bearer ").strip()
     sub, tid = await verify_vendor_jwt_with_jti(pool, tok)
-    if sub != app_uid or tid != payload.tenant_id:
+    if sub != app_uid or tid != payload.tenant_id or (account_id is not None and account_id != tid):
         raise PermissionDeniedError("JWT subject/tenant mismatch")
 
     access_token = str(uuid7())
@@ -62,16 +70,39 @@ async def vendor_install_or_activate(
     return VendorAppRead.model_validate(row)
 
 
-@vendor10_router.delete("/apps/{app_uid}")
-async def vendor_deactivate_app(
+@vendor10_router.put("/apps/{app_uid}/{account_id}/status")
+async def vendor_update_app_status(
     app_uid: str,
+    account_id: UUID,
+    payload: VendorStatusUpdate,
     request: Request,
     authorization: Annotated[str, Header()],
 ) -> dict[str, str]:
     pool = request.app.state.db_pool
     tok = authorization.removeprefix("Bearer ").strip()
     sub, tid = await verify_vendor_jwt_with_jti(pool, tok)
-    if sub != app_uid:
+    if sub != app_uid or tid != account_id:
+        raise PermissionDeniedError("JWT subject/tenant mismatch")
+    async with tenant_tx(pool, tid) as conn:
+        await conn.execute(
+            "UPDATE vendor_apps SET status = %s WHERE tenant_id = %s AND app_uid = %s",
+            (payload.status, tid, app_uid),
+        )
+    return {"status": payload.status}
+
+
+@vendor10_router.delete("/apps/{app_uid}")
+@vendor10_router.delete("/apps/{app_uid}/{account_id}")
+async def vendor_deactivate_app(
+    app_uid: str,
+    request: Request,
+    authorization: Annotated[str, Header()],
+    account_id: UUID | None = None,
+) -> dict[str, str]:
+    pool = request.app.state.db_pool
+    tok = authorization.removeprefix("Bearer ").strip()
+    sub, tid = await verify_vendor_jwt_with_jti(pool, tok)
+    if sub != app_uid or (account_id is not None and account_id != tid):
         raise PermissionDeniedError("JWT subject mismatch")
     async with tenant_tx(pool, tid) as conn:
         await conn.execute(
@@ -95,7 +126,10 @@ async def vendor_resolve_context(
             """
             SELECT context_key, tenant_id, app_uid, entity_type, entity_id
             FROM vendor_context_keys
-            WHERE tenant_id = %s AND context_key = %s AND app_uid = %s
+            WHERE tenant_id = %s
+              AND context_key = %s
+              AND app_uid = %s
+              AND (expires_at IS NULL OR expires_at > NOW())
             """,
             (tid, context_key, sub),
         )

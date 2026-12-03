@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from bormosklad.api.auth import AuthContext
 from bormosklad.api.remap12.router import check_rate_limit, get_remap_auth
-from bormosklad.api.remap12.serializers import mask_cost_fields, minor_to_kopeks
+from bormosklad.api.remap12.serializers import (
+    mask_cost_fields,
+    minor_to_kopeks,
+    remap_json_response,
+)
 from bormosklad.modules.finance.service import list_counterparty_balances
 from bormosklad.modules.reporting.service import (
     get_profitability_report,
@@ -40,18 +44,18 @@ def _parse_range(moment_from: str | None, moment_to: str | None) -> tuple[dateti
 async def report_stock_all(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
-) -> dict[str, Any]:
-    check_rate_limit(auth)
+) -> Response:
+    rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     rows = await get_stock_report(pool, auth.tenant_id, can_view_cost=auth.can_view_cost)
     out = [
         {
             "assortmentId": str(r.assortment_id),
             "name": r.assortment_name,
-            "stock": str(r.stock_qty),
-            "reserve": str(r.reserve_qty),
-            "inTransit": str(r.intransit_qty),
-            "quantity": str(r.available_qty),
+            "stock": r.stock_qty,
+            "reserve": r.reserve_qty,
+            "inTransit": r.intransit_qty,
+            "quantity": r.available_qty,
             "stockDays": r.avg_age_days,
             **(
                 {"cost": minor_to_kopeks(r.total_cost_minor)}
@@ -61,7 +65,10 @@ async def report_stock_all(
         }
         for r in rows
     ]
-    return {"rows": mask_cost_fields(out, can_view_cost=auth.can_view_cost)}
+    return remap_json_response(
+        {"rows": mask_cost_fields(out, can_view_cost=auth.can_view_cost)},
+        headers=rl_headers,
+    )
 
 
 @reports_router.get("/stock/bystore")
@@ -69,8 +76,8 @@ async def report_stock_bystore(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
     store_id: Annotated[UUID | None, Query()] = None,
-) -> dict[str, Any]:
-    check_rate_limit(auth)
+) -> Response:
+    rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     rows = await get_stock_report(
         pool, auth.tenant_id, warehouse_id=store_id, can_view_cost=auth.can_view_cost
@@ -80,10 +87,10 @@ async def report_stock_bystore(
             "storeId": str(r.warehouse_id),
             "assortmentId": str(r.assortment_id),
             "name": r.assortment_name,
-            "stock": str(r.stock_qty),
-            "reserve": str(r.reserve_qty),
-            "inTransit": str(r.intransit_qty),
-            "quantity": str(r.available_qty),
+            "stock": r.stock_qty,
+            "reserve": r.reserve_qty,
+            "inTransit": r.intransit_qty,
+            "quantity": r.available_qty,
             "stockDays": r.avg_age_days,
             **(
                 {"cost": minor_to_kopeks(r.total_cost_minor)}
@@ -93,7 +100,10 @@ async def report_stock_bystore(
         }
         for r in rows
     ]
-    return {"rows": mask_cost_fields(out, can_view_cost=auth.can_view_cost)}
+    return remap_json_response(
+        {"rows": mask_cost_fields(out, can_view_cost=auth.can_view_cost)},
+        headers=rl_headers,
+    )
 
 
 @reports_router.get("/turnover/all")
@@ -102,8 +112,8 @@ async def report_turnover_all(
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
     moment_from: Annotated[str | None, Query(alias="momentFrom")] = None,
     moment_to: Annotated[str | None, Query(alias="momentTo")] = None,
-) -> dict[str, Any]:
-    check_rate_limit(auth)
+) -> Response:
+    rl_headers = check_rate_limit(auth)
     dt_from, dt_to = _parse_range(moment_from, moment_to)
     pool = request.app.state.db_pool
     rows = await get_turnover_report(
@@ -113,12 +123,12 @@ async def report_turnover_all(
         {
             "assortmentId": str(r.assortment_id),
             "name": r.assortment_name,
-            "incomeQuantity": str(r.inward_qty),
-            "outcomeQuantity": str(r.outward_qty),
+            "incomeQuantity": r.inward_qty,
+            "outcomeQuantity": r.outward_qty,
         }
         for r in rows
     ]
-    return {"rows": out}
+    return remap_json_response({"rows": out}, headers=rl_headers)
 
 
 @reports_router.get("/profit/{group_by}")
@@ -128,8 +138,8 @@ async def report_profit(
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
     moment_from: Annotated[str | None, Query(alias="momentFrom")] = None,
     moment_to: Annotated[str | None, Query(alias="momentTo")] = None,
-) -> dict[str, Any]:
-    check_rate_limit(auth)
+) -> Response:
+    rl_headers = check_rate_limit(auth)
     dt_from, dt_to = _parse_range(moment_from, moment_to)
     mode = (
         "employee"
@@ -164,23 +174,29 @@ async def report_profit(
         }
         for r in rows
     ]
-    return {"rows": mask_cost_fields(out, can_view_cost=auth.can_view_cost)}
+    return remap_json_response(
+        {"rows": mask_cost_fields(out, can_view_cost=auth.can_view_cost)},
+        headers=rl_headers,
+    )
 
 
 @reports_router.get("/counterparty")
 async def report_counterparty_settlements(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
-) -> dict[str, Any]:
-    check_rate_limit(auth)
+) -> Response:
+    rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     bals = await list_counterparty_balances(pool, auth.tenant_id)
-    return {
-        "rows": [
-            {
-                "counterpartyId": str(b.counterparty_id),
-                "balance": minor_to_kopeks(b.balance_minor),
-            }
-            for b in bals
-        ]
-    }
+    return remap_json_response(
+        {
+            "rows": [
+                {
+                    "counterpartyId": str(b.counterparty_id),
+                    "balance": minor_to_kopeks(b.balance_minor),
+                }
+                for b in bals
+            ]
+        },
+        headers=rl_headers,
+    )

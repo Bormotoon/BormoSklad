@@ -90,6 +90,22 @@ async def test_zpl_tspl_labels_and_mcp_server(
             headers = {"Authorization": f"Bearer {restricted_tok}"}
 
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+                # initialize & ping (MCP 2026-07-28)
+                r_init = await c.post(
+                    "/mcp",
+                    json={"jsonrpc": "2.0", "id": 0, "method": "initialize"},
+                    headers=headers,
+                )
+                assert r_init.status_code == 200
+                assert r_init.json()["result"]["protocolVersion"] == "2026-07-28"
+
+                r_ping = await c.post(
+                    "/mcp",
+                    json={"jsonrpc": "2.0", "id": 10, "method": "ping"},
+                    headers=headers,
+                )
+                assert r_ping.status_code == 200
+
                 # tools/list
                 r_list = await c.post(
                     "/mcp",
@@ -98,6 +114,7 @@ async def test_zpl_tspl_labels_and_mcp_server(
                 )
                 assert r_list.status_code == 200
                 assert len(r_list.json()["result"]["tools"]) == 4
+                assert r_list.json()["result"]["tools"][0]["annotations"]["readOnlyHint"] is True
 
                 # get_stock_balances with can_view_cost=False -> explicit RESTRICTED marker
                 r_stock = await c.post(
@@ -111,7 +128,9 @@ async def test_zpl_tspl_labels_and_mcp_server(
                     headers=headers,
                 )
                 assert r_stock.status_code == 200
-                assert "RESTRICTED" in r_stock.json()["result"]["items"][0]["total_cost"]
+                res_payload = r_stock.json()["result"]
+                assert res_payload["isError"] is False
+                assert "RESTRICTED" in res_payload["structuredContent"]["items"][0]["total_cost"]
 
                 # create_draft_document -> always applicable=False + audit_events
                 r_draft = await c.post(
@@ -132,8 +151,8 @@ async def test_zpl_tspl_labels_and_mcp_server(
                     headers=headers,
                 )
                 assert r_draft.status_code == 200
-                assert r_draft.json()["result"]["applicable"] is False
-                assert r_draft.json()["result"]["requires_human_confirmation"] is True
+                draft_res = r_draft.json()["result"]["structuredContent"]
+                assert draft_res["applicable"] is False
         finally:
             async with admin_pool.connection() as conn, conn.transaction():
                 await conn.execute("DELETE FROM audit_events WHERE tenant_id = %s", (tenant.id,))

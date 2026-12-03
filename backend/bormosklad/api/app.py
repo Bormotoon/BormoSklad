@@ -5,6 +5,8 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
+import bormosklad_core
+import orjson
 from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -74,11 +76,52 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(PermissionDeniedError)
     async def permission_denied_handler(
-        _request: Request, exc: PermissionDeniedError
+        request: Request, exc: PermissionDeniedError
     ) -> JSONResponse:
+        if request.url.path.startswith("/api/remap/1.2/"):
+            err_code = 1056 if exc.status_code == status.HTTP_401_UNAUTHORIZED else exc.code
+            return remap_error_response(exc.status_code, exc.message, code=err_code)
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.message, "code": exc.code},
+        )
+
+    @app.exception_handler(bormosklad_core.RemapFilterSyntaxError)
+    async def remap_filter_syntax_handler(
+        request: Request, exc: bormosklad_core.RemapFilterSyntaxError
+    ) -> JSONResponse:
+        if request.url.path.startswith("/api/remap/1.2/"):
+            return remap_error_response(
+                status.HTTP_400_BAD_REQUEST,
+                str(exc),
+                code=1020,
+                parameter="filter",
+            )
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": str(exc), "code": 1020},
+        )
+
+    @app.exception_handler(ValueError)
+    async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
+        if request.url.path.startswith("/api/remap/1.2/"):
+            return remap_error_response(status.HTTP_400_BAD_REQUEST, str(exc), code=1005)
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": str(exc), "code": 1005},
+        )
+
+    @app.exception_handler(orjson.JSONDecodeError)
+    async def json_decode_error_handler(
+        request: Request, _exc: orjson.JSONDecodeError
+    ) -> JSONResponse:
+        if request.url.path.startswith("/api/remap/1.2/"):
+            return remap_error_response(
+                status.HTTP_400_BAD_REQUEST, "Malformed JSON payload", code=1006
+            )
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": "Malformed JSON payload", "code": 1006},
         )
 
     @app.exception_handler(InsufficientStockError)
@@ -98,7 +141,9 @@ def create_app() -> FastAPI:
         )
 
     @app.exception_handler(BormoSkladError)
-    async def domain_error_handler(_request: Request, exc: BormoSkladError) -> JSONResponse:
+    async def domain_error_handler(request: Request, exc: BormoSkladError) -> JSONResponse:
+        if request.url.path.startswith("/api/remap/1.2/"):
+            return remap_error_response(status.HTTP_400_BAD_REQUEST, exc.message, code=exc.code)
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={"detail": exc.message, "code": exc.code},

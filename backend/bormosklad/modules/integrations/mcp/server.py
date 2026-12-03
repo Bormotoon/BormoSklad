@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from psycopg.rows import dict_row
+from pydantic import TypeAdapter
 
 from bormosklad.core.db import tenant_tx
+from bormosklad.core.errors import BormoSkladError
 from bormosklad.core.money import MinorMoney, minor_to_decimal
 from bormosklad.core.uuid7 import uuid7
 
@@ -17,11 +18,47 @@ if TYPE_CHECKING:
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
+_DOC_TYPE_ADAPTER: TypeAdapter[
+    Literal[
+        "customerorder",
+        "purchaseorder",
+        "supply",
+        "enter",
+        "salesreturn",
+        "demand",
+        "loss",
+        "purchasereturn",
+        "move",
+        "retaildemand",
+        "retailsalesreturn",
+        "processing",
+        "inventory",
+    ]
+] = TypeAdapter(
+    Literal[
+        "customerorder",
+        "purchaseorder",
+        "supply",
+        "enter",
+        "salesreturn",
+        "demand",
+        "loss",
+        "purchasereturn",
+        "move",
+        "retaildemand",
+        "retailsalesreturn",
+        "processing",
+        "inventory",
+    ]
+)
+
+MCP_PROTOCOL_VERSION = "2026-07-28"
+
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_stock_balances",
         "description": "Read-only current stock balances (masks cost when can_view_cost=False).",
-        "readOnly": True,
+        "annotations": {"readOnlyHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {"warehouse_id": {"type": "string"}},
@@ -30,7 +67,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_profitability_summary",
         "description": "Read-only profitability summary (respects can_view_cost).",
-        "readOnly": True,
+        "annotations": {"readOnlyHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {"days": {"type": "integer", "default": 30}},
@@ -39,7 +76,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "list_orders",
         "description": "Read-only list of customerorder / purchaseorder documents.",
-        "readOnly": True,
+        "annotations": {"readOnlyHint": True},
         "inputSchema": {
             "type": "object",
             "properties": {"doc_type": {"type": "string", "default": "customerorder"}},
@@ -48,7 +85,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "create_draft_document",
         "description": "Create an unposted draft document (applicable=False).",
-        "readOnly": False,
+        "annotations": {"readOnlyHint": False},
         "inputSchema": {
             "type": "object",
             "required": ["doc_type", "doc_number", "organization_id"],
@@ -201,7 +238,7 @@ async def execute_mcp_tool(
     if tool_name == "create_draft_document":
         doc_id = uuid7()
         now = datetime.now(UTC)
-        doc_type = str(arguments["doc_type"])
+        doc_type = _DOC_TYPE_ADAPTER.validate_python(str(arguments["doc_type"]))
         doc_number = str(arguments["doc_number"])
         org_id = UUID(str(arguments["organization_id"]))
         async with tenant_tx(pool, tenant_id) as conn:
@@ -231,5 +268,4 @@ async def execute_mcp_tool(
             "requires_human_confirmation": True,
         }
 
-    _ = Decimal("0")
-    raise ValueError(f"Unknown MCP tool: {tool_name}")
+    raise BormoSkladError(f"Unknown MCP tool: {tool_name}", code=4030)

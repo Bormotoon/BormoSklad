@@ -186,7 +186,7 @@ async def test_remap12_full_contract_flow(
                 headers=headers,
             )
             assert list_prod.status_code == 200
-            assert list_prod.json()["rows"][0]["stock"] == "7.000000"
+            assert list_prod.json()["rows"][0]["stock"] == 7
 
             # 6. Cost masking when can_view_cost=False
             restricted_token = issue_scoped_token(tenant_id=tenant.id, can_view_cost=False)
@@ -198,6 +198,53 @@ async def test_remap12_full_contract_flow(
             assert masked_r.status_code == 200
             masked_row = masked_r.json()["rows"][0]
             assert "cost" not in masked_row["positions"]["rows"][0]
+
+            # 7. P2-01 checks: GET /{id}, ~ vs ~=, OR-filter, expand=positions.assortment,
+            #    {"errors": [...]} format, and X-RateLimit-* headers on reports
+            dem_id = dem_r.json()["id"]
+            single_doc = await client.get(
+                f"/api/remap/1.2/entity/demand/{dem_id}",
+                params={"expand": "positions.assortment"},
+                headers=headers,
+            )
+            assert single_doc.status_code == 200
+            assert "name" in single_doc.json()["positions"]["rows"][0]["assortment"]
+
+            f_contains = await client.get(
+                "/api/remap/1.2/entity/product",
+                params={"filter": "name~Beans"},
+                headers=headers,
+            )
+            assert f_contains.status_code == 200
+            assert f_contains.json()["meta"]["size"] >= 1
+
+            f_starts = await client.get(
+                "/api/remap/1.2/entity/product",
+                params={"filter": "name~=Beans"},
+                headers=headers,
+            )
+            assert f_starts.status_code == 200
+            assert f_starts.json()["meta"]["size"] == 0
+
+            f_or = await client.get(
+                "/api/remap/1.2/entity/product",
+                params={"filter": "name=NonExistent;name=Coffee Beans"},
+                headers=headers,
+            )
+            assert f_or.status_code == 200
+            assert f_or.json()["meta"]["size"] == 1
+
+            bad_filter = await client.get(
+                "/api/remap/1.2/entity/product",
+                params={"filter": "invalid_syntax"},
+                headers=headers,
+            )
+            assert bad_filter.status_code == 400
+            assert "errors" in bad_filter.json()
+
+            rep_r = await client.get("/api/remap/1.2/report/stock/all", headers=headers)
+            assert rep_r.status_code == 200
+            assert "X-RateLimit-Remaining" in rep_r.headers
 
     async with admin_pool.connection() as conn, conn.transaction():
         await conn.execute("DELETE FROM fifo_cost_layers WHERE tenant_id = %s", (tenant_id,))

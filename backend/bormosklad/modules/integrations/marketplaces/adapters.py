@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
+import httpx
 from psycopg.rows import dict_row
+from pydantic import BaseModel, Field
 
 from bormosklad.core.db import tenant_tx
 from bormosklad.modules.integrations.marketplaces.state_table import (
@@ -22,6 +25,11 @@ if TYPE_CHECKING:
 
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
+
+
+class SyncBatchResult(BaseModel):
+    succeeded: list[DirtySyncItem] = Field(default_factory=list)
+    failed: list[tuple[DirtySyncItem, str]] = Field(default_factory=list)
 
 
 class TokenBucket:
@@ -51,7 +59,7 @@ class TokenBucket:
 class MarketplaceAdapter(Protocol):
     provider: str
 
-    async def push_stocks(self, items: Sequence[DirtySyncItem]) -> None: ...
+    async def push_stocks(self, items: Sequence[DirtySyncItem]) -> SyncBatchResult: ...
 
     async def fetch_stocks(self, external_skus: Sequence[str]) -> dict[str, int]: ...
 
@@ -64,13 +72,220 @@ class InMemoryStubAdapter:
         self.storefront: dict[str, int] = {}
         self.push_calls: int = 0
 
-    async def push_stocks(self, items: Sequence[DirtySyncItem]) -> None:
+    async def push_stocks(self, items: Sequence[DirtySyncItem]) -> SyncBatchResult:
         self.push_calls += 1
+        succeeded: list[DirtySyncItem] = []
         for item in items:
             self.storefront[item.external_sku] = item.target_qty
+            succeeded.append(item)
+        return SyncBatchResult(succeeded=succeeded, failed=[])
 
     async def fetch_stocks(self, external_skus: Sequence[str]) -> dict[str, int]:
         return {sku: self.storefront.get(sku, 0) for sku in external_skus}
+
+
+async def _request_with_retry_after(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json: Any,
+    max_retries: int = 2,
+) -> httpx.Response:
+    for attempt in range(max_retries + 1):
+        resp = await client.request(method, url, headers=headers, json=json)
+        if resp.status_code == 429 and attempt < max_retries:
+            retry_sec = int(resp.headers.get("Retry-After", "1"))
+            await asyncio.sleep(min(5.0, max(0.05, retry_sec)))
+            continue
+        return resp
+    raise RuntimeError("Exceeded max retries")
+
+
+class OzonHttpAdapter:
+    """Ozon Seller API adapter (`POST /v2/products/stocks`, max 100 items/request)."""
+
+    provider = "ozon"
+
+    def __init__(
+        self,
+        *,
+        client_id: str,
+        api_key: str,
+        base_url: str = "https://api-seller.ozon.ru",
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.client_id = client_id
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self._client = client
+
+    async def push_stocks(self, items: Sequence[DirtySyncItem]) -> SyncBatchResult:
+        succeeded: list[DirtySyncItem] = []
+        failed: list[tuple[DirtySyncItem, str]] = []
+        headers = {"Client-Id": self.client_id, "Api-Key": self.api_key}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=15.0)
+        try:
+            for i in range(0, len(items), 100):
+                chunk = items[i : i + 100]
+                payload = {
+                    "stocks": [
+                        {
+                            "offer_id": it.external_sku,
+                            "stock": it.target_qty,
+                            **(
+                                {"warehouse_id": int(it.external_warehouse_id)}
+                                if it.external_warehouse_id and it.external_warehouse_id.isdigit()
+                                else {}
+                            ),
+                        }
+                        for it in chunk
+                    ]
+                }
+                try:
+                    resp = await _request_with_retry_after(
+                        http,
+                        "POST",
+                        f"{self.base_url}/v2/products/stocks",
+                        headers=headers,
+                        json=payload,
+                    )
+                    if resp.status_code >= 400:
+                        err = f"Ozon HTTP {resp.status_code}"
+                        failed.extend((it, err) for it in chunk)
+                        continue
+                    data: dict[str, Any] = resp.json()
+                    res_by_offer = {str(r.get("offer_id", "")): r for r in data.get("result", [])}
+                    for it in chunk:
+                        entry = res_by_offer.get(it.external_sku)
+                        if entry and entry.get("errors"):
+                            failed.append((it, str(entry["errors"])))
+                        else:
+                            succeeded.append(it)
+                except httpx.HTTPError as exc:
+                    failed.extend((it, str(exc)) for it in chunk)
+        finally:
+            if own:
+                await http.aclose()
+        return SyncBatchResult(succeeded=succeeded, failed=failed)
+
+    async def fetch_stocks(self, external_skus: Sequence[str]) -> dict[str, int]:
+        return {sku: 0 for sku in external_skus}
+
+
+class WildberriesHttpAdapter:
+    """Wildberries Marketplace API adapter (`PUT /api/v3/stocks/{warehouseId}`, max 1000/req)."""
+
+    provider = "wildberries"
+
+    def __init__(
+        self,
+        *,
+        api_token: str,
+        warehouse_id: str,
+        base_url: str = "https://marketplace-api.wildberries.ru",
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.api_token = api_token
+        self.warehouse_id = warehouse_id
+        self.base_url = base_url.rstrip("/")
+        self._client = client
+
+    async def push_stocks(self, items: Sequence[DirtySyncItem]) -> SyncBatchResult:
+        succeeded: list[DirtySyncItem] = []
+        failed: list[tuple[DirtySyncItem, str]] = []
+        headers = {"Authorization": self.api_token}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=15.0)
+        try:
+            for i in range(0, len(items), 1000):
+                chunk = items[i : i + 1000]
+                wh_id = chunk[0].external_warehouse_id or self.warehouse_id
+                payload = {
+                    "stocks": [{"sku": it.external_sku, "amount": it.target_qty} for it in chunk]
+                }
+                try:
+                    resp = await _request_with_retry_after(
+                        http,
+                        "PUT",
+                        f"{self.base_url}/api/v3/stocks/{wh_id}",
+                        headers=headers,
+                        json=payload,
+                    )
+                    if resp.status_code >= 400:
+                        failed.extend((it, f"WB HTTP {resp.status_code}") for it in chunk)
+                    else:
+                        succeeded.extend(chunk)
+                except httpx.HTTPError as exc:
+                    failed.extend((it, str(exc)) for it in chunk)
+        finally:
+            if own:
+                await http.aclose()
+        return SyncBatchResult(succeeded=succeeded, failed=failed)
+
+    async def fetch_stocks(self, external_skus: Sequence[str]) -> dict[str, int]:
+        return {sku: 0 for sku in external_skus}
+
+
+class YandexMarketHttpAdapter:
+    """Yandex Market Partner API adapter (`PUT /campaigns/{campaignId}/offers/stocks`)."""
+
+    provider = "yandex_market"
+
+    def __init__(
+        self,
+        *,
+        oauth_token: str,
+        campaign_id: str,
+        base_url: str = "https://api.partner.market.yandex.ru",
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.oauth_token = oauth_token
+        self.campaign_id = campaign_id
+        self.base_url = base_url.rstrip("/")
+        self._client = client
+
+    async def push_stocks(self, items: Sequence[DirtySyncItem]) -> SyncBatchResult:
+        succeeded: list[DirtySyncItem] = []
+        failed: list[tuple[DirtySyncItem, str]] = []
+        headers = {"Authorization": f"Bearer {self.oauth_token}"}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=15.0)
+        try:
+            for i in range(0, len(items), 500):
+                chunk = items[i : i + 500]
+                payload = {
+                    "skus": [
+                        {
+                            "sku": it.external_sku,
+                            "items": [{"count": it.target_qty, "type": "FIT"}],
+                        }
+                        for it in chunk
+                    ]
+                }
+                try:
+                    resp = await _request_with_retry_after(
+                        http,
+                        "PUT",
+                        f"{self.base_url}/campaigns/{self.campaign_id}/offers/stocks",
+                        headers=headers,
+                        json=payload,
+                    )
+                    if resp.status_code >= 400:
+                        failed.extend((it, f"YM HTTP {resp.status_code}") for it in chunk)
+                    else:
+                        succeeded.extend(chunk)
+                except httpx.HTTPError as exc:
+                    failed.extend((it, str(exc)) for it in chunk)
+        finally:
+            if own:
+                await http.aclose()
+        return SyncBatchResult(succeeded=succeeded, failed=failed)
+
+    async def fetch_stocks(self, external_skus: Sequence[str]) -> dict[str, int]:
+        return {sku: 0 for sku in external_skus}
 
 
 async def sync_channel_batch(
@@ -81,21 +296,28 @@ async def sync_channel_batch(
     *,
     bucket: TokenBucket | None = None,
 ) -> int:
-    """Claim dirty rows and push to marketplace adapter inside `tenant_tx`."""
+    """Two-phase sync: Claim (tx1) -> HTTP push (no DB tx) -> Ack/Cooldown (tx2)."""
     if bucket is not None and not bucket.try_acquire():
         return 0
 
     async with tenant_tx(pool, tenant_id) as conn:
         items = await claim_dirty_sync_batch(conn, tenant_id, channel_id)
-        if not items:
-            return 0
-        try:
-            await adapter.push_stocks(items)
-            await mark_sync_success(conn, tenant_id, channel_id, items)
-            return len(items)
-        except Exception as exc:
+    if not items:
+        return 0
+
+    try:
+        result = await adapter.push_stocks(items)
+    except Exception as exc:
+        async with tenant_tx(pool, tenant_id) as conn:
             await mark_sync_cooldown(conn, tenant_id, channel_id, items, str(exc))
-            return 0
+        return 0
+
+    async with tenant_tx(pool, tenant_id) as conn:
+        if result.succeeded:
+            await mark_sync_success(conn, tenant_id, channel_id, result.succeeded)
+        for failed_item, err_msg in result.failed:
+            await mark_sync_cooldown(conn, tenant_id, channel_id, [failed_item], err_msg)
+    return len(result.succeeded)
 
 
 async def reconcile_channel(
@@ -104,7 +326,7 @@ async def reconcile_channel(
     channel_id: UUID,
     adapter: MarketplaceAdapter,
 ) -> int:
-    """Hourly reconciliation: compare storefront stock vs `target_qty`, bump `version` on drift."""
+    """Hourly reconciliation: Read (tx1) -> HTTP fetch (no DB tx) -> Bump (tx2)."""
     async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
@@ -115,25 +337,29 @@ async def reconcile_channel(
             (tenant_id, channel_id),
         )
         rows = await cur.fetchall()
-        if not rows:
-            return 0
+    if not rows:
+        return 0
 
-        remote = await adapter.fetch_stocks([str(r["external_sku"]) for r in rows])
-        mismatches = 0
-        for r in rows:
-            sku = str(r["external_sku"])
-            expected = int(r["target_qty"])
-            if remote.get(sku, -1) != expected:
-                mismatches += 1
-                await conn.execute(
-                    """
-                    UPDATE stock_sync_state
-                    SET version = version + 1, updated_at = NOW()
-                    WHERE tenant_id = %s
-                      AND channel_id = %s
-                      AND warehouse_id = %s
-                      AND assortment_id = %s
-                    """,
-                    (tenant_id, channel_id, r["warehouse_id"], r["assortment_id"]),
-                )
-        return mismatches
+    remote = await adapter.fetch_stocks([str(r["external_sku"]) for r in rows])
+    mismatched = [
+        (r["warehouse_id"], r["assortment_id"])
+        for r in rows
+        if remote.get(str(r["external_sku"]), -1) != int(r["target_qty"])
+    ]
+    if not mismatched:
+        return 0
+
+    async with tenant_tx(pool, tenant_id) as conn:
+        for wh_id, assort_id in mismatched:
+            await conn.execute(
+                """
+                UPDATE stock_sync_state
+                SET version = version + 1, updated_at = NOW()
+                WHERE tenant_id = %s
+                  AND channel_id = %s
+                  AND warehouse_id = %s
+                  AND assortment_id = %s
+                """,
+                (tenant_id, channel_id, wh_id, assort_id),
+            )
+    return len(mismatched)

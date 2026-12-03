@@ -56,3 +56,18 @@ ALTER TABLE monthly_cost_checkpoints
 
 ALTER TABLE monthly_cost_checkpoints
     ADD COLUMN IF NOT EXISTS cutoff_seq_id BIGINT NOT NULL DEFAULT 0;
+
+-- ============================================================================
+-- P2-03: External warehouse IDs for marketplace channels & sync state
+-- ============================================================================
+ALTER TABLE marketplace_channels
+    ADD COLUMN IF NOT EXISTS external_warehouse_id TEXT;
+
+ALTER TABLE stock_sync_state
+    ADD COLUMN IF NOT EXISTS external_warehouse_id TEXT;
+
+-- ============================================================================
+-- P2-04: TTL for vendor_context_keys
+-- ============================================================================
+ALTER TABLE vendor_context_keys
+    ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;

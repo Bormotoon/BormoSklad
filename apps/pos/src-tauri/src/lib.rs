@@ -59,20 +59,30 @@ pub fn validate_marking_permissive(
     }
 }
 
-/// Generates ESC/POS raw receipt bytes for thermal receipt printers.
+/// Generates ESC/POS raw receipt bytes for thermal receipt printers (with CP866).
 #[must_use]
 pub fn build_escpos_receipt(store_name: &str, doc_number: &str, total_minor: i64) -> Vec<u8> {
-    let whole = total_minor / 10_000;
-    let kopeks = (total_minor.abs() % 10_000) / 100;
+    let sign = if total_minor < 0 { "-" } else { "" };
+    let abs_minor = total_minor.unsigned_abs();
+    let whole = abs_minor / 10_000;
+    let kopeks = (abs_minor % 10_000) / 100;
     let mut buf = Vec::new();
-    // ESC @ (Initialize printer)
-    buf.extend_from_slice(&[0x1B, 0x40]);
+    // ESC @ (Initialize printer) + ESC t 17 (CP866 Cyrillic code page)
+    buf.extend_from_slice(&[0x1B, 0x40, 0x1B, 0x74, 0x11]);
     buf.extend_from_slice(format!("{store_name}\n").as_bytes());
     buf.extend_from_slice(format!("Receipt: {doc_number}\n").as_bytes());
-    buf.extend_from_slice(format!("TOTAL: {whole}.{kopeks:02} RUB\n\n\n").as_bytes());
+    buf.extend_from_slice(format!("TOTAL: {sign}{whole}.{kopeks:02} RUB\n\n\n").as_bytes());
     // GS V 0 (Full cut)
     buf.extend_from_slice(&[0x1D, 0x56, 0x00]);
     buf
+}
+
+/// Two-phase sync status for offline receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncStatus {
+    Pending,
+    Sending,
+    Synced,
 }
 
 /// In-memory / WAL-mirrored offline queue guaranteeing `sync_id` idempotency.
@@ -80,6 +90,7 @@ pub fn build_escpos_receipt(store_name: &str, doc_number: &str, total_minor: i64
 pub struct OfflineSyncQueue {
     catalog_by_barcode: BTreeMap<String, LocalCatalogItem>,
     receipts: Vec<OfflineReceipt>,
+    statuses: Vec<SyncStatus>,
     seen_sync_ids: HashSet<String>,
 }
 
@@ -98,25 +109,53 @@ impl OfflineSyncQueue {
         if !self.seen_sync_ids.insert(receipt.sync_id.clone()) {
             return false;
         }
+        let status = if receipt.synced {
+            SyncStatus::Synced
+        } else {
+            SyncStatus::Pending
+        };
         self.receipts.push(receipt);
+        self.statuses.push(status);
         true
     }
 
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.receipts.iter().filter(|r| !r.synced).count()
+        self.statuses
+            .iter()
+            .filter(|s| **s == SyncStatus::Pending)
+            .count()
     }
 
-    /// Simulates batch sync to `/api/posap/1.0/` and marks synced without duplicates.
-    pub fn drain_pending(&mut self) -> Vec<OfflineReceipt> {
+    /// Phase 1: claim all pending receipts by transitioning them to `Sending`.
+    pub fn claim_pending(&mut self) -> Vec<OfflineReceipt> {
         let mut out = Vec::new();
-        for r in &mut self.receipts {
-            if !r.synced {
-                r.synced = true;
+        for (r, st) in self.receipts.iter().zip(self.statuses.iter_mut()) {
+            if *st == SyncStatus::Pending {
+                *st = SyncStatus::Sending;
                 out.push(r.clone());
             }
         }
         out
+    }
+
+    /// Phase 2: acknowledge receipts as `Synced` only after HTTP 200.
+    pub fn ack_synced(&mut self, sync_ids: &[String]) {
+        let ack_set: HashSet<&str> = sync_ids.iter().map(String::as_str).collect();
+        for (r, st) in self.receipts.iter_mut().zip(self.statuses.iter_mut()) {
+            if *st == SyncStatus::Sending && ack_set.contains(r.sync_id.as_str()) {
+                *st = SyncStatus::Synced;
+                r.synced = true;
+            }
+        }
+    }
+
+    /// Convenience two-phase drain for callers that immediately ack.
+    pub fn drain_pending(&mut self) -> Vec<OfflineReceipt> {
+        let claimed = self.claim_pending();
+        let ids: Vec<String> = claimed.iter().map(|r| r.sync_id.clone()).collect();
+        self.ack_synced(&ids);
+        claimed
     }
 }
 
@@ -170,7 +209,11 @@ mod tests {
     #[test]
     fn escpos_receipt_generation() {
         let bytes = build_escpos_receipt("Store 1", "CHK-1", 250_0000);
-        assert!(bytes.starts_with(&[0x1B, 0x40]));
+        assert!(bytes.starts_with(&[0x1B, 0x40, 0x1B, 0x74, 0x11]));
         assert!(bytes.ends_with(&[0x1D, 0x56, 0x00]));
+
+        let neg_bytes = build_escpos_receipt("Store 1", "CHK-2", -5000);
+        let neg_text = String::from_utf8_lossy(&neg_bytes);
+        assert!(neg_text.contains("TOTAL: -0.50 RUB"));
     }
 }

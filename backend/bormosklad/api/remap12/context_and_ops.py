@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi.responses import JSONResponse
 
 from bormosklad.api.auth import AuthContext
 from bormosklad.api.remap12.router import check_rate_limit, get_remap_auth, remap_error_response
@@ -82,11 +83,14 @@ async def remap_restore_entity(
 async def remap_list_audit(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
-) -> dict[str, Any]:
-    check_rate_limit(auth)
+) -> JSONResponse:
+    rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     events = await list_audit_events(pool, auth.tenant_id)
-    return {"rows": [e.model_dump(mode="json") for e in events]}
+    return JSONResponse(
+        content={"rows": [e.model_dump(mode="json") for e in events]},
+        headers=rl_headers,
+    )
 
 
 @ops_router.get("/async/{task_id}")
@@ -94,48 +98,56 @@ async def remap_get_async_task(
     task_id: UUID,
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
-) -> Any:
-    check_rate_limit(auth)
+) -> Response:
+    rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     task = await get_async_task(pool, auth.tenant_id, task_id)
     if task is None:
-        return remap_error_response(status.HTTP_404_NOT_FOUND, "Async task not found", code=1021)
-    return task.model_dump(mode="json")
+        return remap_error_response(
+            status.HTTP_404_NOT_FOUND, "Async task not found", code=1021, headers=rl_headers
+        )
+    return JSONResponse(content=task.model_dump(mode="json"), headers=rl_headers)
 
 
 @ops_router.get("/context/employee")
 async def remap_context_employee(
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
-) -> dict[str, Any]:
-    check_rate_limit(auth)
-    return {
-        "id": str(auth.actor_id) if auth.actor_id else str(auth.tenant_id),
-        "tenantId": str(auth.tenant_id),
-        "canViewCost": auth.can_view_cost,
-        "scopes": list(auth.scopes),
-    }
+) -> JSONResponse:
+    rl_headers = check_rate_limit(auth)
+    return JSONResponse(
+        content={
+            "id": str(auth.actor_id) if auth.actor_id else str(auth.tenant_id),
+            "tenantId": str(auth.tenant_id),
+            "canViewCost": auth.can_view_cost,
+            "scopes": list(auth.scopes),
+        },
+        headers=rl_headers,
+    )
 
 
 @ops_router.get("/context/companysettings")
 async def remap_context_company_settings(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
-) -> dict[str, Any]:
-    check_rate_limit(auth)
+) -> JSONResponse:
+    rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     async with pool.connection() as conn, conn.transaction():
         tenant = await iam_repo.get_tenant_by_id(conn, auth.tenant_id)
     if tenant is None:
-        return {}
-    return {
-        "name": tenant.name,
-        "currency": tenant.base_currency,
-        "timezone": tenant.timezone,
-        "costingMethod": tenant.costing_method,
-        "stockPolicy": tenant.stock_policy,
-        "trashEnabled": tenant.trash_enabled,
-        "closedPeriods": tenant.closed_periods,
-    }
+        return JSONResponse(content={}, headers=rl_headers)
+    return JSONResponse(
+        content={
+            "name": tenant.name,
+            "currency": tenant.base_currency,
+            "timezone": tenant.timezone,
+            "costingMethod": tenant.costing_method,
+            "stockPolicy": tenant.stock_policy,
+            "trashEnabled": tenant.trash_enabled,
+            "closedPeriods": tenant.closed_periods,
+        },
+        headers=rl_headers,
+    )
 
 
 @ops_router.get("/entity/webhook")
@@ -143,11 +155,14 @@ async def remap_context_company_settings(
 async def remap_list_webhooks(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
-) -> dict[str, Any]:
-    check_rate_limit(auth)
+) -> JSONResponse:
+    rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     hooks = await list_webhooks(pool, auth.tenant_id)
-    return {"rows": [h.model_dump(mode="json") for h in hooks]}
+    return JSONResponse(
+        content={"rows": [h.model_dump(mode="json") for h in hooks]},
+        headers=rl_headers,
+    )
 
 
 @ops_router.post("/entity/webhook")
@@ -156,8 +171,8 @@ async def remap_create_webhook(
     payload: WebhookCreate,
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
-) -> dict[str, Any]:
-    check_rate_limit(auth)
+) -> JSONResponse:
+    rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     hook = await create_webhook(pool, auth.tenant_id, payload)
-    return hook.model_dump(mode="json")
+    return JSONResponse(content=hook.model_dump(mode="json"), headers=rl_headers)

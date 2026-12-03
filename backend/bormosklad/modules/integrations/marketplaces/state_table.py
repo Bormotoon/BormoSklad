@@ -28,6 +28,7 @@ class SyncChannelRead(BaseModel):
     name: str
     warehouse_id: UUID
     safety_buffer: int
+    external_warehouse_id: str | None = None
     enabled: bool
 
 
@@ -36,6 +37,7 @@ class DirtySyncItem(BaseModel):
     warehouse_id: UUID
     assortment_id: UUID
     external_sku: str
+    external_warehouse_id: str | None = None
     target_qty: int
     version: int
 
@@ -48,6 +50,7 @@ async def create_marketplace_channel(
     name: str,
     warehouse_id: UUID,
     safety_buffer: int = 0,
+    external_warehouse_id: str | None = None,
     credentials_json: dict[str, Any] | None = None,
 ) -> SyncChannelRead:
     cid = uuid7()
@@ -56,9 +59,10 @@ async def create_marketplace_channel(
             """
             INSERT INTO marketplace_channels (
                 id, tenant_id, provider, name, warehouse_id,
-                safety_buffer, credentials_json, enabled
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
-            RETURNING id, tenant_id, provider, name, warehouse_id, safety_buffer, enabled
+                safety_buffer, external_warehouse_id, credentials_json, enabled
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE)
+            RETURNING id, tenant_id, provider, name, warehouse_id,
+                      safety_buffer, external_warehouse_id, enabled
             """,
             (
                 cid,
@@ -67,6 +71,7 @@ async def create_marketplace_channel(
                 name,
                 warehouse_id,
                 safety_buffer,
+                external_warehouse_id,
                 Jsonb(credentials_json or {}),
             ),
         )
@@ -83,20 +88,31 @@ async def register_sku_sync_mapping(
     warehouse_id: UUID,
     assortment_id: UUID,
     external_sku: str,
+    external_warehouse_id: str | None = None,
 ) -> None:
     async with tenant_tx(pool, tenant_id) as conn:
         await conn.execute(
             """
             INSERT INTO stock_sync_state (
                 tenant_id, channel_id, warehouse_id, assortment_id,
-                external_sku, target_qty, version, synced_version
-            ) VALUES (%s, %s, %s, %s, %s, 0, 1, 0)
+                external_sku, external_warehouse_id, target_qty, version, synced_version
+            ) VALUES (%s, %s, %s, %s, %s, %s, 0, 1, 0)
             ON CONFLICT (tenant_id, channel_id, warehouse_id, assortment_id) DO UPDATE
             SET external_sku = EXCLUDED.external_sku,
+                external_warehouse_id = COALESCE(
+                    EXCLUDED.external_warehouse_id, stock_sync_state.external_warehouse_id
+                ),
                 version = stock_sync_state.version + 1,
                 updated_at = NOW()
             """,
-            (tenant_id, channel_id, warehouse_id, assortment_id, external_sku),
+            (
+                tenant_id,
+                channel_id,
+                warehouse_id,
+                assortment_id,
+                external_sku,
+                external_warehouse_id,
+            ),
         )
 
 
@@ -111,27 +127,38 @@ async def bump_sync_state_in_tx(
         return
     await conn.execute(
         """
+        WITH targets AS (
+            SELECT
+                s.channel_id,
+                s.warehouse_id,
+                s.assortment_id,
+                FLOOR(
+                    GREATEST(0, COALESCE(sb.available_qty, 0) - COALESCE(mc.safety_buffer, 0))
+                )::int AS new_qty
+            FROM stock_sync_state AS s
+            JOIN marketplace_channels AS mc
+              ON mc.tenant_id = s.tenant_id AND mc.id = s.channel_id
+            LEFT JOIN stock_balances AS sb
+              ON sb.tenant_id = s.tenant_id
+             AND sb.warehouse_id = s.warehouse_id
+             AND sb.assortment_id = s.assortment_id
+            WHERE s.tenant_id = %s
+              AND s.warehouse_id = %s
+              AND s.assortment_id = ANY(%s)
+              AND mc.enabled = TRUE
+        )
         UPDATE stock_sync_state AS s
         SET
-            target_qty = GREATEST(
-                0,
-                COALESCE(sb.available_qty, 0)::int - COALESCE(mc.safety_buffer, 0)
-            ),
+            target_qty = t.new_qty,
             version = s.version + 1,
             updated_at = NOW()
-        FROM marketplace_channels AS mc
-        LEFT JOIN stock_balances AS sb
-          ON sb.tenant_id = mc.tenant_id
-         AND sb.warehouse_id = mc.warehouse_id
-         AND sb.assortment_id = ANY(%s)
+        FROM targets AS t
         WHERE s.tenant_id = %s
-          AND s.channel_id = mc.id
-          AND s.warehouse_id = %s
-          AND s.assortment_id = ANY(%s)
-          AND mc.enabled = TRUE
-          AND (sb.assortment_id IS NULL OR sb.assortment_id = s.assortment_id)
+          AND s.channel_id = t.channel_id
+          AND s.warehouse_id = t.warehouse_id
+          AND s.assortment_id = t.assortment_id
         """,
-        (list(assortment_ids), tenant_id, warehouse_id, list(assortment_ids)),
+        (tenant_id, warehouse_id, list(assortment_ids), tenant_id),
     )
 
 
@@ -142,19 +169,41 @@ async def claim_dirty_sync_batch(
     *,
     limit: int = 100,
 ) -> list[DirtySyncItem]:
-    """Claim dirty rows with `FOR UPDATE SKIP LOCKED`."""
+    """Claim dirty rows with `FOR UPDATE SKIP LOCKED` and lease `next_attempt_at` (+60s)."""
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT channel_id, warehouse_id, assortment_id, external_sku, target_qty, version
-            FROM stock_sync_state
-            WHERE tenant_id = %s
-              AND channel_id = %s
-              AND dirty = TRUE
-              AND next_attempt_at <= NOW()
-            ORDER BY priority DESC, next_attempt_at ASC
-            LIMIT %s
-            FOR UPDATE SKIP LOCKED
+            WITH claimed AS (
+                SELECT s.tenant_id, s.channel_id, s.warehouse_id, s.assortment_id
+                FROM stock_sync_state AS s
+                WHERE s.tenant_id = %s
+                  AND s.channel_id = %s
+                  AND s.dirty = TRUE
+                  AND s.next_attempt_at <= NOW()
+                ORDER BY s.priority DESC, s.next_attempt_at ASC
+                LIMIT %s
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE stock_sync_state AS s
+            SET next_attempt_at = NOW() + INTERVAL '60 seconds',
+                updated_at = NOW()
+            FROM claimed AS c
+            LEFT JOIN marketplace_channels AS mc
+              ON mc.tenant_id = c.tenant_id AND mc.id = c.channel_id
+            WHERE s.tenant_id = c.tenant_id
+              AND s.channel_id = c.channel_id
+              AND s.warehouse_id = c.warehouse_id
+              AND s.assortment_id = c.assortment_id
+            RETURNING
+                s.channel_id,
+                s.warehouse_id,
+                s.assortment_id,
+                s.external_sku,
+                COALESCE(
+                    s.external_warehouse_id, mc.external_warehouse_id
+                ) AS external_warehouse_id,
+                s.target_qty,
+                s.version
             """,
             (tenant_id, channel_id, limit),
         )
@@ -173,6 +222,7 @@ async def mark_sync_success(
             """
             UPDATE stock_sync_state
             SET synced_version = GREATEST(synced_version, %s),
+                next_attempt_at = NOW(),
                 last_error = NULL,
                 updated_at = NOW()
             WHERE tenant_id = %s

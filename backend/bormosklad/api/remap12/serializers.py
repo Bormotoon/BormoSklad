@@ -8,6 +8,8 @@ from typing import Any, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import orjson
+from fastapi import Response, status
 from pydantic import BaseModel, Field
 
 from bormosklad.api.remap12.meta import build_meta, extract_uuid_from_href
@@ -106,10 +108,37 @@ class RemapOrganizationPayload(BaseModel):
     syncId: UUID | None = None
 
 
+def _orjson_decimal_default(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        text = format(obj, "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".") or "0"
+        return orjson.Fragment(text)
+    if isinstance(obj, UUID):
+        return str(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def remap_json_response(
+    content: Any,
+    *,
+    status_code: int = status.HTTP_200_OK,
+    headers: dict[str, str] | None = None,
+) -> Response:
+    """Serialize Remap 1.2 JSON preserving Decimal as exact JSON numbers (zero float)."""
+    body = orjson.dumps(content, default=_orjson_decimal_default)
+    return Response(
+        content=body,
+        status_code=status_code,
+        media_type="application/json",
+        headers=headers,
+    )
+
+
 class RemapPositionPayload(BaseModel):
     quantity: Decimal = Field(gt=Decimal("0"))
     price: int = 0
-    discount: int = 0
+    discount: Decimal = Decimal("0")
     vat: int = 0
     reserve: Decimal = Decimal("0")
     assortment: RemapRef
@@ -154,10 +183,10 @@ def serialize_assortment_remap(
     if can_view_cost:
         out["buyPrice"] = {"value": minor_to_kopeks(int(row.get("buy_price_minor", 0)))}
     if stock_row is not None:
-        out["stock"] = str(stock_row.get("stock_qty", 0))
-        out["reserve"] = str(stock_row.get("reserve_qty", 0))
-        out["inTransit"] = str(stock_row.get("intransit_qty", 0))
-        out["quantity"] = str(stock_row.get("available_qty", 0))
+        out["stock"] = Decimal(str(stock_row.get("stock_qty", 0)))
+        out["reserve"] = Decimal(str(stock_row.get("reserve_qty", 0)))
+        out["inTransit"] = Decimal(str(stock_row.get("intransit_qty", 0)))
+        out["quantity"] = Decimal(str(stock_row.get("available_qty", 0)))
     return out
 
 
@@ -254,11 +283,11 @@ def serialize_document_remap(
     for ln in lines:
         p: dict[str, Any] = {
             "id": str(ln["id"]),
-            "quantity": str(ln["quantity"]),
+            "quantity": Decimal(str(ln["quantity"])),
             "price": minor_to_kopeks(int(ln["price_minor"])),
-            "discount": int(ln.get("discount_bps", 0)) // 100,
+            "discount": Decimal(int(ln.get("discount_bps", 0))) / Decimal("100"),
             "vat": int(ln.get("vat_rate", 0)),
-            "reserve": str(ln.get("reserve_qty", 0)),
+            "reserve": Decimal(str(ln.get("reserve_qty", 0))),
             "assortment": {"meta": build_meta(base_url, "product", ln["assortment_id"])},
         }
         if can_view_cost:

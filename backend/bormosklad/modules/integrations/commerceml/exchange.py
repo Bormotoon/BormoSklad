@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import defusedxml.ElementTree as DefusedET
 from defusedxml.common import DefusedXmlException
@@ -29,13 +29,37 @@ class CommerceMLOrder(BaseModel):
     sum_minor: MinorMoney
 
 
-def _safe_parse_xml(xml_text: str) -> ET.Element:
+def _decode_xml_input(xml_input: str | bytes) -> str:
+    if isinstance(xml_input, bytes):
+        head = xml_input[:256].decode("ascii", errors="ignore").lower()
+        if "windows-1251" in head or "cp1251" in head:
+            text = xml_input.decode("windows-1251")
+            return text.replace("windows-1251", "utf-8").replace("WINDOWS-1251", "utf-8")
+        return xml_input.decode("utf-8")
+    return xml_input
+
+
+def _safe_parse_xml(xml_input: str | bytes) -> ET.Element:
+    xml_text = _decode_xml_input(xml_input)
     if len(xml_text.encode("utf-8", errors="replace")) > MAX_COMMERCEML_XML_BYTES:
         raise BormoSkladError("CommerceML XML payload exceeds maximum allowed size", code=4010)
     try:
         return DefusedET.fromstring(xml_text)
     except DefusedXmlException as exc:
         raise BormoSkladError(f"Unsafe XML payload rejected: {exc}", code=4010) from exc
+
+
+def _extract_sale_price_minor(it: dict[str, Any]) -> MinorMoney:
+    if it.get("sale_price_minor") is not None:
+        return MinorMoney(int(it["sale_price_minor"]))
+    raw_prices = it.get("sale_prices") or it.get("salePrices")
+    if isinstance(raw_prices, list) and raw_prices:
+        first = cast("list[Any]", raw_prices)[0]
+        if isinstance(first, dict):
+            first_d = cast("dict[str, Any]", first)
+            if first_d.get("value") is not None:
+                return MinorMoney(int(first_d["value"]) * 100)
+    return MinorMoney(0)
 
 
 def export_commerceml_catalog(items: list[dict[str, Any]]) -> tuple[str, str]:
@@ -46,6 +70,11 @@ def export_commerceml_catalog(items: list[dict[str, Any]]) -> tuple[str, str]:
 
     off_root = ET.Element("КоммерческаяИнформация", ВерсияСхемы="2.08")
     pkg = ET.SubElement(off_root, "ПакетПредложений")
+    price_types = ET.SubElement(pkg, "ТипыЦен")
+    pt = ET.SubElement(price_types, "ТипЦены")
+    ET.SubElement(pt, "Ид").text = "retail"
+    ET.SubElement(pt, "Наименование").text = "Розничная"
+    ET.SubElement(pt, "Валюта").text = "RUB"
     offers = ET.SubElement(pkg, "Предложения")
 
     for it in items:
@@ -55,15 +84,29 @@ def export_commerceml_catalog(items: list[dict[str, Any]]) -> tuple[str, str]:
         ET.SubElement(t, "Наименование").text = str(it["name"])
         if it.get("article"):
             ET.SubElement(t, "Артикул").text = str(it["article"])
+        raw_barcodes = it.get("barcodes")
+        if isinstance(raw_barcodes, list):
+            for bc in cast("list[Any]", raw_barcodes):
+                if isinstance(bc, dict):
+                    bc_d = cast("dict[str, Any]", bc)
+                    bc_val = str(bc_d.get("ean13") or bc_d.get("code128") or "")
+                else:
+                    bc_val = str(bc)
+                if bc_val:
+                    ET.SubElement(t, "Штрихкод").text = bc_val
+                    break
 
         off = ET.SubElement(offers, "Предложение")
         ET.SubElement(off, "Ид").text = eid
         ET.SubElement(off, "Наименование").text = str(it["name"])
+        ET.SubElement(off, "Количество").text = str(it.get("stock_qty", it.get("quantity", 0)))
         prices = ET.SubElement(off, "Цены")
         pr = ET.SubElement(prices, "Цена")
+        ET.SubElement(pr, "ИдТипаЦены").text = "retail"
         ET.SubElement(pr, "ЦенаЗаЕдиницу").text = str(
-            minor_to_decimal(MinorMoney(int(it.get("buy_price_minor", 0))))
+            minor_to_decimal(_extract_sale_price_minor(it))
         )
+        ET.SubElement(pr, "Валюта").text = str(it.get("currency", "RUB"))
 
     return (
         ET.tostring(imp_root, encoding="unicode"),
@@ -72,7 +115,7 @@ def export_commerceml_catalog(items: list[dict[str, Any]]) -> tuple[str, str]:
 
 
 def parse_commerceml_catalog(
-    import_xml: str, offers_xml: str | None = None
+    import_xml: str | bytes, offers_xml: str | bytes | None = None
 ) -> list[CommerceMLProduct]:
     """Parse CommerceML 2.0 `import.xml` (+ optional `offers.xml`)."""
     imp_root = _safe_parse_xml(import_xml)
@@ -112,7 +155,7 @@ def export_commerceml_orders(orders: list[CommerceMLOrder]) -> str:
     return ET.tostring(root, encoding="unicode")
 
 
-def parse_commerceml_orders(orders_xml: str) -> list[CommerceMLOrder]:
+def parse_commerceml_orders(orders_xml: str | bytes) -> list[CommerceMLOrder]:
     root = _safe_parse_xml(orders_xml)
     out: list[CommerceMLOrder] = []
     for doc in root.findall(".//Документ"):

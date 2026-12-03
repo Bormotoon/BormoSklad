@@ -16,6 +16,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from bormosklad.core.db import tenant_tx
+from bormosklad.core.errors import BormoSkladError
 from bormosklad.core.money import MinorMoney
 from bormosklad.core.uuid7 import uuid7
 
@@ -174,6 +175,22 @@ async def close_retail_shift(
     return RetailShiftRead.model_validate(row) if row is not None else None
 
 
+async def require_open_shift(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    shift_id: UUID,
+) -> None:
+    """Ensure retail_shift exists for tenant and has status == 'OPEN'."""
+    async with tenant_tx(pool, tenant_id) as conn:
+        cur = await conn.execute(
+            "SELECT status FROM retail_shifts WHERE tenant_id = %s AND id = %s",
+            (tenant_id, shift_id),
+        )
+        row = await cur.fetchone()
+    if row is None or str(row[0]) != "OPEN":
+        raise BormoSkladError("Retail shift does not exist or is not OPEN", code=3050)
+
+
 async def record_fiscal_receipt(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
@@ -195,6 +212,27 @@ async def record_fiscal_receipt(
         f"Total minor: {total_minor}\nFD: {fiscal_doc_number}\nFP: {sign}\n"
     )
     async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            "SELECT status FROM retail_shifts WHERE tenant_id = %s AND id = %s",
+            (tenant_id, retail_shift_id),
+        )
+        shift_row = await cur.fetchone()
+        if shift_row is None or str(shift_row["status"]) != "OPEN":
+            raise BormoSkladError("Retail shift does not exist or is not OPEN", code=3050)
+
+        if document_id is not None:
+            await cur.execute(
+                """
+                SELECT * FROM fiscal_receipts
+                WHERE tenant_id = %s AND document_id = %s
+                LIMIT 1
+                """,
+                (tenant_id, document_id),
+            )
+            existing = await cur.fetchone()
+            if existing is not None:
+                return FiscalReceiptRead.model_validate(existing)
+
         await cur.execute(
             """
             INSERT INTO fiscal_receipts (

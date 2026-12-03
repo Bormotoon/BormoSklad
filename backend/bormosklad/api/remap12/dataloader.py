@@ -12,10 +12,13 @@ from bormosklad.core.db import fetch_all_sa
 from bormosklad.core.errors import BormoSkladError
 from bormosklad.modules.catalog.tables import (
     assortment_table,
+    contracts_table,
     counterparties_table,
     organizations_table,
+    projects_table,
     warehouses_table,
 )
+from bormosklad.modules.docs.tables import document_states_table
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -59,28 +62,45 @@ async def batch_expand_entities(
     if not paths or not rows:
         return rows
 
-    top_fields = {p[0] for p in paths}
-
-    ids_by_field: dict[str, set[UUID]] = {f: set() for f in top_fields}
-    for row in rows:
-        for field in top_fields:
-            ref = row.get(field)
-            if isinstance(ref, dict):
-                ref_d = cast("dict[str, Any]", ref)
-                meta = ref_d.get("meta")
-                if isinstance(meta, dict):
-                    meta_d = cast("dict[str, Any]", meta)
-                    href = meta_d.get("href")
-                    if isinstance(href, str):
-                        ids_by_field[field].add(extract_uuid_from_href(href))
-
-    loaded: dict[str, dict[UUID, dict[str, Any]]] = {}
     field_table_map: dict[str, tuple[sa.Table, str]] = {
         "agent": (counterparties_table, "counterparty"),
         "organization": (organizations_table, "organization"),
         "store": (warehouses_table, "store"),
+        "targetStore": (warehouses_table, "store"),
         "assortment": (assortment_table, "product"),
+        "contract": (contracts_table, "contract"),
+        "project": (projects_table, "project"),
+        "state": (document_states_table, "state"),
     }
+
+    def _collect_refs(node: dict[str, Any], path: list[str], depth: int = 0) -> None:
+        if depth >= len(path):
+            return
+        seg = path[depth]
+        val = node.get(seg)
+        if seg == "positions" and isinstance(val, dict):
+            pos_rows = cast("dict[str, Any]", val).get("rows")
+            if isinstance(pos_rows, list):
+                for prow in cast("list[Any]", pos_rows):
+                    if isinstance(prow, dict):
+                        _collect_refs(cast("dict[str, Any]", prow), path, depth + 1)
+            return
+        if isinstance(val, dict):
+            val_d = cast("dict[str, Any]", val)
+            meta = val_d.get("meta")
+            if isinstance(meta, dict):
+                href = cast("dict[str, Any]", meta).get("href")
+                if isinstance(href, str) and seg in field_table_map:
+                    ids_by_field.setdefault(seg, set()).add(extract_uuid_from_href(href))
+            if depth + 1 < len(path):
+                _collect_refs(val_d, path, depth + 1)
+
+    ids_by_field: dict[str, set[UUID]] = {}
+    for row in rows:
+        for path in paths:
+            _collect_refs(row, path)
+
+    loaded: dict[str, dict[UUID, dict[str, Any]]] = {}
 
     for field, ids in ids_by_field.items():
         if not ids or field not in field_table_map:
@@ -102,30 +122,46 @@ async def batch_expand_entities(
         loaded[field] = {}
         for item in fetched:
             eid = item["id"]
+            actual_type = str(item.get("kind", "product")) if field == "assortment" else entity_type
             payload: dict[str, Any] = {
-                "meta": build_meta(base_url, entity_type, eid),
+                "meta": build_meta(base_url, actual_type, eid),
                 "id": str(eid),
                 "name": item.get("name"),
             }
             if "code" in item and item["code"] is not None:
                 payload["code"] = item["code"]
-            if entity_type == "product" and can_view_cost and "buy_price_minor" in item:
+            if field == "assortment" and can_view_cost and "buy_price_minor" in item:
                 payload["buyPrice"] = {"value": int(item["buy_price_minor"]) // 100}
             loaded[field][eid] = payload
 
-    for row in rows:
-        for field in top_fields:
-            ref = row.get(field)
-            if isinstance(ref, dict):
-                ref_d = cast("dict[str, Any]", ref)
-                meta = ref_d.get("meta")
-                if isinstance(meta, dict):
-                    meta_d = cast("dict[str, Any]", meta)
-                    href = meta_d.get("href")
-                    if isinstance(href, str):
-                        eid = extract_uuid_from_href(href)
-                        if eid in loaded.get(field, {}):
-                            row[field] = loaded[field][eid]
+    def _apply_refs(node: dict[str, Any], path: list[str], depth: int = 0) -> None:
+        if depth >= len(path):
+            return
+        seg = path[depth]
+        val = node.get(seg)
+        if seg == "positions" and isinstance(val, dict):
+            pos_rows = cast("dict[str, Any]", val).get("rows")
+            if isinstance(pos_rows, list):
+                for prow in cast("list[Any]", pos_rows):
+                    if isinstance(prow, dict):
+                        _apply_refs(cast("dict[str, Any]", prow), path, depth + 1)
+            return
+        if isinstance(val, dict):
+            val_d = cast("dict[str, Any]", val)
+            meta = val_d.get("meta")
+            if isinstance(meta, dict):
+                href = cast("dict[str, Any]", meta).get("href")
+                if isinstance(href, str):
+                    eid = extract_uuid_from_href(href)
+                    if eid in loaded.get(seg, {}):
+                        node[seg] = dict(loaded[seg][eid])
+            if depth + 1 < len(path):
+                sub = node.get(seg)
+                if isinstance(sub, dict):
+                    _apply_refs(cast("dict[str, Any]", sub), path, depth + 1)
 
-    _ = fetch_all_sa
+    for row in rows:
+        for path in paths:
+            _apply_refs(row, path)
+
     return rows

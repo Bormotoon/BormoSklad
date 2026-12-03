@@ -5,7 +5,8 @@ from __future__ import annotations
 import base64
 import re
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from decimal import Decimal
+from typing import Annotated, Any, cast
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -34,6 +35,7 @@ from bormosklad.api.remap12.serializers import (
     mask_cost_fields,
     parse_remap_dt,
     ref_to_uuid,
+    remap_json_response,
     serialize_assortment_remap,
     serialize_counterparty_remap,
     serialize_document_remap,
@@ -41,7 +43,7 @@ from bormosklad.api.remap12.serializers import (
     serialize_store_remap,
 )
 from bormosklad.core.config import get_settings
-from bormosklad.core.db import fetch_all_sa, tenant_tx
+from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
 from bormosklad.core.errors import AuthenticationError, BormoSkladError
 from bormosklad.core.money import Qty
 from bormosklad.modules.catalog.schemas import (
@@ -74,9 +76,10 @@ from bormosklad.modules.docs.schemas import (
     DocumentLineCreate,
     DocumentUpdate,
 )
-from bormosklad.modules.docs.tables import document_lines_table, documents_table
+from bormosklad.modules.docs.tables import documents_table
 from bormosklad.modules.iam import repository as iam_repo
 from bormosklad.modules.iam.rbac import authenticate_employee_by_login
+from bormosklad.modules.integrations.webhooks import enqueue_webhook_deliveries
 from bormosklad.modules.printing.service import render_document_pdf_bytes
 from bormosklad.services.posting import create_document, delete_document, update_document
 
@@ -94,6 +97,10 @@ DOC_TYPES: frozenset[str] = frozenset(
         "loss",
         "purchasereturn",
         "move",
+        "retaildemand",
+        "retailsalesreturn",
+        "processing",
+        "inventory",
     }
 )
 
@@ -233,6 +240,26 @@ async def _get_tenant_tz(pool: Any, tenant_id: UUID) -> str:
         return t.timezone if t is not None else "Europe/Moscow"
 
 
+async def _load_attr_types(
+    conn: Any,
+    tenant_id: UUID,
+    entity_type: str,
+    filter_expr: str | None,
+) -> dict[UUID, str]:
+    if not filter_expr or "attr." not in filter_expr:
+        return {}
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT id, attr_type
+            FROM attribute_definitions
+            WHERE tenant_id = %s AND entity_type = %s
+            """,
+            (tenant_id, entity_type),
+        )
+        return {row["id"]: str(row["attr_type"]) for row in await cur.fetchall()}
+
+
 @remap12_router.get("/entity/{entity_type}")
 async def remap_list_entities(
     entity_type: str,
@@ -261,7 +288,10 @@ async def remap_list_entities(
                 if entity_type in ("product", "variant", "bundle", "service")
                 else "assortment"
             )
-            preds = compile_remap_filter(filter_target, filter_expr)
+            attr_types = await _load_attr_types(conn, auth.tenant_id, filter_target, filter_expr)
+            preds = compile_remap_filter(
+                filter_target, filter_expr, tz_name=tz_name, attr_types=attr_types
+            )
             stmt = sa.select(assortment_table).where(
                 assortment_table.c.tenant_id == auth.tenant_id,
                 *preds,
@@ -271,9 +301,11 @@ async def remap_list_entities(
             if search:
                 stmt = stmt.where(assortment_table.c.name.ilike(f"%{search}%"))
             orders = compile_remap_order("product", order, assortment_table.c.id)
-            all_rows = await fetch_all_sa(conn, stmt.order_by(*orders))
-            total_size = len(all_rows)
-            page = all_rows[offset : offset + limit]
+            count_row = await fetch_one_sa(
+                conn, sa.select(sa.func.count().label("cnt")).select_from(stmt.subquery())
+            )
+            total_size = int(count_row["cnt"]) if count_row else 0
+            page = await fetch_all_sa(conn, stmt.order_by(*orders).limit(limit).offset(offset))
 
             stock_by_item: dict[UUID, dict[str, Any]] = {}
             if fields == "stock" and page:
@@ -306,7 +338,10 @@ async def remap_list_entities(
             ]
 
         elif entity_type == "counterparty":
-            preds = compile_remap_filter("counterparty", filter_expr)
+            attr_types = await _load_attr_types(conn, auth.tenant_id, "counterparty", filter_expr)
+            preds = compile_remap_filter(
+                "counterparty", filter_expr, tz_name=tz_name, attr_types=attr_types
+            )
             stmt = sa.select(counterparties_table).where(
                 counterparties_table.c.tenant_id == auth.tenant_id,
                 *preds,
@@ -314,65 +349,71 @@ async def remap_list_entities(
             if search:
                 stmt = stmt.where(counterparties_table.c.name.ilike(f"%{search}%"))
             orders = compile_remap_order("counterparty", order, counterparties_table.c.id)
-            all_rows = await fetch_all_sa(conn, stmt.order_by(*orders))
-            total_size = len(all_rows)
+            count_row = await fetch_one_sa(
+                conn, sa.select(sa.func.count().label("cnt")).select_from(stmt.subquery())
+            )
+            total_size = int(count_row["cnt"]) if count_row else 0
+            page = await fetch_all_sa(conn, stmt.order_by(*orders).limit(limit).offset(offset))
             rows_out = [
-                serialize_counterparty_remap(r, base_url=base_url, tz_name=tz_name)
-                for r in all_rows[offset : offset + limit]
+                serialize_counterparty_remap(r, base_url=base_url, tz_name=tz_name) for r in page
             ]
 
         elif entity_type == "organization":
-            preds = compile_remap_filter("organization", filter_expr)
+            preds = compile_remap_filter("organization", filter_expr, tz_name=tz_name)
             stmt = sa.select(organizations_table).where(
                 organizations_table.c.tenant_id == auth.tenant_id,
                 *preds,
             )
-            all_rows = await fetch_all_sa(conn, stmt.order_by(organizations_table.c.id))
-            total_size = len(all_rows)
+            count_row = await fetch_one_sa(
+                conn, sa.select(sa.func.count().label("cnt")).select_from(stmt.subquery())
+            )
+            total_size = int(count_row["cnt"]) if count_row else 0
+            page = await fetch_all_sa(
+                conn, stmt.order_by(organizations_table.c.id).limit(limit).offset(offset)
+            )
             rows_out = [
-                serialize_organization_remap(r, base_url=base_url, tz_name=tz_name)
-                for r in all_rows[offset : offset + limit]
+                serialize_organization_remap(r, base_url=base_url, tz_name=tz_name) for r in page
             ]
 
         elif entity_type == "store":
-            preds = compile_remap_filter("store", filter_expr)
+            preds = compile_remap_filter("store", filter_expr, tz_name=tz_name)
             stmt = sa.select(warehouses_table).where(
                 warehouses_table.c.tenant_id == auth.tenant_id,
                 *preds,
             )
-            all_rows = await fetch_all_sa(conn, stmt.order_by(warehouses_table.c.id))
-            total_size = len(all_rows)
-            rows_out = [
-                serialize_store_remap(r, base_url=base_url)
-                for r in all_rows[offset : offset + limit]
-            ]
+            count_row = await fetch_one_sa(
+                conn, sa.select(sa.func.count().label("cnt")).select_from(stmt.subquery())
+            )
+            total_size = int(count_row["cnt"]) if count_row else 0
+            page = await fetch_all_sa(
+                conn, stmt.order_by(warehouses_table.c.id).limit(limit).offset(offset)
+            )
+            rows_out = [serialize_store_remap(r, base_url=base_url) for r in page]
 
         elif entity_type in DOC_TYPES:
-            preds = compile_remap_filter("document", filter_expr)
+            attr_types = await _load_attr_types(conn, auth.tenant_id, "document", filter_expr)
+            preds = compile_remap_filter(
+                "document", filter_expr, tz_name=tz_name, attr_types=attr_types
+            )
+            has_is_deleted_filter = bool(filter_expr and "isDeleted" in filter_expr)
             stmt = sa.select(documents_table).where(
                 documents_table.c.tenant_id == auth.tenant_id,
                 documents_table.c.doc_type == entity_type,
-                documents_table.c.deleted_at.is_(None),
                 *preds,
             )
+            if not has_is_deleted_filter:
+                stmt = stmt.where(documents_table.c.deleted_at.is_(None))
             if search:
                 stmt = stmt.where(documents_table.c.doc_number.ilike(f"%{search}%"))
             orders = compile_remap_order("document", order, documents_table.c.moment)
-            all_rows = await fetch_all_sa(conn, stmt.order_by(*orders))
-            total_size = len(all_rows)
-            page = all_rows[offset : offset + limit]
+            count_row = await fetch_one_sa(
+                conn, sa.select(sa.func.count().label("cnt")).select_from(stmt.subquery())
+            )
+            total_size = int(count_row["cnt"]) if count_row else 0
+            page = await fetch_all_sa(conn, stmt.order_by(*orders).limit(limit).offset(offset))
             doc_ids = [r["id"] for r in page]
             lines_by_doc: dict[UUID, list[dict[str, Any]]] = {did: [] for did in doc_ids}
             if doc_ids:
-                ln_stmt = (
-                    sa.select(document_lines_table)
-                    .where(
-                        document_lines_table.c.tenant_id == auth.tenant_id,
-                        document_lines_table.c.document_id.in_(doc_ids),
-                    )
-                    .order_by(document_lines_table.c.line_no)
-                )
-                _ = ln_stmt
                 async with conn.cursor(row_factory=dict_row) as cur:
                     await cur.execute(
                         """
@@ -421,7 +462,218 @@ async def remap_list_entities(
         ),
         "rows": rows_out,
     }
-    return JSONResponse(status_code=status.HTTP_200_OK, content=body, headers=rl_headers)
+    return remap_json_response(body, headers=rl_headers)
+
+
+@remap12_router.get("/entity/{entity_type}/metadata")
+async def remap_entity_metadata(
+    entity_type: str,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> Response:
+    rl_headers = check_rate_limit(auth)
+    base_url = get_settings().base_url
+    pool = request.app.state.db_pool
+    async with tenant_tx(pool, auth.tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT id, name, attr_type, required
+            FROM attribute_definitions
+            WHERE tenant_id = %s AND entity_type = %s
+            ORDER BY name
+            """,
+            (auth.tenant_id, entity_type),
+        )
+        attrs = await cur.fetchall()
+    return remap_json_response(
+        {
+            "meta": {
+                "href": f"{base_url.rstrip('/')}/api/remap/1.2/entity/{entity_type}/metadata",
+                "mediaType": "application/json",
+            },
+            "attributes": [
+                {
+                    "id": str(a["id"]),
+                    "name": a["name"],
+                    "type": a["attr_type"],
+                    "required": bool(a["required"]),
+                }
+                for a in attrs
+            ],
+        },
+        headers=rl_headers,
+    )
+
+
+@remap12_router.get("/entity/{entity_type}/{entity_id}")
+async def remap_get_entity(
+    entity_type: str,
+    entity_id: UUID,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    expand: Annotated[str | None, Query()] = None,
+) -> Response:
+    rl_headers = check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    base_url = get_settings().base_url
+    tz_name = await _get_tenant_tz(pool, auth.tenant_id)
+
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        row_out: dict[str, Any] | None = None
+        if entity_type in ("product", "assortment", "variant", "bundle", "service"):
+            stmt = sa.select(assortment_table).where(
+                assortment_table.c.tenant_id == auth.tenant_id,
+                assortment_table.c.id == entity_id,
+            )
+            row = await fetch_one_sa(conn, stmt)
+            if row is not None:
+                row_out = serialize_assortment_remap(
+                    row, base_url=base_url, tz_name=tz_name, can_view_cost=auth.can_view_cost
+                )
+        elif entity_type == "counterparty":
+            stmt = sa.select(counterparties_table).where(
+                counterparties_table.c.tenant_id == auth.tenant_id,
+                counterparties_table.c.id == entity_id,
+            )
+            row = await fetch_one_sa(conn, stmt)
+            if row is not None:
+                row_out = serialize_counterparty_remap(row, base_url=base_url, tz_name=tz_name)
+        elif entity_type == "organization":
+            stmt = sa.select(organizations_table).where(
+                organizations_table.c.tenant_id == auth.tenant_id,
+                organizations_table.c.id == entity_id,
+            )
+            row = await fetch_one_sa(conn, stmt)
+            if row is not None:
+                row_out = serialize_organization_remap(row, base_url=base_url, tz_name=tz_name)
+        elif entity_type == "store":
+            stmt = sa.select(warehouses_table).where(
+                warehouses_table.c.tenant_id == auth.tenant_id,
+                warehouses_table.c.id == entity_id,
+            )
+            row = await fetch_one_sa(conn, stmt)
+            if row is not None:
+                row_out = serialize_store_remap(row, base_url=base_url)
+        elif entity_type in DOC_TYPES:
+            stmt = sa.select(documents_table).where(
+                documents_table.c.tenant_id == auth.tenant_id,
+                documents_table.c.doc_type == entity_type,
+                documents_table.c.id == entity_id,
+            )
+            row = await fetch_one_sa(conn, stmt)
+            if row is not None:
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        SELECT * FROM document_lines
+                        WHERE tenant_id = %s AND document_id = %s
+                        ORDER BY line_no
+                        """,
+                        (auth.tenant_id, entity_id),
+                    )
+                    lines = await cur.fetchall()
+                row_out = serialize_document_remap(
+                    row,
+                    lines,
+                    base_url=base_url,
+                    tz_name=tz_name,
+                    can_view_cost=auth.can_view_cost,
+                )
+        else:
+            return remap_error_response(
+                status.HTTP_404_NOT_FOUND,
+                f"Unknown entity type: {entity_type}",
+                code=1001,
+                headers=rl_headers,
+            )
+
+        if row_out is None:
+            return remap_error_response(
+                status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+            )
+
+        if expand:
+            expanded = await batch_expand_entities(
+                conn,
+                tenant_id=auth.tenant_id,
+                base_url=base_url,
+                rows=[row_out],
+                expand_param=expand,
+                limit=100,
+                can_view_cost=auth.can_view_cost,
+            )
+            row_out = expanded[0]
+
+    return remap_json_response(
+        mask_cost_fields(row_out, can_view_cost=auth.can_view_cost),
+        headers=rl_headers,
+    )
+
+
+@remap12_router.get("/entity/{entity_type}/{entity_id}/positions")
+async def remap_get_document_positions(
+    entity_type: str,
+    entity_id: UUID,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> Response:
+    rl_headers = check_rate_limit(auth)
+    if entity_type not in DOC_TYPES:
+        return remap_error_response(
+            status.HTTP_404_NOT_FOUND,
+            f"Unknown document type: {entity_type}",
+            code=1001,
+            headers=rl_headers,
+        )
+    pool = request.app.state.db_pool
+    base_url = get_settings().base_url
+    tz_name = await _get_tenant_tz(pool, auth.tenant_id)
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        doc_row = await fetch_one_sa(
+            conn,
+            sa.select(documents_table).where(
+                documents_table.c.tenant_id == auth.tenant_id,
+                documents_table.c.doc_type == entity_type,
+                documents_table.c.id == entity_id,
+            ),
+        )
+        if doc_row is None:
+            return remap_error_response(
+                status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+            )
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT * FROM document_lines
+                WHERE tenant_id = %s AND document_id = %s
+                ORDER BY line_no
+                """,
+                (auth.tenant_id, entity_id),
+            )
+            lines = await cur.fetchall()
+    serialized = serialize_document_remap(
+        doc_row,
+        lines[offset : offset + limit],
+        base_url=base_url,
+        tz_name=tz_name,
+        can_view_cost=auth.can_view_cost,
+    )
+    pos_rows = mask_cost_fields(serialized["positions"]["rows"], can_view_cost=auth.can_view_cost)
+    return remap_json_response(
+        {
+            "meta": build_meta_array(
+                base_url,
+                f"{entity_type}/{entity_id}/positions",
+                size=len(lines),
+                limit=limit,
+                offset=offset,
+            ),
+            "rows": pos_rows,
+        },
+        headers=rl_headers,
+    )
 
 
 async def _create_single_remap_entity(
@@ -522,17 +774,21 @@ async def _create_single_remap_entity(
         if org_id is None:
             raise BormoSkladError("Document requires organization.meta.href", code=3000)
         doc_type: DocType = entity_type  # type: ignore[assignment]
-        lines = [
-            DocumentLineCreate(
-                assortment_id=ref_to_uuid(pos.assortment) or UUID(int=0),
-                quantity=Qty(pos.quantity),
-                price_minor=kopeks_to_minor(pos.price),
-                discount_bps=pos.discount * 100,
-                vat_rate=pos.vat,
-                reserve_qty=Qty(pos.reserve),
+        lines: list[DocumentLineCreate] = []
+        for pos in dp.positions or []:
+            assort_id = ref_to_uuid(pos.assortment)
+            if assort_id is None:
+                raise BormoSkladError("Document position requires assortment.meta.href", code=1033)
+            lines.append(
+                DocumentLineCreate(
+                    assortment_id=assort_id,
+                    quantity=Qty(pos.quantity),
+                    price_minor=kopeks_to_minor(pos.price),
+                    discount_bps=int((pos.discount * Decimal("100")).to_integral_value()),
+                    vat_rate=pos.vat,
+                    reserve_qty=Qty(pos.reserve),
+                )
             )
-            for pos in (dp.positions or [])
-        ]
         created_doc = await create_document(
             pool,
             tenant_id,
@@ -567,8 +823,12 @@ async def remap_create_entity(
     entity_type: str,
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    x_lognex_webhook_disable: Annotated[
+        str | None, Header(alias="X-Lognex-WebHook-Disable")
+    ] = None,
 ) -> Response:
     rl_headers = check_rate_limit(auth)
+    disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
     raw_body = await request.body()
     if len(raw_body) > MAX_BODY_BYTES:
         return remap_error_response(
@@ -586,8 +846,6 @@ async def remap_create_entity(
     tz_name = await _get_tenant_tz(pool, auth.tenant_id)
 
     if isinstance(payload, list):
-        from typing import cast
-
         items_list = cast("list[dict[str, Any]]", payload)
         if len(items_list) > MAX_BULK_ITEMS:
             return remap_error_response(
@@ -608,10 +866,22 @@ async def remap_create_entity(
                     tz_name=tz_name,
                     can_view_cost=auth.can_view_cost,
                 )
+                async with tenant_tx(pool, auth.tenant_id) as conn:
+                    await enqueue_webhook_deliveries(
+                        conn,
+                        tenant_id=auth.tenant_id,
+                        entity_type=entity_type,
+                        entity_id=UUID(str(res["id"])),
+                        action="CREATE",
+                        payload=res,
+                        disable_webhooks=disable_webhooks,
+                    )
                 results.append(mask_cost_fields(res, can_view_cost=auth.can_view_cost))
-            except Exception as exc:
-                results.append({"errors": [{"error": str(exc), "code": 1000}]})
-        return JSONResponse(status_code=status.HTTP_200_OK, content=results, headers=rl_headers)
+            except BormoSkladError as exc:
+                results.append({"errors": [{"error": exc.message, "code": exc.code}]})
+            except Exception:
+                results.append({"errors": [{"error": "Invalid entity payload", "code": 1000}]})
+        return remap_json_response(results, headers=rl_headers)
 
     created = await _create_single_remap_entity(
         pool,
@@ -622,9 +892,18 @@ async def remap_create_entity(
         tz_name=tz_name,
         can_view_cost=auth.can_view_cost,
     )
-    return JSONResponse(
-        status_code=status.HTTP_200_OK,
-        content=mask_cost_fields(created, can_view_cost=auth.can_view_cost),
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        await enqueue_webhook_deliveries(
+            conn,
+            tenant_id=auth.tenant_id,
+            entity_type=entity_type,
+            entity_id=UUID(str(created["id"])),
+            action="CREATE",
+            payload=created,
+            disable_webhooks=disable_webhooks,
+        )
+    return remap_json_response(
+        mask_cost_fields(created, can_view_cost=auth.can_view_cost),
         headers=rl_headers,
     )
 
@@ -635,8 +914,12 @@ async def remap_update_entity(
     entity_id: UUID,
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    x_lognex_webhook_disable: Annotated[
+        str | None, Header(alias="X-Lognex-WebHook-Disable")
+    ] = None,
 ) -> Response:
     rl_headers = check_rate_limit(auth)
+    disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
     import orjson
 
     raw = orjson.loads(await request.body())
@@ -726,11 +1009,54 @@ async def remap_update_entity(
             return remap_error_response(
                 status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
             )
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content=serialize_store_remap(updated_wh.model_dump(), base_url=base_url),
+        return remap_json_response(
+            serialize_store_remap(updated_wh.model_dump(), base_url=base_url),
             headers=rl_headers,
         )
+
+    if entity_type == "organization":
+        org_p = RemapOrganizationPayload.model_validate(raw)
+        org_kwargs: dict[str, Any] = {}
+        for r_key, db_key in (
+            ("name", "name"),
+            ("inn", "inn"),
+            ("kpp", "kpp"),
+            ("code", "code"),
+        ):
+            if r_key in org_p.model_fields_set:
+                org_kwargs[db_key] = getattr(org_p, r_key)
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            if org_kwargs:
+                org_stmt = (
+                    sa.update(organizations_table)
+                    .where(
+                        organizations_table.c.tenant_id == auth.tenant_id,
+                        organizations_table.c.id == entity_id,
+                    )
+                    .values(**org_kwargs)
+                    .returning(*organizations_table.c)
+                )
+            else:
+                org_stmt = sa.select(organizations_table).where(
+                    organizations_table.c.tenant_id == auth.tenant_id,
+                    organizations_table.c.id == entity_id,
+                )
+            org_row = await fetch_one_sa(conn, org_stmt)
+            if org_row is None:
+                return remap_error_response(
+                    status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+                )
+            out_org = serialize_organization_remap(org_row, base_url=base_url, tz_name=tz_name)
+            await enqueue_webhook_deliveries(
+                conn,
+                tenant_id=auth.tenant_id,
+                entity_type="organization",
+                entity_id=entity_id,
+                action="UPDATE",
+                payload=out_org,
+                disable_webhooks=disable_webhooks,
+            )
+        return remap_json_response(out_org, headers=rl_headers)
 
     if entity_type in DOC_TYPES:
         dp = RemapDocumentPayload.model_validate(raw)
@@ -750,17 +1076,24 @@ async def remap_update_entity(
         if "externalCode" in dp.model_fields_set:
             doc_kwargs["external_code"] = dp.externalCode
         if "positions" in dp.model_fields_set:
-            doc_kwargs["positions"] = [
-                DocumentLineCreate(
-                    assortment_id=ref_to_uuid(pos.assortment) or UUID(int=0),
-                    quantity=Qty(pos.quantity),
-                    price_minor=kopeks_to_minor(pos.price),
-                    discount_bps=pos.discount * 100,
-                    vat_rate=pos.vat,
-                    reserve_qty=Qty(pos.reserve),
+            pos_list: list[DocumentLineCreate] = []
+            for pos in dp.positions or []:
+                assort_id = ref_to_uuid(pos.assortment)
+                if assort_id is None:
+                    raise BormoSkladError(
+                        "Document position requires assortment.meta.href", code=1033
+                    )
+                pos_list.append(
+                    DocumentLineCreate(
+                        assortment_id=assort_id,
+                        quantity=Qty(pos.quantity),
+                        price_minor=kopeks_to_minor(pos.price),
+                        discount_bps=int((pos.discount * Decimal("100")).to_integral_value()),
+                        vat_rate=pos.vat,
+                        reserve_qty=Qty(pos.reserve),
+                    )
                 )
-                for pos in (dp.positions or [])
-            ]
+            doc_kwargs["positions"] = pos_list
 
         updated_doc = await update_document(
             pool, auth.tenant_id, entity_id, DocumentUpdate(**doc_kwargs)
@@ -777,9 +1110,18 @@ async def remap_update_entity(
             tz_name=tz_name,
             can_view_cost=auth.can_view_cost,
         )
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content=mask_cost_fields(out, can_view_cost=auth.can_view_cost),
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            await enqueue_webhook_deliveries(
+                conn,
+                tenant_id=auth.tenant_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                action="UPDATE",
+                payload=out,
+                disable_webhooks=disable_webhooks,
+            )
+        return remap_json_response(
+            mask_cost_fields(out, can_view_cost=auth.can_view_cost),
             headers=rl_headers,
         )
 
@@ -794,14 +1136,28 @@ async def remap_delete_entity(
     entity_id: UUID,
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    x_lognex_webhook_disable: Annotated[
+        str | None, Header(alias="X-Lognex-WebHook-Disable")
+    ] = None,
 ) -> Response:
     rl_headers = check_rate_limit(auth)
+    disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
     pool = request.app.state.db_pool
     if entity_type in DOC_TYPES:
         ok = await delete_document(pool, auth.tenant_id, entity_id)
         if not ok:
             return remap_error_response(
                 status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+            )
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            await enqueue_webhook_deliveries(
+                conn,
+                tenant_id=auth.tenant_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                action="DELETE",
+                payload={"id": str(entity_id)},
+                disable_webhooks=disable_webhooks,
             )
         return Response(status_code=status.HTTP_200_OK, headers=rl_headers)
     return remap_error_response(

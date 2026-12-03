@@ -22,6 +22,7 @@ from bormosklad.modules.retail.service import (
     create_retail_store,
     open_retail_shift,
     record_fiscal_receipt,
+    require_open_shift,
 )
 from bormosklad.services.posting import create_document
 
@@ -105,11 +106,17 @@ async def pos_retail_demand(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> dict[str, Any]:
+    await require_open_shift(pool, auth.tenant_id, payload.retail_shift_id)
     marking_results: list[dict[str, Any]] = []
     doc_lines: list[DocumentLineCreate] = []
     for ln in payload.lines:
         if ln.datamatrix:
             res = await validate_datamatrix_permissive(ln.datamatrix)
+            if not res.valid:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Marking code validation failed: {ln.datamatrix}",
+                )
             marking_results.append(res.model_dump(mode="json"))
         doc_lines.append(
             DocumentLineCreate(
@@ -153,6 +160,7 @@ async def pos_retail_return(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> dict[str, Any]:
+    await require_open_shift(pool, auth.tenant_id, payload.retail_shift_id)
     doc_lines = [
         DocumentLineCreate(
             assortment_id=ln.assortment_id,
