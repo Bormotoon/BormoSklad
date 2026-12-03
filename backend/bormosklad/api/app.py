@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from bormosklad import __version__
 from bormosklad.api.mcp_router import mcp_router
@@ -28,6 +28,7 @@ from bormosklad.core.errors import (
     InsufficientStockError,
     PermissionDeniedError,
 )
+from bormosklad.core.observability import metrics_registry
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -106,6 +107,13 @@ def create_app() -> FastAPI:
     @app.get("/health", tags=["system"])
     async def health() -> dict[str, str]:
         return {"status": "ok", "service": "bormosklad", "version": __version__}
+
+    @app.get("/metrics", tags=["system"])
+    async def prometheus_metrics() -> PlainTextResponse:
+        return PlainTextResponse(
+            metrics_registry.render_prometheus(),
+            media_type="text/plain; version=0.0.4",
+        )
 
     app.include_router(api_v2_router)
     app.include_router(remap12_router)

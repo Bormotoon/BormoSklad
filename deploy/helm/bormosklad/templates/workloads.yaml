@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bormosklad-api
+spec:
+  replicas: {{ .Values.replicaCount.api }}
+  selector:
+    matchLabels:
+      app: bormosklad-api
+  template:
+    metadata:
+      labels:
+        app: bormosklad-api
+    spec:
+      containers:
+        - name: api
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          command: ["granian", "--interface", "asgi", "bormosklad.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+          ports:
+            - containerPort: 8000
+          env:
+            - name: MALLOC_ARENA_MAX
+              value: "2"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bormosklad-worker
+spec:
+  replicas: {{ .Values.replicaCount.worker }}
+  selector:
+    matchLabels:
+      app: bormosklad-worker
+  template:
+    metadata:
+      labels:
+        app: bormosklad-worker
+    spec:
+      containers:
+        - name: worker
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          command: ["procrastinate", "--app=bormosklad.workers.app.worker_app", "worker"]
+          env:
+            - name: MALLOC_ARENA_MAX
+              value: "2"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bormosklad-pgbouncer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bormosklad-pgbouncer
+  template:
+    metadata:
+      labels:
+        app: bormosklad-pgbouncer
+    spec:
+      containers:
+        - name: pgbouncer
+          image: edoburu/pgbouncer:latest
+          env:
+            - name: POOL_MODE
+              value: "{{ .Values.pgbouncer.poolMode }}"
+            - name: MAX_CLIENT_CONN
+              value: "{{ .Values.pgbouncer.maxClientConn }}"
+            - name: DEFAULT_POOL_SIZE
+              value: "{{ .Values.pgbouncer.defaultPoolSize }}"
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: bormosklad-postgres
+spec:
+  serviceName: bormosklad-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bormosklad-postgres
+  template:
+    metadata:
+      labels:
+        app: bormosklad-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: "{{ .Values.postgres.image }}"
+          ports:
+            - containerPort: 5432

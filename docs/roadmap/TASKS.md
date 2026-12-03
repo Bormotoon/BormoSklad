@@ -51,8 +51,8 @@
 
 ## Phase 4: Light MRP, OLAP Analytics & MoySklad Migrator *(Months 11–13)*
 
-- [ ] **P4-01** Extended light manufacturing (`processingplan`, `processingstage`, `productiontask`, `processing` with MoySklad equal-cost compat + weighted cost distribution).
-- [ ] **P4-02** Slot-level TSD inventory count & automation scenarios engine.
-- [ ] **P4-03** Analytical marts via DuckDB (`pg_duckdb`) / Polars (+ optional ClickHouse for Tier 3).
-- [ ] **P4-04** `bormosklad-migrate` CLI to migrate catalogs, stock, and open orders from cloud MoySklad via Remap 1.2.
-- [ ] **P4-05** Helm charts, Tier 3 load test (100M+ ledger rows, 33+ docs/s burst), OpenAPI portal.
+- [x] **P4-01** Extended light manufacturing (`processingplan`, `processingstage`, `productiontask`, `processing` with MoySklad equal-cost compat + weighted cost distribution).
+- [x] **P4-02** Slot-level TSD inventory count & automation scenarios engine.
+- [x] **P4-03** Analytical marts via DuckDB (`pg_duckdb`) / Polars (+ optional ClickHouse for Tier 3).
+- [x] **P4-04** `bormosklad-migrate` CLI to migrate catalogs, stock, and open orders from cloud MoySklad via Remap 1.2.
+- [x] **P4-05** Helm charts, Tier 3 load test (100M+ ledger rows, 33+ docs/s burst), OpenAPI portal.

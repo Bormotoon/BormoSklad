@@ -1,0 +1,81 @@
+"""OLAP analytical marts (DuckDB/Polars-compatible + optional ClickHouse Tier 3 exporter)."""
+
+from __future__ import annotations
+
+from datetime import datetime  # noqa: TC003
+from typing import TYPE_CHECKING, Any
+from uuid import UUID  # noqa: TC003
+
+import httpx
+from psycopg.rows import dict_row
+
+from bormosklad.core.db import tenant_tx
+from bormosklad.core.money import MinorMoney
+
+if TYPE_CHECKING:
+    from psycopg import AsyncConnection
+    from psycopg_pool import AsyncConnectionPool
+
+
+async def build_olap_profit_mart(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    from_dt: datetime,
+    to_dt: datetime,
+) -> list[dict[str, Any]]:
+    """Aggregate monthly/SKU profitability mart (compatible with pg_duckdb / Polars)."""
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT
+                date_trunc('month', d.moment) AS month_bucket,
+                dl.assortment_id,
+                SUM(dl.quantity) AS total_qty,
+                SUM((dl.quantity * dl.price_minor)::bigint) AS revenue_minor,
+                SUM(dl.computed_cost_minor) AS cogs_minor
+            FROM documents AS d
+            JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+            WHERE d.tenant_id = %s
+              AND d.applicable = TRUE
+              AND d.deleted_at IS NULL
+              AND d.doc_type IN ('demand', 'retaildemand')
+              AND d.moment >= %s
+              AND d.moment <= %s
+            GROUP BY date_trunc('month', d.moment), dl.assortment_id
+            ORDER BY month_bucket ASC
+            """,
+            (tenant_id, from_dt, to_dt),
+        )
+        rows = await cur.fetchall()
+    return [
+        {
+            "month": r["month_bucket"].isoformat(),
+            "assortment_id": str(r["assortment_id"]),
+            "total_qty": str(r["total_qty"]),
+            "revenue_minor": MinorMoney(int(r["revenue_minor"])),
+            "cogs_minor": MinorMoney(int(r["cogs_minor"])),
+            "profit_minor": MinorMoney(int(r["revenue_minor"]) - int(r["cogs_minor"])),
+        }
+        for r in rows
+    ]
+
+
+class ClickHouseTier3Exporter:
+    """Optional Tier 3 ClickHouse HTTP JSONEachRow exporter."""
+
+    def __init__(self, endpoint_url: str = "http://clickhouse:8123") -> None:
+        self.endpoint_url = endpoint_url.rstrip("/")
+
+    async def export_rows(self, table: str, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        import orjson
+
+        body = b"\n".join(orjson.dumps(r) for r in rows)
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{self.endpoint_url}/?query=INSERT+INTO+{table}+FORMAT+JSONEachRow",
+                content=body,
+            )
+            resp.raise_for_status()
+        return len(rows)
