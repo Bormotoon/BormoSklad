@@ -77,7 +77,7 @@ def create_app() -> FastAPI:
         _request: Request, exc: PermissionDeniedError
     ) -> JSONResponse:
         return JSONResponse(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=exc.status_code,
             content={"detail": exc.message, "code": exc.code},
         )
 

@@ -8,6 +8,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from bormosklad.api.app import create_app
+from bormosklad.core.config import get_settings
 from bormosklad.core.db import create_db_pool
 from bormosklad.core.uuid7 import uuid7
 from tests.conftest import APP_DATABASE_URL
@@ -34,10 +35,12 @@ async def test_api_v2_full_flow_with_cursor_pagination_and_idempotency(
             assert oa.json()["openapi"].startswith("3.1")
 
             # Create tenant + issue token
+            admin_headers = {"X-Admin-Key": get_settings().admin_api_key}
             slug = f"api-v2-{uuid7().hex[:8]}"
             t_resp = await client.post(
                 "/api/v2/iam/tenants",
                 json={"slug": slug, "name": "API v2 Tenant"},
+                headers=admin_headers,
             )
             assert t_resp.status_code == 201
             tenant_id = t_resp.json()["id"]
@@ -45,6 +48,7 @@ async def test_api_v2_full_flow_with_cursor_pagination_and_idempotency(
             tok_resp = await client.post(
                 "/api/v2/iam/tokens",
                 json={"tenant_id": tenant_id, "can_view_cost": True},
+                headers=admin_headers,
             )
             assert tok_resp.status_code == 200
             headers = {"Authorization": f"Bearer {tok_resp.json()['access_token']}"}

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import ipaddress
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlparse
 from uuid import UUID  # noqa: TC003
 
 import sqlalchemy as sa
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
 from bormosklad.core.outbox import enqueue_task
@@ -40,6 +42,30 @@ class WebhookCreate(BaseModel):
     action: WebhookAction
     entity_type: str
     secret: str | None = None
+
+    @field_validator("url")
+    @classmethod
+    def validate_webhook_url(cls, value: str) -> str:
+        parsed = urlparse(value.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("Webhook URL must be a valid http or https URL")
+        host = parsed.hostname.lower()
+        if host in {"localhost", "localhost.localdomain"}:
+            raise ValueError("Webhook URL cannot target loopback or private networks")
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return value.strip()
+        if (
+            ip.is_loopback
+            or ip.is_link_local
+            or ip.is_private
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ValueError("Webhook URL cannot target loopback, link-local, or private IPs")
+        return value.strip()
 
 
 class WebhookRead(BaseModel):

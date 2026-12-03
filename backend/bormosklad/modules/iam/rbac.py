@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import secrets
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID  # noqa: TC003
 
 import sqlalchemy as sa
@@ -12,7 +15,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
-from bormosklad.core.errors import ClosedPeriodError, PermissionDeniedError
+from bormosklad.core.errors import AuthenticationError, ClosedPeriodError, PermissionDeniedError
 from bormosklad.core.uuid7 import uuid7
 
 if TYPE_CHECKING:
@@ -44,6 +47,7 @@ employees_table = sa.Table(
     sa.Column("allowed_warehouse_ids", sa.ARRAY(sa.Uuid), nullable=False),
     sa.Column("can_view_cost", sa.Boolean, nullable=False),
     sa.Column("archived", sa.Boolean, nullable=False),
+    sa.Column("password_hash", sa.Text, nullable=True),
 )
 
 audit_events_table = sa.Table(
@@ -97,6 +101,7 @@ class EmployeeCreate(BaseModel):
     department_id: UUID | None = None
     allowed_warehouse_ids: list[UUID] = Field(default_factory=list)
     can_view_cost: bool = False
+    password: str | None = Field(default=None, min_length=1)
 
 
 class EmployeeRead(BaseModel):
@@ -162,11 +167,63 @@ async def create_role(
         return RoleRead.model_validate(row)
 
 
+def hash_password(password: str) -> str:
+    """Hash a plaintext password using scrypt with a random 16-byte salt."""
+    salt = secrets.token_bytes(16)
+    n, r, p = 16384, 8, 1
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
+    return f"scrypt${n}${r}${p}${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, password_hash: str | None) -> bool:
+    """Verify a plaintext password against a stored scrypt hash."""
+    if not password_hash:
+        return False
+    parts = password_hash.split("$")
+    if len(parts) != 6 or parts[0] != "scrypt":
+        return False
+    try:
+        n = int(parts[1])
+        r = int(parts[2])
+        p = int(parts[3])
+        salt = bytes.fromhex(parts[4])
+        expected = bytes.fromhex(parts[5])
+    except ValueError:
+        return False
+    actual = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=n,
+        r=r,
+        p=p,
+        dklen=len(expected),
+    )
+    return hmac.compare_digest(actual, expected)
+
+
+def _extract_role_scopes(permissions: dict[str, Any]) -> tuple[str, ...]:
+    if not permissions:
+        return ("*",)
+    raw_scopes = permissions.get("scopes")
+    if isinstance(raw_scopes, list):
+        return tuple(str(s) for s in cast("list[Any]", raw_scopes))
+    scopes: list[str] = []
+    for resource, actions in permissions.items():
+        if isinstance(actions, list):
+            scopes.extend(f"{resource}:{act}" for act in cast("list[Any]", actions))
+        elif isinstance(actions, dict):
+            for act, allowed in cast("dict[str, Any]", actions).items():
+                if allowed:
+                    scopes.append(f"{resource}:{act}")
+    return tuple(scopes) if scopes else ("*",)
+
+
 async def create_employee(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
     payload: EmployeeCreate,
 ) -> EmployeeRead:
+    pw_hash = hash_password(payload.password) if payload.password is not None else None
     async with tenant_tx(pool, tenant_id) as conn:
         stmt = (
             sa.insert(employees_table)
@@ -181,12 +238,51 @@ async def create_employee(
                 allowed_warehouse_ids=payload.allowed_warehouse_ids,
                 can_view_cost=payload.can_view_cost,
                 archived=False,
+                password_hash=pw_hash,
             )
             .returning(*employees_table.c)
         )
         row = await fetch_one_sa(conn, stmt)
         assert row is not None
         return EmployeeRead.model_validate(row)
+
+
+async def authenticate_employee_by_login(
+    conn: AsyncConnection,
+    *,
+    tenant_id: UUID,
+    login: str,
+    password: str,
+) -> tuple[EmployeeRead, bool, tuple[str, ...]]:
+    """Authenticate an active employee by login + password and resolve effective rights."""
+    stmt = sa.select(employees_table).where(
+        employees_table.c.tenant_id == tenant_id,
+        employees_table.c.login == login,
+        employees_table.c.archived.is_(False),
+    )
+    row = await fetch_one_sa(conn, stmt)
+    if row is None or not verify_password(password, row.get("password_hash")):
+        raise AuthenticationError("Invalid login or password")
+
+    emp = EmployeeRead.model_validate(row)
+    effective_can_view_cost = emp.can_view_cost
+    scopes: tuple[str, ...] = ("*",)
+
+    if emp.role_id is not None:
+        role_stmt = sa.select(roles_table).where(
+            roles_table.c.tenant_id == tenant_id,
+            roles_table.c.id == emp.role_id,
+        )
+        role_row = await fetch_one_sa(conn, role_stmt)
+        if role_row is not None:
+            effective_can_view_cost = effective_can_view_cost or bool(
+                role_row.get("can_view_cost", False)
+            )
+            perms = role_row.get("permissions")
+            if isinstance(perms, dict):
+                scopes = _extract_role_scopes(cast("dict[str, Any]", perms))
+
+    return emp, effective_can_view_cost, scopes
 
 
 async def check_employee_abac(

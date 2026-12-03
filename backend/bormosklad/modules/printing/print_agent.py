@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 from typing import Literal
 
 import bormosklad_core
+
+from bormosklad.core.errors import BormoSkladError
 
 
 def generate_thermal_label(
@@ -40,6 +43,28 @@ def generate_thermal_label(
     )
 
 
+def validate_printer_target(
+    host: str,
+    port: int,
+    *,
+    allowed_ports: tuple[int, ...] = (9100,),
+) -> None:
+    """Validate thermal printer host and port to prevent SSRF/port scanning."""
+    if port not in allowed_ports:
+        raise BormoSkladError(f"Disallowed printer port: {port}", code=4021)
+    cleaned = host.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise BormoSkladError("Invalid printer host", code=4021)
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        if cleaned.lower() in {"localhost", "localhost.localdomain"}:
+            raise BormoSkladError("Loopback printer host is disallowed", code=4021) from None
+        return
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        raise BormoSkladError(f"Disallowed printer IP address: {cleaned}", code=4021)
+
+
 async def send_raw_to_printer(
     host: str,
     port: int,
@@ -48,6 +73,7 @@ async def send_raw_to_printer(
     timeout_sec: float = 3.0,
 ) -> int:
     """Send raw ZPL/TSPL bytes to a network thermal printer (TCP port 9100)."""
+    validate_printer_target(host, port)
     data = payload.encode("utf-8")
     _, writer = await asyncio.wait_for(
         asyncio.open_connection(host, port),

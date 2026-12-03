@@ -23,6 +23,14 @@ class Settings(BaseSettings):
     db_pool_max_size: int = Field(default=16, alias="DB_POOL_MAX_SIZE")
 
     strict_remap_gzip: bool = Field(default=False, alias="STRICT_REMAP_GZIP")
+    allow_dev_tenant_header: bool = Field(
+        default=False,
+        alias="BORMOSKLAD_ALLOW_DEV_TENANT_HEADER",
+    )
+    admin_api_key: str = Field(
+        default="dev-admin-api-key-change-me",
+        alias="BORMOSKLAD_ADMIN_API_KEY",
+    )
     secret_key: str = Field(
         default="dev-insecure-change-me-in-production",
         alias="BORMOSKLAD_SECRET_KEY",

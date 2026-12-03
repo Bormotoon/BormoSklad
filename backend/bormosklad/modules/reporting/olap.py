@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime  # noqa: TC003
 from typing import TYPE_CHECKING, Any
 from uuid import UUID  # noqa: TC003
@@ -10,7 +11,10 @@ import httpx
 from psycopg.rows import dict_row
 
 from bormosklad.core.db import tenant_tx
+from bormosklad.core.errors import BormoSkladError
 from bormosklad.core.money import MinorMoney
+
+_CLICKHOUSE_TABLE_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -67,6 +71,8 @@ class ClickHouseTier3Exporter:
         self.endpoint_url = endpoint_url.rstrip("/")
 
     async def export_rows(self, table: str, rows: list[dict[str, Any]]) -> int:
+        if not _CLICKHOUSE_TABLE_RE.match(table):
+            raise BormoSkladError(f"Invalid ClickHouse table name: {table!r}", code=4020)
         if not rows:
             return 0
         import orjson

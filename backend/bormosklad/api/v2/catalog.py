@@ -6,10 +6,16 @@ from typing import Annotated
 from uuid import UUID
 
 import sqlalchemy as sa
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from bormosklad.api.v2.deps import AuthDep, DbPoolDep
+from bormosklad.api.v2.deps import (
+    AuthDep,
+    DbPoolDep,
+    mask_v2_payload,
+    require_scope,
+)
 from bormosklad.core.db import fetch_all_sa, tenant_tx
 from bormosklad.modules.catalog.schemas import (
     AssortmentCreate,
@@ -44,7 +50,12 @@ class CursorPage[T](BaseModel):
 router = APIRouter(prefix="/catalog", tags=["catalog"])
 
 
-@router.post("/warehouses", response_model=WarehouseRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/warehouses",
+    response_model=WarehouseRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
 async def api_create_warehouse(
     payload: WarehouseCreate,
     pool: DbPoolDep,
@@ -53,27 +64,43 @@ async def api_create_warehouse(
     return await create_warehouse(pool, auth.tenant_id, payload)
 
 
-@router.get("/warehouses", response_model=list[WarehouseRead])
+@router.get(
+    "/warehouses",
+    response_model=list[WarehouseRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
 async def api_list_warehouses(pool: DbPoolDep, auth: AuthDep) -> list[WarehouseRead]:
     return await list_warehouses(pool, auth.tenant_id)
 
 
-@router.post("/assortment", response_model=AssortmentRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/assortment",
+    response_model=AssortmentRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
 async def api_create_assortment(
     payload: AssortmentCreate,
     pool: DbPoolDep,
     auth: AuthDep,
-) -> AssortmentRead:
-    return await create_assortment(pool, auth.tenant_id, payload)
+) -> AssortmentRead | JSONResponse:
+    item = await create_assortment(pool, auth.tenant_id, payload)
+    return mask_v2_payload(
+        item, can_view_cost=auth.can_view_cost, status_code=status.HTTP_201_CREATED
+    )
 
 
-@router.get("/assortment", response_model=CursorPage[AssortmentRead])
+@router.get(
+    "/assortment",
+    response_model=CursorPage[AssortmentRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
 async def api_list_assortment(
     pool: DbPoolDep,
     auth: AuthDep,
     after_id: Annotated[UUID | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
-) -> CursorPage[AssortmentRead]:
+) -> CursorPage[AssortmentRead] | JSONResponse:
     async with tenant_tx(pool, auth.tenant_id) as conn:
         stmt = sa.select(assortment_table).where(
             assortment_table.c.tenant_id == auth.tenant_id,
@@ -86,38 +113,48 @@ async def api_list_assortment(
 
     items = [AssortmentRead.model_validate(r) for r in rows[:limit]]
     next_cursor = items[-1].id if len(rows) > limit and items else None
-    return CursorPage(items=items, next_cursor=next_cursor)
+    page = CursorPage(items=items, next_cursor=next_cursor)
+    return mask_v2_payload(page, can_view_cost=auth.can_view_cost)
 
 
-@router.get("/assortment/{assortment_id}", response_model=AssortmentRead)
+@router.get(
+    "/assortment/{assortment_id}",
+    response_model=AssortmentRead,
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
 async def api_get_assortment(
     assortment_id: UUID,
     pool: DbPoolDep,
     auth: AuthDep,
-) -> AssortmentRead:
+) -> AssortmentRead | JSONResponse:
     item = await get_assortment(pool, auth.tenant_id, assortment_id)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assortment not found")
-    return item
+    return mask_v2_payload(item, can_view_cost=auth.can_view_cost)
 
 
-@router.put("/assortment/{assortment_id}", response_model=AssortmentRead)
+@router.put(
+    "/assortment/{assortment_id}",
+    response_model=AssortmentRead,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
 async def api_update_assortment(
     assortment_id: UUID,
     payload: AssortmentUpdate,
     pool: DbPoolDep,
     auth: AuthDep,
-) -> AssortmentRead:
+) -> AssortmentRead | JSONResponse:
     item = await update_assortment(pool, auth.tenant_id, assortment_id, payload)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assortment not found")
-    return item
+    return mask_v2_payload(item, can_view_cost=auth.can_view_cost)
 
 
 @router.post(
     "/counterparties",
     response_model=CounterpartyRead,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
 )
 async def api_create_counterparty(
     payload: CounterpartyCreate,
@@ -127,7 +164,11 @@ async def api_create_counterparty(
     return await create_counterparty(pool, auth.tenant_id, payload)
 
 
-@router.get("/counterparties", response_model=list[CounterpartyRead])
+@router.get(
+    "/counterparties",
+    response_model=list[CounterpartyRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
 async def api_list_counterparties(
     pool: DbPoolDep,
     auth: AuthDep,
@@ -137,7 +178,12 @@ async def api_list_counterparties(
     return await list_counterparties(pool, auth.tenant_id, limit=limit, offset=offset)
 
 
-@router.post("/organizations", response_model=OrganizationRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/organizations",
+    response_model=OrganizationRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
 async def api_create_organization(
     payload: OrganizationCreate,
     pool: DbPoolDep,
@@ -146,6 +192,10 @@ async def api_create_organization(
     return await create_organization(pool, auth.tenant_id, payload)
 
 
-@router.get("/organizations", response_model=list[OrganizationRead])
+@router.get(
+    "/organizations",
+    response_model=list[OrganizationRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
 async def api_list_organizations(pool: DbPoolDep, auth: AuthDep) -> list[OrganizationRead]:
     return await list_organizations(pool, auth.tenant_id)

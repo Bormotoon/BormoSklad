@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import re
+from datetime import UTC, datetime
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -11,7 +13,13 @@ from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 
-from bormosklad.api.auth import AuthContext, issue_scoped_token, verify_scoped_token
+from bormosklad.api.auth import (
+    AuthContext,
+    is_token_revoked,
+    issue_scoped_token,
+    rotate_active_remap_token,
+    verify_scoped_token,
+)
 from bormosklad.api.remap12.dataloader import batch_expand_entities
 from bormosklad.api.remap12.filter_compiler import compile_remap_filter, compile_remap_order
 from bormosklad.api.remap12.meta import build_meta_array
@@ -34,7 +42,7 @@ from bormosklad.api.remap12.serializers import (
 )
 from bormosklad.core.config import get_settings
 from bormosklad.core.db import fetch_all_sa, tenant_tx
-from bormosklad.core.errors import BormoSkladError, PermissionDeniedError
+from bormosklad.core.errors import AuthenticationError, BormoSkladError
 from bormosklad.core.money import Qty
 from bormosklad.modules.catalog.schemas import (
     AssortmentCreate,
@@ -68,6 +76,7 @@ from bormosklad.modules.docs.schemas import (
 )
 from bormosklad.modules.docs.tables import document_lines_table, documents_table
 from bormosklad.modules.iam import repository as iam_repo
+from bormosklad.modules.iam.rbac import authenticate_employee_by_login
 from bormosklad.modules.printing.service import render_document_pdf_bytes
 from bormosklad.services.posting import create_document, delete_document, update_document
 
@@ -87,9 +96,6 @@ DOC_TYPES: frozenset[str] = frozenset(
         "move",
     }
 )
-
-# Tracks revoked token generations per login when strict token revocation is enabled.
-_REVOKED_BEFORE_JTI: dict[str, str] = {}
 
 remap12_router = APIRouter(prefix="/api/remap/1.2", tags=["remap1.2"])
 
@@ -114,22 +120,34 @@ async def _resolve_basic_auth(
 ) -> AuthContext:
     try:
         decoded = base64.b64decode(raw_basic).decode("utf-8")
-        login, _password = decoded.split(":", 1)
+        login, password = decoded.split(":", 1)
     except Exception as exc:
-        raise PermissionDeniedError("Invalid Basic Auth header") from exc
+        raise AuthenticationError("Invalid Basic Auth header") from exc
 
-    slug = login.split("@", 1)[-1] if "@" in login else login
+    if "@" in login:
+        emp_login, slug = login.split("@", 1)
+    else:
+        emp_login, slug = login, login
+
     pool = request.app.state.db_pool
     async with pool.connection() as conn, conn.transaction():
         tenant = await iam_repo.get_tenant_by_slug(conn, slug)
     if tenant is None:
-        raise PermissionDeniedError(f"Unknown tenant login: {login}")
+        raise AuthenticationError(f"Unknown tenant login: {login}")
+
+    async with tenant_tx(pool, tenant.id) as conn:
+        emp, can_view_cost, scopes = await authenticate_employee_by_login(
+            conn,
+            tenant_id=tenant.id,
+            login=emp_login,
+            password=password,
+        )
 
     return AuthContext(
         tenant_id=tenant.id,
-        actor_id=None,
-        can_view_cost=True,
-        scopes=("*",),
+        actor_id=emp.id,
+        can_view_cost=can_view_cost,
+        scopes=scopes,
         token_id=f"basic:{login}",
     )
 
@@ -145,19 +163,19 @@ async def get_remap_auth(
             raise StrictGzipRequiredError
 
     if not authorization:
-        raise PermissionDeniedError("Missing Authorization header")
+        raise AuthenticationError("Missing Authorization header")
 
     if authorization.startswith("Bearer "):
         token = authorization.removeprefix("Bearer ").strip()
         ctx = verify_scoped_token(token)
-        if _REVOKED_BEFORE_JTI.get(ctx.token_id) == "REVOKED":
-            raise PermissionDeniedError("Token was revoked")
+        if await is_token_revoked(request.app.state.db_pool, ctx.tenant_id, ctx.token_id):
+            raise AuthenticationError("Token was revoked")
         return ctx
 
     if authorization.startswith("Basic "):
         return await _resolve_basic_auth(request, authorization.removeprefix("Basic ").strip())
 
-    raise PermissionDeniedError("Unsupported Authorization scheme")
+    raise AuthenticationError("Unsupported Authorization scheme")
 
 
 class StrictGzipRequiredError(Exception):
@@ -191,15 +209,21 @@ async def remap_security_token(
             code=1056,
         )
     ctx = await _resolve_basic_auth(request, authorization.removeprefix("Basic ").strip())
+    token = issue_scoped_token(
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.actor_id,
+        can_view_cost=ctx.can_view_cost,
+        scopes=ctx.scopes,
+    )
     if strict_revoke:
-        # Invalidate previous token if tracked
-        prev = _REVOKED_BEFORE_JTI.get(f"last:{ctx.token_id}")
-        if prev:
-            _REVOKED_BEFORE_JTI[prev] = "REVOKED"
-    token = issue_scoped_token(tenant_id=ctx.tenant_id, can_view_cost=ctx.can_view_cost)
-    if strict_revoke:
-        jti = verify_scoped_token(token).token_id
-        _REVOKED_BEFORE_JTI[f"last:{ctx.token_id}"] = jti
+        new_ctx = verify_scoped_token(token)
+        await rotate_active_remap_token(
+            request.app.state.db_pool,
+            ctx.tenant_id,
+            ctx.token_id,
+            new_ctx.token_id,
+            datetime.fromtimestamp(new_ctx.exp, tz=UTC),
+        )
     return JSONResponse(status_code=status.HTTP_200_OK, content={"access_token": token})
 
 
@@ -814,12 +838,13 @@ async def remap_export_document(
         doc.model_dump(mode="json"),
         can_view_cost=auth.can_view_cost,
     )
+    safe_template = re.sub(r"[^a-zA-Z0-9._-]", "_", embeddedtemplate)
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
             **rl_headers,
-            "Content-Disposition": f'attachment; filename="{embeddedtemplate}.pdf"',
+            "Content-Disposition": f'attachment; filename="{safe_template}.pdf"',
         },
     )
 

@@ -29,5 +29,19 @@ class ClosedPeriodError(BormoSkladError):
 class PermissionDeniedError(BormoSkladError):
     """Raised when an actor lacks RBAC/ABAC permission for the requested entity or action."""
 
-    def __init__(self, message: str) -> None:
-        super().__init__(message, code=1016)
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 403,
+        code: int = 1016,
+    ) -> None:
+        super().__init__(message, code=code)
+        self.status_code = status_code
+
+
+class AuthenticationError(PermissionDeniedError):
+    """Raised when authentication credentials are missing, malformed, expired, or invalid."""
+
+    def __init__(self, message: str, *, code: int = 1056) -> None:
+        super().__init__(message, status_code=401, code=code)

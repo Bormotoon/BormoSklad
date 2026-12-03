@@ -6,10 +6,14 @@ import xml.etree.ElementTree as ET
 from decimal import Decimal
 from typing import Any
 
+import defusedxml.ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
 from pydantic import BaseModel
 
 from bormosklad.core.errors import BormoSkladError
 from bormosklad.core.money import MinorMoney, decimal_to_minor, minor_to_decimal
+
+MAX_COMMERCEML_XML_BYTES = 10 * 1024 * 1024  # 10 MiB
 
 
 class CommerceMLProduct(BaseModel):
@@ -26,9 +30,12 @@ class CommerceMLOrder(BaseModel):
 
 
 def _safe_parse_xml(xml_text: str) -> ET.Element:
-    if "<!DOCTYPE" in xml_text.upper() or "<!ENTITY" in xml_text.upper():
-        raise BormoSkladError("XML DTD/ENTITY declarations are forbidden", code=4010)
-    return ET.fromstring(xml_text)  # noqa: S314
+    if len(xml_text.encode("utf-8", errors="replace")) > MAX_COMMERCEML_XML_BYTES:
+        raise BormoSkladError("CommerceML XML payload exceeds maximum allowed size", code=4010)
+    try:
+        return DefusedET.fromstring(xml_text)
+    except DefusedXmlException as exc:
+        raise BormoSkladError(f"Unsafe XML payload rejected: {exc}", code=4010) from exc
 
 
 def export_commerceml_catalog(items: list[dict[str, Any]]) -> tuple[str, str]:
