@@ -15,7 +15,7 @@ from bormosklad.core.db import tenant_tx
 from bormosklad.modules.iam import repository as iam_repo
 from bormosklad.modules.iam.rbac import get_async_task, list_audit_events, record_audit_event
 from bormosklad.modules.integrations.webhooks import WebhookCreate, create_webhook, list_webhooks
-from bormosklad.services.posting import delete_document
+from bormosklad.services.posting import delete_document_in_tx
 
 ops_router = APIRouter(tags=["remap1.2-ops"])
 
@@ -29,12 +29,12 @@ async def remap_trash_entity(
 ) -> Response:
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
-    ok = await delete_document(pool, auth.tenant_id, entity_id)
-    if not ok:
-        return remap_error_response(
-            status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
-        )
     async with tenant_tx(pool, auth.tenant_id) as conn:
+        ok = await delete_document_in_tx(conn, auth.tenant_id, entity_id)
+        if not ok:
+            return remap_error_response(
+                status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+            )
         await record_audit_event(
             conn,
             tenant_id=auth.tenant_id,

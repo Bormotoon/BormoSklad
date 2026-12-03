@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import bormosklad_core
 import orjson
 from fastapi import FastAPI, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 
@@ -50,6 +52,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 
 def create_app() -> FastAPI:
+    settings = get_settings()
     app = FastAPI(
         title="BormoSklad API",
         version=__version__,
@@ -59,6 +62,14 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
     app.add_middleware(GZipMiddleware, minimum_size=500)
 
     @app.exception_handler(StrictGzipRequiredError)
@@ -67,6 +78,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(RateLimitExceededError)
     async def rate_limit_handler(_request: Request, exc: RateLimitExceededError) -> JSONResponse:
+        metrics_registry.inc_429()
         return remap_error_response(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Превышен лимит запросов",
@@ -150,13 +162,68 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/health", tags=["system"])
+    @app.get("/health/live", tags=["system"])
     async def health() -> dict[str, str]:
         return {"status": "ok", "service": "bormosklad", "version": __version__}
 
+    @app.get("/health/ready", tags=["system"])
+    async def health_ready(request: Request) -> JSONResponse:
+        pool = getattr(request.app.state, "db_pool", None)
+        if pool is None:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "unavailable", "detail": "db_pool not initialized"},
+            )
+        try:
+            async with pool.connection() as conn:
+                await conn.execute("SELECT 1")
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={"status": "ready", "service": "bormosklad", "version": __version__},
+            )
+        except Exception:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "unavailable"},
+            )
+
+    metrics_cache: dict[str, float | int] = {"ts": 0.0, "depth": 0, "lag": 0}
+
     @app.get("/metrics", tags=["system"])
-    async def prometheus_metrics() -> PlainTextResponse:
+    async def prometheus_metrics(request: Request) -> PlainTextResponse:
+        now = time.monotonic()
+        if now - float(metrics_cache["ts"]) >= 5.0:
+            pool = getattr(request.app.state, "db_pool", None)
+            depth = 0
+            lag = 0
+            if pool is not None:
+                try:
+                    async with pool.connection() as conn:
+                        cur1 = await conn.execute(
+                            "SELECT COUNT(*) FROM procrastinate_jobs WHERE status = 'todo'"
+                        )
+                        r1 = await cur1.fetchone()
+                        depth = int(r1[0]) if r1 else 0
+                except Exception:
+                    depth = 0
+                try:
+                    async with pool.connection() as conn:
+                        cur2 = await conn.execute(
+                            "SELECT COUNT(*) FROM stock_sync_state WHERE dirty = TRUE"
+                        )
+                        r2 = await cur2.fetchone()
+                        lag = int(r2[0]) if r2 else 0
+                except Exception:
+                    lag = 0
+            metrics_cache["ts"] = now
+            metrics_cache["depth"] = depth
+            metrics_cache["lag"] = lag
+
         return PlainTextResponse(
-            metrics_registry.render_prometheus(),
+            metrics_registry.render_prometheus(
+                procrastinate_depth=int(metrics_cache["depth"]),
+                sync_lag_count=int(metrics_cache["lag"]),
+            ),
             media_type="text/plain; version=0.0.4",
         )
 

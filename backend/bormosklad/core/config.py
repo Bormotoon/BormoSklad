@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     db_pool_max_size: int = Field(default=16, alias="DB_POOL_MAX_SIZE")
 
     strict_remap_gzip: bool = Field(default=False, alias="STRICT_REMAP_GZIP")
+    cors_origins: list[str] = Field(default_factory=list, alias="BORMOSKLAD_CORS_ORIGINS")
     allow_dev_tenant_header: bool = Field(
         default=False,
         alias="BORMOSKLAD_ALLOW_DEV_TENANT_HEADER",

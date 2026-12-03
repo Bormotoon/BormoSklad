@@ -86,6 +86,11 @@ def allocate_processing_output_costs(
     if mode == "remap_equal":
         weights = [max(1, qty_to_scaled_int(q)) for q in output_qtys]
     else:
+        if len(weight_coeffs) != len(output_qtys):
+            raise ValueError(
+                f"weight_coeffs length ({len(weight_coeffs)}) must match "
+                f"output_qtys length ({len(output_qtys)})"
+            )
         weights = [max(1, w) for w in weight_coeffs]
 
     allocated = bormosklad_core.allocate_overhead_largest_remainder(total_cost, weights)

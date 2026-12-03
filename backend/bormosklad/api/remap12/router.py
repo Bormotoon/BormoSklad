@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Annotated, Any, cast
 from uuid import UUID
 
+import orjson
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -838,8 +839,6 @@ async def remap_create_entity(
             headers=rl_headers,
         )
 
-    import orjson
-
     payload: Any = orjson.loads(raw_body)
     pool = request.app.state.db_pool
     base_url = get_settings().base_url
@@ -920,8 +919,6 @@ async def remap_update_entity(
 ) -> Response:
     rl_headers = check_rate_limit(auth)
     disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
-    import orjson
-
     raw = orjson.loads(await request.body())
     pool = request.app.state.db_pool
     base_url = get_settings().base_url

@@ -13,8 +13,9 @@ import sqlalchemy as sa
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.dialects import postgresql
 
-from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
+from bormosklad.core.db import execute_sa, fetch_all_sa, fetch_one_sa, tenant_tx
 from bormosklad.core.errors import AuthenticationError, ClosedPeriodError, PermissionDeniedError
 from bormosklad.core.uuid7 import uuid7
 
@@ -27,24 +28,24 @@ metadata = sa.MetaData()
 roles_table = sa.Table(
     "roles",
     metadata,
-    sa.Column("id", sa.Uuid, primary_key=True),
-    sa.Column("tenant_id", sa.Uuid, nullable=False),
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
     sa.Column("name", sa.Text, nullable=False),
     sa.Column("can_view_cost", sa.Boolean, nullable=False),
-    sa.Column("permissions", sa.JSON, nullable=False),
+    sa.Column("permissions", postgresql.JSONB, nullable=False),
 )
 
 employees_table = sa.Table(
     "employees",
     metadata,
-    sa.Column("id", sa.Uuid, primary_key=True),
-    sa.Column("tenant_id", sa.Uuid, nullable=False),
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
     sa.Column("name", sa.Text, nullable=False),
     sa.Column("email", sa.Text, nullable=True),
     sa.Column("login", sa.Text, nullable=False),
-    sa.Column("role_id", sa.Uuid, nullable=True),
-    sa.Column("department_id", sa.Uuid, nullable=True),
-    sa.Column("allowed_warehouse_ids", sa.ARRAY(sa.Uuid), nullable=False),
+    sa.Column("role_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("department_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("allowed_warehouse_ids", sa.ARRAY(postgresql.UUID(as_uuid=True)), nullable=False),
     sa.Column("can_view_cost", sa.Boolean, nullable=False),
     sa.Column("archived", sa.Boolean, nullable=False),
     sa.Column("password_hash", sa.Text, nullable=True),
@@ -53,21 +54,21 @@ employees_table = sa.Table(
 audit_events_table = sa.Table(
     "audit_events",
     metadata,
-    sa.Column("id", sa.Uuid, primary_key=True),
-    sa.Column("tenant_id", sa.Uuid, primary_key=True),
-    sa.Column("actor_id", sa.Uuid, nullable=True),
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("actor_id", postgresql.UUID(as_uuid=True), nullable=True),
     sa.Column("entity_type", sa.Text, nullable=False),
-    sa.Column("entity_id", sa.Uuid, nullable=False),
+    sa.Column("entity_id", postgresql.UUID(as_uuid=True), nullable=False),
     sa.Column("action", sa.Text, nullable=False),
-    sa.Column("diff_json", sa.JSON, nullable=False),
+    sa.Column("diff_json", postgresql.JSONB, nullable=False),
     sa.Column("created_at", sa.DateTime(timezone=True), primary_key=True),
 )
 
 async_tasks_table = sa.Table(
     "async_tasks",
     metadata,
-    sa.Column("id", sa.Uuid, primary_key=True),
-    sa.Column("tenant_id", sa.Uuid, nullable=False),
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
     sa.Column("task_type", sa.Text, nullable=False),
     sa.Column("status", sa.Text, nullable=False),
     sa.Column("result_url", sa.Text, nullable=True),
@@ -391,13 +392,7 @@ async def record_audit_event(
         diff_json=Jsonb(diff_json or {}),
         created_at=datetime.now(UTC),
     )
-    await conn.execute(*_compile(stmt))
-
-
-def _compile(stmt: Any) -> tuple[Any, dict[str, Any]]:
-    from bormosklad.core.db import compile_sa
-
-    return compile_sa(stmt)
+    await execute_sa(conn, stmt)
 
 
 async def list_audit_events(

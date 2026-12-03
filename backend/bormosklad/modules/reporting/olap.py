@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID  # noqa: TC003
 
 import httpx
+import orjson
 from psycopg.rows import dict_row
 
 from bormosklad.core.db import tenant_tx
@@ -103,8 +104,6 @@ class ClickHouseTier3Exporter:
             raise BormoSkladError(f"Invalid ClickHouse table name: {table!r}", code=4020)
         if not rows:
             return 0
-        import orjson
-
         body = b"\n".join(orjson.dumps(r) for r in rows)
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(

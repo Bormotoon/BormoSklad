@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
-from typing import Any
+from typing import Any, cast
 
 _REDACTED = "***REDACTED***"
 _SENSITIVE_KEYS = frozenset(
@@ -23,16 +23,24 @@ _SENSITIVE_KEYS = frozenset(
 )
 
 
+def _sanitize_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        return sanitize_log_record(cast("dict[str, Any]", val))
+    if isinstance(val, list):
+        return [_sanitize_value(item) for item in cast("list[Any]", val)]
+    if isinstance(val, tuple):
+        return tuple(_sanitize_value(item) for item in cast("tuple[Any, ...]", val))
+    return val
+
+
 def sanitize_log_record(record: dict[str, Any]) -> dict[str, Any]:
     """Strip tokens and PII from structured log records."""
     out: dict[str, Any] = {}
     for k, v in record.items():
         if k.lower() in _SENSITIVE_KEYS:
             out[k] = _REDACTED
-        elif isinstance(v, dict):
-            out[k] = sanitize_log_record(v)  # type: ignore[arg-type]
         else:
-            out[k] = v
+            out[k] = _sanitize_value(v)
     return out
 
 

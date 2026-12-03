@@ -129,6 +129,20 @@ async def update_document(
         return await docs_repo.get_document_by_id(conn, tenant_id, document_id)
 
 
+async def delete_document_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    document_id: UUID,
+) -> bool:
+    """Unpost (if applicable) and soft-delete a document inside an existing `tenant_tx`."""
+    current = await docs_repo.get_document_by_id(conn, tenant_id, document_id)
+    if current is None:
+        return False
+    if current.applicable:
+        await unpost_document_in_tx(conn, tenant_id, current)
+    return await docs_repo.soft_delete_document(conn, tenant_id, document_id)
+
+
 async def delete_document(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
@@ -136,12 +150,7 @@ async def delete_document(
 ) -> bool:
     """Unpost (if applicable) and soft-delete a document."""
     async with tenant_tx(pool, tenant_id) as conn:
-        current = await docs_repo.get_document_by_id(conn, tenant_id, document_id)
-        if current is None:
-            return False
-        if current.applicable:
-            await unpost_document_in_tx(conn, tenant_id, current)
-        return await docs_repo.soft_delete_document(conn, tenant_id, document_id)
+        return await delete_document_in_tx(conn, tenant_id, document_id)
 
 
 async def _get_tenant_settings(
