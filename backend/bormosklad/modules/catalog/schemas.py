@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID  # noqa: TC003
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bormosklad.core.money import MinorMoney, Qty
 
@@ -20,6 +20,7 @@ ContractType = Literal["Sales", "Commission"]
 class WarehouseCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     code: str | None = Field(default=None, max_length=64)
+    description: str | None = None
     address_storage: bool = False
     archived: bool = False
 
@@ -27,8 +28,16 @@ class WarehouseCreate(BaseModel):
 class WarehouseUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     code: str | None = Field(default=None, max_length=64)
+    description: str | None = None
     address_storage: bool | None = None
     archived: bool | None = None
+
+    @field_validator("name", "address_storage", "archived", mode="before")
+    @classmethod
+    def _reject_null_not_null_fields(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError("Field cannot be null")
+        return value
 
 
 class WarehouseRead(BaseModel):
@@ -38,6 +47,7 @@ class WarehouseRead(BaseModel):
     tenant_id: UUID
     name: str
     code: str | None
+    description: str | None = None
     address_storage: bool
     archived: bool
 
@@ -86,6 +96,26 @@ class AssortmentUpdate(BaseModel):
     bundle_overhead_minor: MinorMoney | None = Field(default=None, ge=0)
     attributes_json: dict[str, Any] | None = None
     archived: bool | None = None
+
+    @field_validator(
+        "name",
+        "uom_code",
+        "weight_grams",
+        "volume_ml",
+        "buy_price_minor",
+        "sale_prices",
+        "barcodes",
+        "tracking_type",
+        "bundle_overhead_minor",
+        "attributes_json",
+        "archived",
+        mode="before",
+    )
+    @classmethod
+    def _reject_null_not_null_fields(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError("Field cannot be null")
+        return value
 
 
 class AssortmentRead(BaseModel):

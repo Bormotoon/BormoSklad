@@ -7,6 +7,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 create_exception!(bormosklad_core, BormoSkladCostingError, PyValueError);
+create_exception!(bormosklad_core, BormoSkladPrintingError, PyValueError);
 create_exception!(bormosklad_core, RemapFilterSyntaxError, PyValueError);
 
 #[pymodule]
@@ -14,6 +15,10 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "BormoSkladCostingError",
         py.get_type::<BormoSkladCostingError>(),
+    )?;
+    m.add(
+        "BormoSkladPrintingError",
+        py.get_type::<BormoSkladPrintingError>(),
     )?;
     m.add(
         "RemapFilterSyntaxError",

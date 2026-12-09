@@ -1,4 +1,6 @@
-use std::collections::VecDeque;
+use std::cmp::{Ordering, Reverse};
+use std::collections::binary_heap::PeekMut;
+use std::collections::{BinaryHeap, VecDeque};
 
 use pyo3::prelude::*;
 
@@ -89,6 +91,7 @@ pub struct ReplayResult {
     pub remaining_layers: Vec<CostLayerInput>,
     pub final_qty_scaled: i64,
     pub final_cost_minor: i64,
+    pub last_outward_unit_cost_minor: i64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +100,10 @@ pub enum CostingError {
     InvalidDirection(i8),
     #[error("invalid quantity {0}: must be > 0")]
     InvalidQuantity(i64),
+    #[error("invalid unit cost {0}: must be >= 0")]
+    InvalidCost(i64),
+    #[error("invalid initial state: {0}")]
+    InvalidInitialState(&'static str),
     #[error("arithmetic overflow during costing calculation")]
     Overflow,
     #[error("weights must be non-negative and have positive sum when overhead != 0")]
@@ -170,18 +177,102 @@ pub fn run_deterministic_fifo_with_deficit(
     moves: Vec<LedgerMoveInput>,
     initial_deficit_qty_scaled: i64,
 ) -> Result<ReplayResult, CostingError> {
-    let mut queue: VecDeque<CostLayerInput> = initial_layers
-        .into_iter()
-        .filter(|l| l.remaining_qty_scaled > 0)
-        .collect();
+    run_deterministic_fifo_with_state(initial_layers, moves, initial_deficit_qty_scaled, 0)
+}
+
+fn validate_initial_layers(
+    initial_layers: Vec<CostLayerInput>,
+    initial_deficit_qty_scaled: i64,
+    initial_last_outward_unit_cost_minor: i64,
+) -> Result<Vec<CostLayerInput>, CostingError> {
+    if initial_deficit_qty_scaled < 0 {
+        return Err(CostingError::InvalidInitialState(
+            "initial_deficit_qty_scaled must be >= 0",
+        ));
+    }
+    if initial_last_outward_unit_cost_minor < 0 {
+        return Err(CostingError::InvalidCost(
+            initial_last_outward_unit_cost_minor,
+        ));
+    }
+    let mut open_init: Vec<CostLayerInput> = Vec::with_capacity(initial_layers.len());
+    for l in initial_layers {
+        if l.remaining_qty_scaled < 0 {
+            return Err(CostingError::InvalidQuantity(l.remaining_qty_scaled));
+        }
+        if l.unit_cost_minor < 0 {
+            return Err(CostingError::InvalidCost(l.unit_cost_minor));
+        }
+        if l.remaining_qty_scaled > 0 {
+            open_init.push(l);
+        }
+    }
+    if !open_init.is_empty() && initial_deficit_qty_scaled > 0 {
+        return Err(CostingError::InvalidInitialState(
+            "cannot have both open initial layers and initial deficit",
+        ));
+    }
+    Ok(open_init)
+}
+
+fn summarize_layers(
+    layers: &[CostLayerInput],
+    deficit_qty_scaled: i64,
+) -> Result<(i64, i64), CostingError> {
+    let mut final_qty_i128: i128 = 0;
+    let mut final_cost_i128: i128 = 0;
+    for layer in layers {
+        final_qty_i128 = final_qty_i128
+            .checked_add(i128::from(layer.remaining_qty_scaled))
+            .ok_or(CostingError::Overflow)?;
+        let layer_val = layer_value(layer.remaining_qty_scaled, layer.unit_cost_minor)?;
+        final_cost_i128 = final_cost_i128
+            .checked_add(layer_val)
+            .ok_or(CostingError::Overflow)?;
+    }
+    final_qty_i128 = final_qty_i128
+        .checked_sub(i128::from(deficit_qty_scaled))
+        .ok_or(CostingError::Overflow)?;
+    Ok((
+        i64::try_from(final_qty_i128).map_err(|_| CostingError::Overflow)?,
+        i64::try_from(final_cost_i128).map_err(|_| CostingError::Overflow)?,
+    ))
+}
+
+/// Deterministic chronological FIFO replay with initial deficit and last outward unit cost.
+///
+/// # Errors
+/// Returns `CostingError` on invalid input or integer overflow.
+pub fn run_deterministic_fifo_with_state(
+    initial_layers: Vec<CostLayerInput>,
+    moves: Vec<LedgerMoveInput>,
+    initial_deficit_qty_scaled: i64,
+    initial_last_outward_unit_cost_minor: i64,
+) -> Result<ReplayResult, CostingError> {
+    let mut open_init = validate_initial_layers(
+        initial_layers,
+        initial_deficit_qty_scaled,
+        initial_last_outward_unit_cost_minor,
+    )?;
+    open_init.sort_by(|a, b| {
+        a.receipt_ts_micros
+            .cmp(&b.receipt_ts_micros)
+            .then_with(|| a.layer_seq.cmp(&b.layer_seq))
+    });
+    let mut queue: VecDeque<CostLayerInput> = open_init.into();
 
     let mut line_costs: Vec<(i64, i64, bool)> = Vec::with_capacity(moves.len());
-    let mut last_outward_unit_cost: i64 = 0;
-    let mut deficit_qty_scaled: i64 = initial_deficit_qty_scaled.max(0);
+    let mut last_outward_unit_cost: i64 = initial_last_outward_unit_cost_minor;
+    let mut deficit_qty_scaled: i64 = initial_deficit_qty_scaled;
 
     for mv in moves {
         if mv.qty_scaled <= 0 {
             return Err(CostingError::InvalidQuantity(mv.qty_scaled));
+        }
+        if let Some(c) = mv.inward_unit_cost_minor
+            && c < 0
+        {
+            return Err(CostingError::InvalidCost(c));
         }
         match mv.direction {
             1 => {
@@ -212,19 +303,7 @@ pub fn run_deterministic_fifo_with_deficit(
                     let Some(front) = queue.front_mut() else {
                         break;
                     };
-                    let take = need.min(front.remaining_qty_scaled);
-                    let old_rem = front.remaining_qty_scaled;
-                    let new_rem = old_rem - take;
-                    let old_val = layer_value(old_rem, front.unit_cost_minor)?;
-                    let new_val = layer_value(new_rem, front.unit_cost_minor)?;
-                    let layer_cost = old_val - new_val;
-                    total_cost_i128 = total_cost_i128
-                        .checked_add(layer_cost)
-                        .ok_or(CostingError::Overflow)?;
-
-                    front.remaining_qty_scaled = new_rem;
-                    need -= take;
-
+                    consume_from_layer(front, &mut need, &mut total_cost_i128)?;
                     if front.remaining_qty_scaled == 0 {
                         queue.pop_front();
                     }
@@ -240,9 +319,11 @@ pub fn run_deterministic_fifo_with_deficit(
                     i64::try_from(total_cost_i128).map_err(|_| CostingError::Overflow)?;
                 let consumed = mv.qty_scaled - need;
                 if consumed > 0 {
-                    last_outward_unit_cost =
-                        i64::try_from((total_cost_i128 * QTY_SCALE) / i128::from(consumed))
-                            .unwrap_or(0);
+                    let scaled_num = total_cost_i128
+                        .checked_mul(QTY_SCALE)
+                        .ok_or(CostingError::Overflow)?;
+                    last_outward_unit_cost = i64::try_from(scaled_num / i128::from(consumed))
+                        .map_err(|_| CostingError::Overflow)?;
                 }
                 line_costs.push((mv.seq_id, total_cost, has_negative_cost));
             }
@@ -250,29 +331,16 @@ pub fn run_deterministic_fifo_with_deficit(
         }
     }
 
-    let mut final_qty_i128: i128 = 0;
-    let mut final_cost_i128: i128 = 0;
-    for layer in &queue {
-        final_qty_i128 = final_qty_i128
-            .checked_add(i128::from(layer.remaining_qty_scaled))
-            .ok_or(CostingError::Overflow)?;
-        let layer_val = layer_value(layer.remaining_qty_scaled, layer.unit_cost_minor)?;
-        final_cost_i128 = final_cost_i128
-            .checked_add(layer_val)
-            .ok_or(CostingError::Overflow)?;
-    }
-    final_qty_i128 = final_qty_i128
-        .checked_sub(i128::from(deficit_qty_scaled))
-        .ok_or(CostingError::Overflow)?;
-
-    let final_qty_scaled = i64::try_from(final_qty_i128).map_err(|_| CostingError::Overflow)?;
-    let final_cost_minor = i64::try_from(final_cost_i128).map_err(|_| CostingError::Overflow)?;
+    let remaining_layers: Vec<CostLayerInput> = queue.into_iter().collect();
+    let (final_qty_scaled, final_cost_minor) =
+        summarize_layers(&remaining_layers, deficit_qty_scaled)?;
 
     Ok(ReplayResult {
         line_costs,
-        remaining_layers: queue.into_iter().collect(),
+        remaining_layers,
         final_qty_scaled,
         final_cost_minor,
+        last_outward_unit_cost_minor: last_outward_unit_cost,
     })
 }
 
@@ -293,10 +361,6 @@ pub fn allocate_overhead_exact(
             Err(CostingError::InvalidWeights)
         };
     }
-    if total_overhead_minor == 0 {
-        return Ok(vec![0; weights.len()]);
-    }
-
     let mut total_weight: i128 = 0;
     for &w in weights {
         if w < 0 {
@@ -305,6 +369,9 @@ pub fn allocate_overhead_exact(
         total_weight = total_weight
             .checked_add(i128::from(w))
             .ok_or(CostingError::Overflow)?;
+    }
+    if total_overhead_minor == 0 {
+        return Ok(vec![0; weights.len()]);
     }
     if total_weight == 0 {
         return Err(CostingError::InvalidWeights);
@@ -351,18 +418,47 @@ pub fn allocate_overhead_exact(
 /// # Errors
 /// Raises `BormoSkladCostingError` on invalid input or integer overflow.
 #[pyfunction]
-#[pyo3(signature = (initial_layers, moves, initial_deficit_qty_scaled=0))]
+#[pyo3(signature = (initial_layers, moves, initial_deficit_qty_scaled=0, initial_last_outward_unit_cost_minor=0))]
 pub fn replay_fifo_batch(
     py: Python<'_>,
     initial_layers: Vec<CostLayerInput>,
     moves: Vec<LedgerMoveInput>,
     initial_deficit_qty_scaled: i64,
+    initial_last_outward_unit_cost_minor: i64,
 ) -> PyResult<ReplayResult> {
     // Release the GIL so asyncio / Granian event loops continue serving I/O concurrently.
     py.allow_threads(|| {
-        run_deterministic_fifo_with_deficit(initial_layers, moves, initial_deficit_qty_scaled)
+        run_deterministic_fifo_with_state(
+            initial_layers,
+            moves,
+            initial_deficit_qty_scaled,
+            initial_last_outward_unit_cost_minor,
+        )
     })
     .map_err(|err| BormoSkladCostingError::new_err(err.to_string()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FefoEntry {
+    expiry_key: i32,
+    receipt_ts_micros: i64,
+    layer_seq: i64,
+    layer: CostLayerInput,
+}
+
+impl Ord for FefoEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.expiry_key
+            .cmp(&other.expiry_key)
+            .then_with(|| self.receipt_ts_micros.cmp(&other.receipt_ts_micros))
+            .then_with(|| self.layer_seq.cmp(&other.layer_seq))
+    }
+}
+
+impl PartialOrd for FefoEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Deterministic chronological FEFO replay (`expiry_date_days ASC`, `None` last).
@@ -373,7 +469,7 @@ pub fn run_deterministic_fefo(
     initial_layers: Vec<CostLayerInput>,
     moves: Vec<LedgerMoveInput>,
 ) -> Result<ReplayResult, CostingError> {
-    run_deterministic_fefo_with_deficit(initial_layers, moves, 0)
+    run_deterministic_fefo_with_state(initial_layers, moves, 0, 0)
 }
 
 /// Deterministic chronological FEFO replay with optional initial negative-stock deficit.
@@ -385,18 +481,48 @@ pub fn run_deterministic_fefo_with_deficit(
     moves: Vec<LedgerMoveInput>,
     initial_deficit_qty_scaled: i64,
 ) -> Result<ReplayResult, CostingError> {
-    let mut layers: Vec<CostLayerInput> = initial_layers
+    run_deterministic_fefo_with_state(initial_layers, moves, initial_deficit_qty_scaled, 0)
+}
+
+/// Deterministic chronological FEFO replay with `BinaryHeap` (`O((M+L) log L)`).
+///
+/// # Errors
+/// Returns `CostingError` on invalid input or integer overflow.
+pub fn run_deterministic_fefo_with_state(
+    initial_layers: Vec<CostLayerInput>,
+    moves: Vec<LedgerMoveInput>,
+    initial_deficit_qty_scaled: i64,
+    initial_last_outward_unit_cost_minor: i64,
+) -> Result<ReplayResult, CostingError> {
+    let open_init = validate_initial_layers(
+        initial_layers,
+        initial_deficit_qty_scaled,
+        initial_last_outward_unit_cost_minor,
+    )?;
+    let mut heap: BinaryHeap<Reverse<FefoEntry>> = open_init
         .into_iter()
-        .filter(|l| l.remaining_qty_scaled > 0)
+        .map(|l| {
+            Reverse(FefoEntry {
+                expiry_key: l.expiry_date_days.unwrap_or(i32::MAX),
+                receipt_ts_micros: l.receipt_ts_micros,
+                layer_seq: l.layer_seq,
+                layer: l,
+            })
+        })
         .collect();
 
     let mut line_costs: Vec<(i64, i64, bool)> = Vec::with_capacity(moves.len());
-    let mut last_outward_unit_cost: i64 = 0;
-    let mut deficit_qty_scaled: i64 = initial_deficit_qty_scaled.max(0);
+    let mut last_outward_unit_cost: i64 = initial_last_outward_unit_cost_minor;
+    let mut deficit_qty_scaled: i64 = initial_deficit_qty_scaled;
 
     for mv in moves {
         if mv.qty_scaled <= 0 {
             return Err(CostingError::InvalidQuantity(mv.qty_scaled));
+        }
+        if let Some(c) = mv.inward_unit_cost_minor
+            && c < 0
+        {
+            return Err(CostingError::InvalidCost(c));
         }
         match mv.direction {
             1 => {
@@ -409,38 +535,34 @@ pub fn run_deterministic_fefo_with_deficit(
                     i64::try_from(total_cost_i128).map_err(|_| CostingError::Overflow)?;
 
                 if effective_qty > 0 {
-                    layers.push(CostLayerInput {
-                        layer_seq: mv.seq_id,
+                    heap.push(Reverse(FefoEntry {
+                        expiry_key: mv.expiry_date_days.unwrap_or(i32::MAX),
                         receipt_ts_micros: mv.moment_micros,
-                        remaining_qty_scaled: effective_qty,
-                        unit_cost_minor: unit_cost,
-                        expiry_date_days: mv.expiry_date_days,
-                    });
+                        layer_seq: mv.seq_id,
+                        layer: CostLayerInput {
+                            layer_seq: mv.seq_id,
+                            receipt_ts_micros: mv.moment_micros,
+                            remaining_qty_scaled: effective_qty,
+                            unit_cost_minor: unit_cost,
+                            expiry_date_days: mv.expiry_date_days,
+                        },
+                    }));
                 }
                 line_costs.push((mv.seq_id, total_cost, false));
             }
             -1 => {
-                layers.sort_by(|a, b| {
-                    a.expiry_date_days
-                        .unwrap_or(i32::MAX)
-                        .cmp(&b.expiry_date_days.unwrap_or(i32::MAX))
-                        .then_with(|| a.receipt_ts_micros.cmp(&b.receipt_ts_micros))
-                        .then_with(|| a.layer_seq.cmp(&b.layer_seq))
-                });
-
                 let mut need = mv.qty_scaled;
                 let mut total_cost_i128: i128 = 0;
 
-                for layer in &mut layers {
-                    if need == 0 {
+                while need > 0 {
+                    let Some(mut top) = heap.peek_mut() else {
                         break;
+                    };
+                    consume_from_layer(&mut top.0.layer, &mut need, &mut total_cost_i128)?;
+                    if top.0.layer.remaining_qty_scaled == 0 {
+                        PeekMut::pop(top);
                     }
-                    if layer.remaining_qty_scaled == 0 {
-                        continue;
-                    }
-                    consume_from_layer(layer, &mut need, &mut total_cost_i128)?;
                 }
-                layers.retain(|l| l.remaining_qty_scaled > 0);
 
                 let has_negative_cost = need > 0;
                 if need > 0 {
@@ -452,9 +574,11 @@ pub fn run_deterministic_fefo_with_deficit(
                     i64::try_from(total_cost_i128).map_err(|_| CostingError::Overflow)?;
                 let consumed = mv.qty_scaled - need;
                 if consumed > 0 {
-                    last_outward_unit_cost =
-                        i64::try_from((total_cost_i128 * QTY_SCALE) / i128::from(consumed))
-                            .unwrap_or(0);
+                    let scaled_num = total_cost_i128
+                        .checked_mul(QTY_SCALE)
+                        .ok_or(CostingError::Overflow)?;
+                    last_outward_unit_cost = i64::try_from(scaled_num / i128::from(consumed))
+                        .map_err(|_| CostingError::Overflow)?;
                 }
                 line_costs.push((mv.seq_id, total_cost, has_negative_cost));
             }
@@ -462,26 +586,17 @@ pub fn run_deterministic_fefo_with_deficit(
         }
     }
 
-    let mut final_qty_i128: i128 = 0;
-    let mut final_cost_i128: i128 = 0;
-    for layer in &layers {
-        final_qty_i128 = final_qty_i128
-            .checked_add(i128::from(layer.remaining_qty_scaled))
-            .ok_or(CostingError::Overflow)?;
-        let layer_val = layer_value(layer.remaining_qty_scaled, layer.unit_cost_minor)?;
-        final_cost_i128 = final_cost_i128
-            .checked_add(layer_val)
-            .ok_or(CostingError::Overflow)?;
-    }
-    final_qty_i128 = final_qty_i128
-        .checked_sub(i128::from(deficit_qty_scaled))
-        .ok_or(CostingError::Overflow)?;
+    let mut entries: Vec<FefoEntry> = heap.into_iter().map(|r| r.0).collect();
+    entries.sort();
+    let layers: Vec<CostLayerInput> = entries.into_iter().map(|e| e.layer).collect();
+    let (final_qty_scaled, final_cost_minor) = summarize_layers(&layers, deficit_qty_scaled)?;
 
     Ok(ReplayResult {
         line_costs,
         remaining_layers: layers,
-        final_qty_scaled: i64::try_from(final_qty_i128).map_err(|_| CostingError::Overflow)?,
-        final_cost_minor: i64::try_from(final_cost_i128).map_err(|_| CostingError::Overflow)?,
+        final_qty_scaled,
+        final_cost_minor,
+        last_outward_unit_cost_minor: last_outward_unit_cost,
     })
 }
 
@@ -494,14 +609,40 @@ pub fn run_deterministic_avco(
     initial_cost_minor: i64,
     moves: Vec<LedgerMoveInput>,
 ) -> Result<ReplayResult, CostingError> {
+    run_deterministic_avco_with_state(initial_qty_scaled, initial_cost_minor, moves, 0)
+}
+
+/// Deterministic weighted-average (AVCO) replay with initial `last_outward_unit_cost_minor`.
+///
+/// # Errors
+/// Returns `CostingError` on invalid input or integer overflow.
+pub fn run_deterministic_avco_with_state(
+    initial_qty_scaled: i64,
+    initial_cost_minor: i64,
+    moves: Vec<LedgerMoveInput>,
+    initial_last_outward_unit_cost_minor: i64,
+) -> Result<ReplayResult, CostingError> {
+    if initial_cost_minor < 0 {
+        return Err(CostingError::InvalidCost(initial_cost_minor));
+    }
+    if initial_last_outward_unit_cost_minor < 0 {
+        return Err(CostingError::InvalidCost(
+            initial_last_outward_unit_cost_minor,
+        ));
+    }
     let mut stock_qty = i128::from(initial_qty_scaled);
     let mut total_cost = i128::from(initial_cost_minor);
     let mut line_costs: Vec<(i64, i64, bool)> = Vec::with_capacity(moves.len());
-    let mut last_outward_unit_cost: i64 = 0;
+    let mut last_outward_unit_cost: i64 = initial_last_outward_unit_cost_minor;
 
     for mv in moves {
         if mv.qty_scaled <= 0 {
             return Err(CostingError::InvalidQuantity(mv.qty_scaled));
+        }
+        if let Some(c) = mv.inward_unit_cost_minor
+            && c < 0
+        {
+            return Err(CostingError::InvalidCost(c));
         }
         match mv.direction {
             1 => {
@@ -541,21 +682,24 @@ pub fn run_deterministic_avco(
                         .checked_add(stock_qty / 2)
                         .ok_or(CostingError::Overflow)?
                         / stock_qty;
-                    (cost, mv_qty > stock_qty)
+                    (cost.min(total_cost), mv_qty > stock_qty)
                 };
 
                 if mv_qty > 0 && stock_qty > 0 {
                     let covered = mv_qty.min(stock_qty);
                     if covered > 0 {
-                        last_outward_unit_cost =
-                            i64::try_from((line_cost * QTY_SCALE) / covered).unwrap_or(0);
+                        let scaled_num = line_cost
+                            .checked_mul(QTY_SCALE)
+                            .ok_or(CostingError::Overflow)?;
+                        last_outward_unit_cost = i64::try_from(scaled_num / covered)
+                            .map_err(|_| CostingError::Overflow)?;
                     }
                 }
 
                 stock_qty = stock_qty
                     .checked_sub(mv_qty)
                     .ok_or(CostingError::Overflow)?;
-                total_cost = (total_cost - line_cost).max(0);
+                total_cost -= line_cost;
                 let line_cost_i64 = i64::try_from(line_cost).map_err(|_| CostingError::Overflow)?;
                 line_costs.push((mv.seq_id, line_cost_i64, has_negative));
             }
@@ -568,6 +712,7 @@ pub fn run_deterministic_avco(
         remaining_layers: Vec::new(),
         final_qty_scaled: i64::try_from(stock_qty).map_err(|_| CostingError::Overflow)?,
         final_cost_minor: i64::try_from(total_cost).map_err(|_| CostingError::Overflow)?,
+        last_outward_unit_cost_minor: last_outward_unit_cost,
     })
 }
 
@@ -576,15 +721,21 @@ pub fn run_deterministic_avco(
 /// # Errors
 /// Raises `BormoSkladCostingError` on invalid input or integer overflow.
 #[pyfunction]
-#[pyo3(signature = (initial_layers, moves, initial_deficit_qty_scaled=0))]
+#[pyo3(signature = (initial_layers, moves, initial_deficit_qty_scaled=0, initial_last_outward_unit_cost_minor=0))]
 pub fn replay_fefo_batch(
     py: Python<'_>,
     initial_layers: Vec<CostLayerInput>,
     moves: Vec<LedgerMoveInput>,
     initial_deficit_qty_scaled: i64,
+    initial_last_outward_unit_cost_minor: i64,
 ) -> PyResult<ReplayResult> {
     py.allow_threads(|| {
-        run_deterministic_fefo_with_deficit(initial_layers, moves, initial_deficit_qty_scaled)
+        run_deterministic_fefo_with_state(
+            initial_layers,
+            moves,
+            initial_deficit_qty_scaled,
+            initial_last_outward_unit_cost_minor,
+        )
     })
     .map_err(|err| BormoSkladCostingError::new_err(err.to_string()))
 }
@@ -594,14 +745,23 @@ pub fn replay_fefo_batch(
 /// # Errors
 /// Raises `BormoSkladCostingError` on invalid input or integer overflow.
 #[pyfunction]
+#[pyo3(signature = (initial_qty_scaled, initial_cost_minor, moves, initial_last_outward_unit_cost_minor=0))]
 pub fn replay_avco_batch(
     py: Python<'_>,
     initial_qty_scaled: i64,
     initial_cost_minor: i64,
     moves: Vec<LedgerMoveInput>,
+    initial_last_outward_unit_cost_minor: i64,
 ) -> PyResult<ReplayResult> {
-    py.allow_threads(|| run_deterministic_avco(initial_qty_scaled, initial_cost_minor, moves))
-        .map_err(|err| BormoSkladCostingError::new_err(err.to_string()))
+    py.allow_threads(|| {
+        run_deterministic_avco_with_state(
+            initial_qty_scaled,
+            initial_cost_minor,
+            moves,
+            initial_last_outward_unit_cost_minor,
+        )
+    })
+    .map_err(|err| BormoSkladCostingError::new_err(err.to_string()))
 }
 
 /// Allocates overhead across weights via Largest Remainder Method with GIL released.

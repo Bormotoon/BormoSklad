@@ -63,7 +63,12 @@ async def close_worker_pool() -> None:
 
 
 @worker_app.task(name="costing.repost_sku", queue="costing")
-async def repost_sku(tenant_id: str, warehouse_id: str, assortment_id: str) -> int:
+async def repost_sku(
+    tenant_id: str,
+    warehouse_id: str,
+    assortment_id: str,
+    recalc_from: str | None = None,
+) -> int:
     """Async FIFO/AVCO/FEFO backdated replay task."""
     t_id = UUID(tenant_id)
     w_id = UUID(warehouse_id)
@@ -72,6 +77,19 @@ async def repost_sku(tenant_id: str, warehouse_id: str, assortment_id: str) -> i
     t0 = time.monotonic_ns()
     async with tenant_tx(pool, t_id) as conn:
         await lock_stock_balances(conn, t_id, [(w_id, a_id)])
+        if recalc_from is not None:
+            mom = datetime.fromisoformat(recalc_from)
+            await conn.execute(
+                """
+                UPDATE stock_balances
+                SET recalc_from = COALESCE(LEAST(recalc_from, %s), %s)
+                WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                """,
+                (mom, mom, t_id, w_id, a_id),
+            )
+            from bormosklad.modules.costing.repository import mark_checkpoints_dirty_from
+
+            await mark_checkpoints_dirty_from(conn, t_id, w_id, a_id, mom)
         replayed = await replay_sku_from_checkpoint(
             conn,
             tenant_id=t_id,

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
 from psycopg.rows import dict_row
+from sqlalchemy.dialects import postgresql
 
 from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
 from bormosklad.core.errors import ClosedPeriodError
@@ -83,41 +84,50 @@ async def create_payment(
                     f"Payment {payload.doc_type} at {effective_moment.isoformat()} "
                     f"is in closed period"
                 )
+        values_dict = {
+            "id": uuid7(),
+            "tenant_id": tenant_id,
+            "doc_type": payload.doc_type,
+            "doc_number": payload.doc_number,
+            "moment": payload.moment or now,
+            "applicable": payload.applicable,
+            "organization_id": payload.organization_id,
+            "counterparty_id": payload.counterparty_id,
+            "contract_id": payload.contract_id,
+            "article_id": payload.article_id,
+            "linked_doc_id": payload.linked_doc_id,
+            "amount_minor": payload.amount_minor,
+            "direction": direction,
+            "purpose": payload.purpose,
+            "sync_id": payload.sync_id,
+            "is_active": True,
+            "created_at": now,
+        }
         if payload.sync_id is not None:
-            existing_stmt = sa.select(finance_ledger_table).where(
-                finance_ledger_table.c.tenant_id == tenant_id,
-                finance_ledger_table.c.doc_type == payload.doc_type,
-                finance_ledger_table.c.sync_id == payload.sync_id,
+            stmt = (
+                postgresql.insert(finance_ledger_table)
+                .values(**values_dict)
+                .on_conflict_do_nothing(index_elements=["tenant_id", "doc_type", "sync_id"])
+                .returning(*finance_ledger_table.c)
             )
-            existing = await fetch_one_sa(conn, existing_stmt)
-            if existing is not None:
+            row = await fetch_one_sa(conn, stmt)
+            if row is None:
+                existing_stmt = sa.select(finance_ledger_table).where(
+                    finance_ledger_table.c.tenant_id == tenant_id,
+                    finance_ledger_table.c.doc_type == payload.doc_type,
+                    finance_ledger_table.c.sync_id == payload.sync_id,
+                )
+                existing = await fetch_one_sa(conn, existing_stmt)
+                assert existing is not None
                 return PaymentRead.model_validate(existing)
-
-        stmt = (
-            sa.insert(finance_ledger_table)
-            .values(
-                id=uuid7(),
-                tenant_id=tenant_id,
-                doc_type=payload.doc_type,
-                doc_number=payload.doc_number,
-                moment=payload.moment or now,
-                applicable=payload.applicable,
-                organization_id=payload.organization_id,
-                counterparty_id=payload.counterparty_id,
-                contract_id=payload.contract_id,
-                article_id=payload.article_id,
-                linked_doc_id=payload.linked_doc_id,
-                amount_minor=payload.amount_minor,
-                direction=direction,
-                purpose=payload.purpose,
-                sync_id=payload.sync_id,
-                is_active=True,
-                created_at=now,
+        else:
+            stmt = (
+                sa.insert(finance_ledger_table)
+                .values(**values_dict)
+                .returning(*finance_ledger_table.c)
             )
-            .returning(*finance_ledger_table.c)
-        )
-        row = await fetch_one_sa(conn, stmt)
-        assert row is not None
+            row = await fetch_one_sa(conn, stmt)
+            assert row is not None
 
         if payload.applicable and payload.counterparty_id is not None:
             delta = payload.amount_minor * direction

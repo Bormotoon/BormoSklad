@@ -34,7 +34,7 @@ def render_document_pdf_bytes(
     """Render a primary document PDF, enforcing `can_view_cost` masking."""
     sanitized = document_data if can_view_cost else _strip_cost(document_data)
     data_json = orjson.dumps(sanitized, default=str).decode("utf-8")
-    return bytes(bormosklad_core.render_document_pdf(template_name, data_json))
+    return bormosklad_core.render_document_pdf(template_name, data_json)
 
 
 async def enrich_document_for_print(

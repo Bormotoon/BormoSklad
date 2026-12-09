@@ -1,5 +1,6 @@
 from bormosklad_core._native import (
     BormoSkladCostingError,
+    BormoSkladPrintingError,
     CostLayerInput,
     FilterClause,
     LedgerMoveInput,
@@ -18,6 +19,7 @@ from bormosklad_core._native import (
 
 __all__ = [
     "BormoSkladCostingError",
+    "BormoSkladPrintingError",
     "CostLayerInput",
     "FilterClause",
     "LedgerMoveInput",

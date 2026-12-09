@@ -19,6 +19,7 @@ from bormosklad.api.v2.deps import (
     require_scope,
 )
 from bormosklad.core.db import fetch_all_sa, tenant_tx
+from bormosklad.core.errors import BormoSkladError
 from bormosklad.modules.docs import repository as docs_repo
 from bormosklad.modules.docs.scenarios import ScenarioCreate, ScenarioRead, create_scenario
 from bormosklad.modules.docs.schemas import (
@@ -34,12 +35,18 @@ from bormosklad.modules.docs.service import (
     list_document_states,
 )
 from bormosklad.modules.docs.tables import documents_table
-from bormosklad.modules.iam.rbac import check_employee_abac
+from bormosklad.modules.iam import repository as iam_repo
+from bormosklad.modules.iam.rbac import check_employee_abac, enforce_closed_period
 from bormosklad.modules.printing.service import (
     enrich_document_for_print,
     render_document_pdf_bytes,
 )
-from bormosklad.services.posting import create_document, delete_document, update_document
+from bormosklad.services.posting import (
+    create_document,
+    delete_document,
+    delete_document_in_tx,
+    update_document,
+)
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -355,6 +362,9 @@ async def api_trash_document(
     auth: AuthDep,
 ) -> None:
     async with tenant_tx(pool, auth.tenant_id) as conn:
+        tenant = await iam_repo.get_tenant_by_id(conn, auth.tenant_id)
+        if tenant is not None and not tenant.trash_enabled:
+            raise BormoSkladError("Trash is disabled for this tenant", code=1051)
         existing = await docs_repo.get_document_by_id(conn, auth.tenant_id, document_id)
         if existing is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
@@ -367,7 +377,7 @@ async def api_trash_document(
                 entity_department_id=existing.department_id,
                 shared=existing.shared,
             )
-        ok = await docs_repo.soft_delete_document(conn, auth.tenant_id, document_id)
+        ok = await delete_document_in_tx(conn, auth.tenant_id, document_id)
     if not ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
 
@@ -385,7 +395,7 @@ async def api_restore_document(
     async with tenant_tx(pool, auth.tenant_id) as conn:
         cur = await conn.execute(
             """
-            SELECT warehouse_id, department_id, shared
+            SELECT doc_type, moment, warehouse_id, department_id, shared
             FROM documents
             WHERE tenant_id = %s AND id = %s AND deleted_at IS NOT NULL
             """,
@@ -399,10 +409,11 @@ async def api_restore_document(
                 conn,
                 tenant_id=auth.tenant_id,
                 employee_id=auth.actor_id,
-                warehouse_id=row[0],
-                entity_department_id=row[1],
-                shared=bool(row[2]),
+                warehouse_id=row[2],
+                entity_department_id=row[3],
+                shared=bool(row[4]),
             )
+        await enforce_closed_period(conn, auth.tenant_id, str(row[0]), row[1])
         await conn.execute(
             """
             UPDATE documents

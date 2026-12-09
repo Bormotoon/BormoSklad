@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import sqlalchemy as sa
 from psycopg.types.json import Jsonb
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from bormosklad.core.db import execute_sa, fetch_all_sa, fetch_one_sa
 from bormosklad.core.money import QTY_SCALE, MinorMoney, qty_to_scaled_int
@@ -152,44 +153,68 @@ async def insert_document(
         )
     )
 
-    stmt = (
-        sa.insert(documents_table)
-        .values(
-            id=doc_id,
-            tenant_id=tenant_id,
-            doc_type=payload.doc_type,
-            doc_number=payload.doc_number,
-            moment=payload.moment or now,
-            applicable=False,  # Posting transitions applicable False -> True via posting service.
-            state_id=payload.state_id,
-            organization_id=payload.organization_id,
-            counterparty_id=payload.counterparty_id,
-            contract_id=payload.contract_id,
-            project_id=payload.project_id,
-            warehouse_id=payload.warehouse_id,
-            target_wh_id=payload.target_wh_id,
-            currency_code=payload.currency_code,
-            currency_rate=payload.currency_rate,
-            vat_enabled=payload.vat_enabled,
-            vat_included=payload.vat_included,
-            sum_minor=sum_minor,
-            overhead_minor=payload.overhead_minor,
-            overhead_dist=payload.overhead_dist,
-            reserve_mode=payload.reserve_mode,
-            sync_id=payload.sync_id,
-            external_code=payload.external_code,
-            attributes_json=Jsonb(payload.attributes_json),
-            owner_id=payload.owner_id,
-            department_id=payload.department_id,
-            shared=payload.shared,
-            revision=1,
-            created_at=now,
-            updated_at=now,
+    values_dict = {
+        "id": doc_id,
+        "tenant_id": tenant_id,
+        "doc_type": payload.doc_type,
+        "doc_number": payload.doc_number,
+        "moment": payload.moment or now,
+        "applicable": False,  # Posting transitions applicable False -> True via posting service.
+        "state_id": payload.state_id,
+        "organization_id": payload.organization_id,
+        "counterparty_id": payload.counterparty_id,
+        "contract_id": payload.contract_id,
+        "project_id": payload.project_id,
+        "warehouse_id": payload.warehouse_id,
+        "target_wh_id": payload.target_wh_id,
+        "currency_code": payload.currency_code,
+        "currency_rate": payload.currency_rate,
+        "vat_enabled": payload.vat_enabled,
+        "vat_included": payload.vat_included,
+        "sum_minor": sum_minor,
+        "overhead_minor": payload.overhead_minor,
+        "overhead_dist": payload.overhead_dist,
+        "reserve_mode": payload.reserve_mode,
+        "sync_id": payload.sync_id,
+        "external_code": payload.external_code,
+        "attributes_json": Jsonb(payload.attributes_json),
+        "owner_id": payload.owner_id,
+        "department_id": payload.department_id,
+        "shared": payload.shared,
+        "revision": 1,
+        "created_at": now,
+        "updated_at": now,
+    }
+    if payload.sync_id is not None:
+        stmt = (
+            pg_insert(documents_table)
+            .values(**values_dict)
+            .on_conflict_do_nothing(index_elements=["tenant_id", "doc_type", "sync_id"])
+            .returning(*documents_table.c)
         )
-        .returning(*documents_table.c)
-    )
-    doc_row = await fetch_one_sa(conn, stmt)
-    assert doc_row is not None
+        doc_row = await fetch_one_sa(conn, stmt)
+        if doc_row is None:
+            existing = await get_document_by_sync_id(
+                conn, tenant_id, payload.doc_type, payload.sync_id
+            )
+            if existing is not None:
+                return existing
+            # Soft-deleted record with same sync_id: fetch without deleted_at filter
+            raw_row = await fetch_one_sa(
+                conn,
+                sa.select(documents_table).where(
+                    documents_table.c.tenant_id == tenant_id,
+                    documents_table.c.doc_type == payload.doc_type,
+                    documents_table.c.sync_id == payload.sync_id,
+                ),
+            )
+            assert raw_row is not None
+            lines = await get_document_lines(conn, tenant_id, raw_row["id"])
+            return DocumentRead.model_validate({**raw_row, "positions": lines})
+    else:
+        stmt = sa.insert(documents_table).values(**values_dict).returning(*documents_table.c)
+        doc_row = await fetch_one_sa(conn, stmt)
+        assert doc_row is not None
 
     lines = await _replace_lines(conn, tenant_id, doc_id, payload.positions)
 
@@ -223,6 +248,7 @@ async def _replace_lines(
             "assortment_id": line.assortment_id,
             "lot_id": line.lot_id,
             "slot_id": line.slot_id,
+            "target_slot_id": line.target_slot_id,
             "quantity": line.quantity,
             "reserve_qty": line.reserve_qty,
             "intransit_qty": line.intransit_qty,

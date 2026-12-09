@@ -16,14 +16,20 @@ const OPERATORS: [&str; 10] = ["!=", "<=", ">=", "~=", "=~", "!~", "=", "<", ">"
 fn split_unescaped_semicolons(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\'
-            && let Some(&next) = chars.peek()
-            && next == ';'
-        {
-            current.push(';');
-            chars.next();
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            if ch == ';' || ch == '\\' {
+                current.push(ch);
+            } else {
+                current.push('\\');
+                current.push(ch);
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
             continue;
         }
         if ch == ';' {
@@ -32,8 +38,28 @@ fn split_unescaped_semicolons(raw: &str) -> Vec<String> {
             current.push(ch);
         }
     }
+    if escaped {
+        current.push('\\');
+    }
     parts.push(current);
     parts
+}
+
+fn is_valid_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if idx == 8 || idx == 13 || idx == 18 || idx == 23 {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
 }
 
 fn normalize_field_name(raw_field: &str) -> Option<String> {
@@ -41,7 +67,7 @@ fn normalize_field_name(raw_field: &str) -> Option<String> {
         && let Some((_, tail)) = raw_field.rsplit_once("/metadata/attributes/")
     {
         let uuid_part = tail.trim();
-        if !uuid_part.is_empty() && uuid_part.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        if is_valid_uuid(uuid_part) {
             return Some(format!("attr.{uuid_part}"));
         }
         return None;
@@ -92,7 +118,7 @@ pub fn parse_filter_clauses(raw: &str) -> Result<Vec<FilterClause>, String> {
         };
 
         let raw_field = part[..pos].trim();
-        let value = part[pos + op.len()..].trim();
+        let value = &part[pos + op.len()..];
 
         let Some(field) = normalize_field_name(raw_field) else {
             return Err(format!("invalid filter field name: '{raw_field}'"));

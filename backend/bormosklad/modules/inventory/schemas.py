@@ -26,6 +26,7 @@ class LedgerEntryCreate(BaseModel):
     direction: Literal[1, -1]
     qty_delta: Qty
     inward_unit_cost_minor: MinorMoney | None = None
+    inward_total_cost_minor: MinorMoney | None = None
     computed_cost_minor: MinorMoney = MinorMoney(0)
     orig_doc_line_id: UUID | None = None
     linked_ledger_seq: int | None = None

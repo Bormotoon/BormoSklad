@@ -14,6 +14,7 @@ warehouses_table = sa.Table(
     sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
     sa.Column("name", sa.Text, nullable=False),
     sa.Column("code", sa.Text, nullable=True),
+    sa.Column("description", sa.Text, nullable=True),
     sa.Column("address_storage", sa.Boolean, nullable=False),
     sa.Column("archived", sa.Boolean, nullable=False),
 )
@@ -152,4 +153,18 @@ projects_table = sa.Table(
     sa.Column("description", sa.Text, nullable=True),
     sa.Column("archived", sa.Boolean, nullable=False),
     sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+entity_attribute_index_table = sa.Table(
+    "entity_attribute_index",
+    metadata,
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("entity_type", sa.Text, primary_key=True),
+    sa.Column("attribute_id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("entity_id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("val_text", sa.Text, nullable=True),
+    sa.Column("val_num", sa.Numeric(20, 6), nullable=True),
+    sa.Column("val_ts", sa.DateTime(timezone=True), nullable=True),
+    sa.Column("val_bool", sa.Boolean, nullable=True),
+    sa.Column("val_ref_id", postgresql.UUID(as_uuid=True), nullable=True),
 )

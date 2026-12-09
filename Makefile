@@ -31,7 +31,7 @@ arch-check: ## Verify modular monolith boundaries via import-linter
 	$(UV) run lint-imports
 
 test-rust: ## Run Rust unit tests and proptest property-based suites
-	$(CARGO) test --workspace
+	LD_LIBRARY_PATH="$$($(PYO3_PYTHON) -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR') or '')"):$$LD_LIBRARY_PATH" $(CARGO) test --workspace
 
 test-python: ## Run fast Python unit & Hypothesis tests (no DB required)
 	$(UV) run pytest -m unit

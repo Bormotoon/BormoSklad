@@ -89,7 +89,16 @@ async def compute_inventory_discrepancies(
             expected = slot_balances.get((a_id, s_id), Decimal("0"))
             seen_slots.add((a_id, s_id))
         else:
-            expected = wh_balances.get(a_id, Decimal("0"))
+            slotted_sum = sum(
+                (
+                    qty
+                    for (sa_id, ss_id), qty in slot_balances.items()
+                    if sa_id == a_id and ss_id is not None
+                ),
+                Decimal("0"),
+            )
+            expected = wh_balances.get(a_id, Decimal("0")) - slotted_sum
+            seen_slots.add((a_id, None))
             seen_assortments.add(a_id)
         delta = counted_qty - expected
         action = "enter" if delta > 0 else "loss" if delta < 0 else "match"
@@ -109,29 +118,53 @@ async def compute_inventory_discrepancies(
         has_slot_items = any(s_id is not None for _, s_id in aggregated)
         if has_slot_items:
             for (a_id, s_id), expected in slot_balances.items():
-                if expected > 0 and (a_id, s_id) not in seen_slots:
+                if expected != 0 and (a_id, s_id) not in seen_slots:
                     out.append(
                         InventoryDiscrepancy(
                             assortment_id=a_id,
                             slot_id=s_id,
                             expected_qty=expected,
                             counted_qty=Decimal("0"),
-                            delta_qty=expected,
-                            action="loss",
+                            delta_qty=abs(expected),
+                            action="enter" if expected < 0 else "loss",
+                            unit_cost_minor=MinorMoney(0),
+                        )
+                    )
+            for a_id, wh_exp in wh_balances.items():
+                if (a_id, None) in seen_slots:
+                    continue
+                slotted_sum = sum(
+                    (
+                        qty
+                        for (sa_id, ss_id), qty in slot_balances.items()
+                        if sa_id == a_id and ss_id is not None
+                    ),
+                    Decimal("0"),
+                )
+                unslotted_exp = wh_exp - slotted_sum
+                if unslotted_exp != 0:
+                    out.append(
+                        InventoryDiscrepancy(
+                            assortment_id=a_id,
+                            slot_id=None,
+                            expected_qty=unslotted_exp,
+                            counted_qty=Decimal("0"),
+                            delta_qty=abs(unslotted_exp),
+                            action="enter" if unslotted_exp < 0 else "loss",
                             unit_cost_minor=MinorMoney(0),
                         )
                     )
         else:
             for a_id, expected in wh_balances.items():
-                if expected > 0 and a_id not in seen_assortments:
+                if expected != 0 and a_id not in seen_assortments:
                     out.append(
                         InventoryDiscrepancy(
                             assortment_id=a_id,
                             slot_id=None,
                             expected_qty=expected,
                             counted_qty=Decimal("0"),
-                            delta_qty=expected,
-                            action="loss",
+                            delta_qty=abs(expected),
+                            action="enter" if expected < 0 else "loss",
                             unit_cost_minor=MinorMoney(0),
                         )
                     )

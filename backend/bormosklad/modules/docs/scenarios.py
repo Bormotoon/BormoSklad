@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import operator
+import re
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.outbox import enqueue_task
@@ -32,10 +33,10 @@ _OPS = {
 class ScenarioCreate(BaseModel):
     name: str
     trigger_doc_type: str
-    trigger_event: str
+    trigger_event: Literal["CREATE", "POST", "UNPOST"]
     condition_expr: str
     action_type: str
-    action_params: dict[str, Any] = {}
+    action_params: dict[str, Any] = Field(default_factory=dict)
 
 
 class ScenarioRead(BaseModel):
@@ -52,27 +53,56 @@ class ScenarioRead(BaseModel):
     enabled: bool
 
 
+def _find_leftmost_operator(expr: str) -> tuple[int, str] | None:
+    best_pos: int | None = None
+    best_sym: str | None = None
+    in_quote: str | None = None
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+            continue
+        for sym in ("==", "!=", ">=", "<=", ">", "<"):
+            if expr.startswith(sym, i):
+                best_pos = i
+                best_sym = sym
+                break
+        if best_pos is not None:
+            break
+        i += 1
+    return (best_pos, best_sym) if best_pos is not None and best_sym is not None else None
+
+
 def _eval_atomic_condition(expr: str, context: dict[str, Any]) -> bool:
     expr = expr.strip()
     if not expr or expr.lower() == "true":
         return True
-    for sym, fn in sorted(_OPS.items(), key=lambda x: -len(x[0])):
-        if sym in expr:
-            left, right = expr.split(sym, 1)
-            key = left.strip()
-            raw_expected = right.strip().strip("'\"")
-            actual = context.get(key)
-            if actual is None:
-                return False
-            if isinstance(actual, bool):
-                return bool(fn(actual, raw_expected.lower() == "true"))
-            if isinstance(actual, int | Decimal):
-                try:
-                    return bool(fn(Decimal(str(actual)), Decimal(raw_expected)))
-                except InvalidOperation:
-                    return False
-            return bool(fn(str(actual), raw_expected))
-    return False
+    found = _find_leftmost_operator(expr)
+    if found is None:
+        return False
+    pos, sym = found
+    fn = _OPS[sym]
+    key = expr[:pos].strip()
+    raw_expected = expr[pos + len(sym) :].strip().strip("'\"")
+    actual = context.get(key)
+    if actual is None:
+        return False
+    if isinstance(actual, bool):
+        return bool(fn(actual, raw_expected.lower() == "true"))
+    if isinstance(actual, int | Decimal):
+        try:
+            return bool(fn(Decimal(str(actual)), Decimal(raw_expected)))
+        except InvalidOperation:
+            return False
+    return bool(fn(str(actual), raw_expected))
 
 
 def evaluate_safe_condition(expr: str, context: dict[str, Any]) -> bool:
@@ -80,9 +110,9 @@ def evaluate_safe_condition(expr: str, context: dict[str, Any]) -> bool:
     expr = expr.strip()
     if not expr or expr.lower() == "true":
         return True
-    or_parts = [p for p in expr.replace(" or ", " OR ").split(" OR ") if p.strip()]
+    or_parts = [p for p in re.split(r"\s+OR\s+", expr, flags=re.IGNORECASE) if p.strip()]
     for or_part in or_parts:
-        and_parts = [p for p in or_part.replace(" and ", " AND ").split(" AND ") if p.strip()]
+        and_parts = [p for p in re.split(r"\s+AND\s+", or_part, flags=re.IGNORECASE) if p.strip()]
         if and_parts and all(_eval_atomic_condition(ap, context) for ap in and_parts):
             return True
     return False
@@ -130,7 +160,7 @@ async def run_matching_scenarios(
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT name, condition_expr, action_type
+            SELECT name, condition_expr, action_type, action_params
             FROM automation_scenarios
             WHERE tenant_id = %s
               AND trigger_doc_type = %s
@@ -146,6 +176,7 @@ async def run_matching_scenarios(
         if evaluate_safe_condition(str(r["condition_expr"]), context):
             action_type = str(r["action_type"])
             name = str(r["name"])
+            action_params: dict[str, Any] = dict(r.get("action_params") or {})
             if action_type == "LOG_AUDIT":
                 raw_doc_id = context.get("doc_id")
                 entity_id = (
@@ -158,10 +189,17 @@ async def run_matching_scenarios(
                 await conn.execute(
                     """
                     INSERT INTO audit_events (
-                        id, tenant_id, actor_id, entity_type, entity_id, action
-                    ) VALUES (%s, %s, NULL, %s, %s, %s)
+                        id, tenant_id, actor_id, entity_type, entity_id, action, diff_json
+                    ) VALUES (%s, %s, NULL, %s, %s, %s, %s)
                     """,
-                    (uuid7(), tenant_id, doc_type, entity_id, f"scenario:{name}"),
+                    (
+                        uuid7(),
+                        tenant_id,
+                        doc_type,
+                        entity_id,
+                        f"scenario:{name}",
+                        Jsonb(action_params),
+                    ),
                 )
             elif action_type == "ENQUEUE_WEBHOOK":
                 raw_doc_id = context.get("doc_id")
@@ -180,8 +218,13 @@ async def run_matching_scenarios(
                         "tenant_id": str(tenant_id),
                         "entity_type": doc_type,
                         "entity_id": str(entity_id),
-                        "action": "UPDATE" if event == "POST" else "CREATE",
-                        "payload": {"scenario": name, "event": event, "doc_id": str(entity_id)},
+                        "action": "UPDATE" if event in ("POST", "UNPOST") else "CREATE",
+                        "payload": {
+                            "scenario": name,
+                            "event": event,
+                            "doc_id": str(entity_id),
+                            "params": action_params,
+                        },
                     },
                 )
             triggered.append(f"{name}:{action_type}")

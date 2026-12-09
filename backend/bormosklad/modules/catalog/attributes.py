@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
+from bormosklad.core.errors import BormoSkladError
 from bormosklad.core.uuid7 import uuid7
 
 if TYPE_CHECKING:
@@ -138,6 +139,20 @@ async def create_custom_entity(
         return CustomEntityRead.model_validate(row)
 
 
+def _parse_strict_bool(raw_val: Any) -> bool:
+    if isinstance(raw_val, bool):
+        return raw_val
+    if isinstance(raw_val, int) and raw_val in (0, 1):
+        return bool(raw_val)
+    if isinstance(raw_val, str):
+        low = raw_val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    raise BormoSkladError(f"Invalid boolean attribute value: {raw_val!r}", code=1030)
+
+
 async def sync_entity_attributes(
     conn: AsyncConnection,
     *,
@@ -149,26 +164,54 @@ async def sync_entity_attributes(
     """Sync `attributes_json` and `entity_attribute_index` for `is_indexed=TRUE` fields."""
     tbl_map = {
         "product": "assortment",
+        "variant": "assortment",
+        "bundle": "assortment",
+        "service": "assortment",
+        "consignment": "assortment",
         "assortment": "assortment",
         "counterparty": "counterparties",
         "document": "documents",
+        "customerorder": "documents",
+        "purchaseorder": "documents",
+        "supply": "documents",
+        "enter": "documents",
+        "salesreturn": "documents",
+        "demand": "documents",
+        "loss": "documents",
+        "purchasereturn": "documents",
+        "move": "documents",
+        "retaildemand": "documents",
+        "retailsalesreturn": "documents",
+        "processing": "documents",
+        "inventory": "documents",
     }
     target_tbl = tbl_map.get(entity_type)
     if target_tbl == "assortment":
         await conn.execute(
-            "UPDATE assortment SET attributes_json = %s WHERE tenant_id = %s AND id = %s",
+            "UPDATE assortment SET attributes_json = %s, updated_at = NOW() "
+            "WHERE tenant_id = %s AND id = %s",
             (Jsonb(attributes_json), tenant_id, entity_id),
         )
     elif target_tbl == "counterparties":
         await conn.execute(
-            "UPDATE counterparties SET attributes_json = %s WHERE tenant_id = %s AND id = %s",
+            "UPDATE counterparties SET attributes_json = %s, updated_at = NOW() "
+            "WHERE tenant_id = %s AND id = %s",
             (Jsonb(attributes_json), tenant_id, entity_id),
         )
     elif target_tbl == "documents":
         await conn.execute(
-            "UPDATE documents SET attributes_json = %s WHERE tenant_id = %s AND id = %s",
+            "UPDATE documents SET attributes_json = %s, updated_at = NOW() "
+            "WHERE tenant_id = %s AND id = %s",
             (Jsonb(attributes_json), tenant_id, entity_id),
         )
+
+    await conn.execute(
+        """
+        DELETE FROM entity_attribute_index
+        WHERE tenant_id = %s AND entity_type = %s AND entity_id = %s
+        """,
+        (tenant_id, entity_type, entity_id),
+    )
 
     stmt = sa.select(attribute_definitions_table).where(
         attribute_definitions_table.c.tenant_id == tenant_id,
@@ -179,13 +222,12 @@ async def sync_entity_attributes(
     if not defs:
         return
 
-    await conn.execute(
-        """
-        DELETE FROM entity_attribute_index
-        WHERE tenant_id = %s AND entity_type = %s AND entity_id = %s
-        """,
-        (tenant_id, entity_type, entity_id),
-    )
+    attr_ids: list[UUID] = []
+    val_texts: list[str | None] = []
+    val_nums: list[Decimal | None] = []
+    val_tss: list[datetime | None] = []
+    val_bools: list[bool | None] = []
+    val_refs: list[UUID | None] = []
 
     for d in defs:
         attr_id = d["id"]
@@ -202,35 +244,56 @@ async def sync_entity_attributes(
         val_bool: bool | None = None
         val_ref: UUID | None = None
 
-        if atype == "string":
-            val_text = str(raw_val)
-        elif atype in ("long", "double"):
-            val_num = Decimal(str(raw_val))
-        elif atype == "time":
-            val_ts = (
-                raw_val if isinstance(raw_val, datetime) else datetime.fromisoformat(str(raw_val))
-            )
-        elif atype == "boolean":
-            val_bool = bool(raw_val)
-        elif atype == "customentity":
-            val_ref = raw_val if isinstance(raw_val, UUID) else UUID(str(raw_val))
+        try:
+            if atype == "string":
+                val_text = str(raw_val)
+            elif atype in ("long", "double"):
+                val_num = Decimal(str(raw_val))
+            elif atype == "time":
+                val_ts = (
+                    raw_val
+                    if isinstance(raw_val, datetime)
+                    else datetime.fromisoformat(str(raw_val))
+                )
+            elif atype == "boolean":
+                val_bool = _parse_strict_bool(raw_val)
+            elif atype == "customentity":
+                val_ref = raw_val if isinstance(raw_val, UUID) else UUID(str(raw_val))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise BormoSkladError(
+                f"Invalid value {raw_val!r} for attribute {d['name']!r} ({atype})",
+                code=1030,
+            ) from exc
 
+        attr_ids.append(attr_id)
+        val_texts.append(val_text)
+        val_nums.append(val_num)
+        val_tss.append(val_ts)
+        val_bools.append(val_bool)
+        val_refs.append(val_ref)
+
+    if attr_ids:
         await conn.execute(
             """
             INSERT INTO entity_attribute_index (
                 tenant_id, entity_type, entity_id, attribute_id,
                 val_text, val_num, val_ts, val_bool, val_ref_id
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            )
+            SELECT %s, %s, %s, v.attr_id, v.val_text, v.val_num, v.val_ts, v.val_bool, v.val_ref
+            FROM unnest(
+                %s::uuid[], %s::text[], %s::numeric(20,6)[],
+                %s::timestamptz[], %s::boolean[], %s::uuid[]
+            ) AS v(attr_id, val_text, val_num, val_ts, val_bool, val_ref)
             """,
             (
                 tenant_id,
                 entity_type,
                 entity_id,
-                attr_id,
-                val_text,
-                val_num,
-                val_ts,
-                val_bool,
-                val_ref,
+                attr_ids,
+                val_texts,
+                val_nums,
+                val_tss,
+                val_bools,
+                val_refs,
             ),
         )

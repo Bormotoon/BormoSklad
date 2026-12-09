@@ -1,10 +1,11 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bormosklad_core::costing::{
     CostLayerInput, LedgerMoveInput, QTY_SCALE, allocate_overhead_exact, run_deterministic_avco,
-    run_deterministic_fefo, run_deterministic_fefo_with_deficit, run_deterministic_fifo,
-    run_deterministic_fifo_with_deficit,
+    run_deterministic_avco_with_state, run_deterministic_fefo, run_deterministic_fefo_with_state,
+    run_deterministic_fifo, run_deterministic_fifo_with_deficit, run_deterministic_fifo_with_state,
 };
+use bormosklad_core::remap_filter::parse_filter_clauses;
 use proptest::prelude::*;
 
 proptest! {
@@ -95,10 +96,11 @@ proptest! {
         let full = run_deterministic_fefo(Vec::new(), moves.clone()).expect("fefo full");
         let prefix = run_deterministic_fefo(Vec::new(), moves[..split_at].to_vec()).expect("prefix");
         let init_deficit = (-prefix.final_qty_scaled).max(0);
-        let suffix = run_deterministic_fefo_with_deficit(
+        let suffix = run_deterministic_fefo_with_state(
             prefix.remaining_layers,
             moves[split_at..].to_vec(),
             init_deficit,
+            prefix.last_outward_unit_cost_minor,
         )
         .expect("suffix");
 
@@ -133,10 +135,11 @@ proptest! {
         let split_at = split_ratio.min(moves.len() - 1);
         let full = run_deterministic_avco(0, 0, moves.clone()).expect("avco full");
         let prefix = run_deterministic_avco(0, 0, moves[..split_at].to_vec()).expect("prefix");
-        let suffix = run_deterministic_avco(
+        let suffix = run_deterministic_avco_with_state(
             prefix.final_qty_scaled,
             prefix.final_cost_minor,
             moves[split_at..].to_vec(),
+            prefix.last_outward_unit_cost_minor,
         )
         .expect("suffix");
 
@@ -200,6 +203,52 @@ proptest! {
         prop_assert_eq!(fefo.final_qty_scaled, running_qty);
         prop_assert_eq!(total_inward_cost, fefo_out + i128::from(fefo.final_cost_minor));
     }
+
+    /// Sales return across checkpoint preserves last_outward_unit_cost_minor.
+    #[test]
+    fn fifo_sales_return_across_checkpoint_matches_full(
+        in_qty in 2_i64..=20_i64,
+        out_qty in 1_i64..=10_i64,
+        ret_qty in 1_i64..=5_i64,
+        unit_cost in 100_i64..=50_000_i64,
+    ) {
+        let q_scale = i64::try_from(QTY_SCALE).expect("fits i64");
+        let sell = out_qty.min(in_qty);
+        let ret = ret_qty.min(sell);
+        let moves = vec![
+            LedgerMoveInput::new(1, 100, 1, in_qty * q_scale, Some(unit_cost), false, None),
+            LedgerMoveInput::new(2, 200, -1, sell * q_scale, None, false, None),
+            LedgerMoveInput::new(3, 300, 1, ret * q_scale, None, true, None),
+        ];
+        let full = run_deterministic_fifo(Vec::new(), moves.clone()).expect("full");
+        let prefix = run_deterministic_fifo_with_state(Vec::new(), moves[..2].to_vec(), 0, 0)
+            .expect("prefix");
+        let suffix = run_deterministic_fifo_with_state(
+            prefix.remaining_layers,
+            moves[2..].to_vec(),
+            0,
+            prefix.last_outward_unit_cost_minor,
+        )
+        .expect("suffix");
+        prop_assert_eq!(full.final_qty_scaled, suffix.final_qty_scaled);
+        prop_assert_eq!(full.final_cost_minor, suffix.final_cost_minor);
+        prop_assert_eq!(full.line_costs[2], suffix.line_costs[0]);
+    }
+
+    /// Zero overhead with negative weights must still return InvalidWeights.
+    #[test]
+    fn overhead_rejects_negative_weights_even_when_total_zero(
+        neg_w in -1000_i64..=-1_i64,
+        pos_w in 0_i64..=1000_i64,
+    ) {
+        prop_assert!(allocate_overhead_exact(0, &[pos_w, neg_w]).is_err());
+    }
+
+    /// Remap filter parser never panics on arbitrary ASCII/UTF-8 strings.
+    #[test]
+    fn remap_filter_never_panics(s in ".*") {
+        let _ = parse_filter_clauses(&s);
+    }
 }
 
 #[test]
@@ -240,5 +289,8 @@ fn replay_20k_moves_under_1s() {
     let res = run_deterministic_fifo(Vec::new(), moves).expect("20k replay");
     let elapsed = start.elapsed();
     assert_eq!(res.line_costs.len(), 20_000);
-    assert!(elapsed.as_secs_f64() < 1.0, "20k replay took {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "20k replay took {elapsed:?}"
+    );
 }

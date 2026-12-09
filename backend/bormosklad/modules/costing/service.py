@@ -63,7 +63,9 @@ async def post_costing_moves(
     for move in moves:
         key = (move.warehouse_id, move.assortment_id)
         bal = working_balances[key]
-        is_backdated = bal.last_moment is not None and moment < bal.last_moment
+        is_backdated = (bal.recalc_from is not None) or (
+            bal.last_moment is not None and moment < bal.last_moment
+        )
 
         if is_backdated:
             if stock_policy == "STRICT_BLOCK" and move.direction == -1:
@@ -150,23 +152,57 @@ async def post_costing_moves(
             effective_qty = (
                 max(Decimal("0"), bal.stock_qty + move.qty) if bal.stock_qty < 0 else move.qty
             )
-            total_cost = calc_line_cost_minor(effective_qty, unit_cost)
+            if move.inward_total_cost_minor is not None and effective_qty == move.qty:
+                total_cost = move.inward_total_cost_minor
+            else:
+                total_cost = calc_line_cost_minor(effective_qty, unit_cost)
 
             if costing_method == "FIFO" and effective_qty > 0:
                 seq = ledger_seq_by_line[move.doc_line_id]
-                await repository.insert_cost_layer(
-                    conn,
-                    tenant_id=tenant_id,
-                    warehouse_id=move.warehouse_id,
-                    assortment_id=move.assortment_id,
-                    lot_id=move.lot_id,
-                    expiry_date=move.expiry_date,
-                    source_ledger_seq=seq,
-                    receipt_moment=moment,
-                    initial_qty=effective_qty,
-                    remaining_qty=effective_qty,
-                    unit_cost_minor=unit_cost,
-                )
+                base_cost = calc_line_cost_minor(effective_qty, unit_cost)
+                rem = int(total_cost) - int(base_cost)
+                if rem != 0 and effective_qty > Decimal("1"):
+                    main_qty = effective_qty - Decimal("1")
+                    await repository.insert_cost_layer(
+                        conn,
+                        tenant_id=tenant_id,
+                        warehouse_id=move.warehouse_id,
+                        assortment_id=move.assortment_id,
+                        lot_id=move.lot_id,
+                        expiry_date=move.expiry_date,
+                        source_ledger_seq=seq,
+                        receipt_moment=moment,
+                        initial_qty=main_qty,
+                        remaining_qty=main_qty,
+                        unit_cost_minor=unit_cost,
+                    )
+                    await repository.insert_cost_layer(
+                        conn,
+                        tenant_id=tenant_id,
+                        warehouse_id=move.warehouse_id,
+                        assortment_id=move.assortment_id,
+                        lot_id=move.lot_id,
+                        expiry_date=move.expiry_date,
+                        source_ledger_seq=seq,
+                        receipt_moment=moment,
+                        initial_qty=Decimal("1"),
+                        remaining_qty=Decimal("1"),
+                        unit_cost_minor=MinorMoney(unit_cost + rem),
+                    )
+                else:
+                    await repository.insert_cost_layer(
+                        conn,
+                        tenant_id=tenant_id,
+                        warehouse_id=move.warehouse_id,
+                        assortment_id=move.assortment_id,
+                        lot_id=move.lot_id,
+                        expiry_date=move.expiry_date,
+                        source_ledger_seq=seq,
+                        receipt_moment=moment,
+                        initial_qty=effective_qty,
+                        remaining_qty=effective_qty,
+                        unit_cost_minor=unit_cost,
+                    )
 
             bal.stock_qty = bal.stock_qty + move.qty
             bal.total_cost_minor = MinorMoney(bal.total_cost_minor + total_cost)
@@ -237,7 +273,7 @@ async def post_costing_moves(
         has_negative = to_consume > 0
         computed_cost = MinorMoney(total_consumed_cost)
         bal.stock_qty = bal.stock_qty - move.qty
-        bal.total_cost_minor = MinorMoney(remaining_layers_cost)
+        bal.total_cost_minor = MinorMoney(max(0, bal.total_cost_minor - total_consumed_cost))
         bal.last_moment = moment
 
         results.append(

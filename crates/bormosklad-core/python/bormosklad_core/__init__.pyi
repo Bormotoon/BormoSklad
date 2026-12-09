@@ -1,4 +1,5 @@
 class BormoSkladCostingError(ValueError): ...
+class BormoSkladPrintingError(ValueError): ...
 class RemapFilterSyntaxError(ValueError): ...
 
 class CostLayerInput:
@@ -42,6 +43,7 @@ class ReplayResult:
     remaining_layers: list[CostLayerInput]
     final_qty_scaled: int
     final_cost_minor: int
+    last_outward_unit_cost_minor: int
 
 class FilterClause:
     field: str
@@ -52,16 +54,19 @@ def replay_fifo_batch(
     initial_layers: list[CostLayerInput],
     moves: list[LedgerMoveInput],
     initial_deficit_qty_scaled: int = 0,
+    initial_last_outward_unit_cost_minor: int = 0,
 ) -> ReplayResult: ...
 def replay_fefo_batch(
     initial_layers: list[CostLayerInput],
     moves: list[LedgerMoveInput],
     initial_deficit_qty_scaled: int = 0,
+    initial_last_outward_unit_cost_minor: int = 0,
 ) -> ReplayResult: ...
 def replay_avco_batch(
     initial_qty_scaled: int,
     initial_cost_minor: int,
     moves: list[LedgerMoveInput],
+    initial_last_outward_unit_cost_minor: int = 0,
 ) -> ReplayResult: ...
 def allocate_overhead_largest_remainder(
     total_overhead_minor: int,

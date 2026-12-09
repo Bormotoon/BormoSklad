@@ -51,6 +51,7 @@ class PostingMoveInput(BaseModel):
     direction: Literal[1, -1]
     qty: Qty
     inward_unit_cost_minor: MinorMoney | None = None
+    inward_total_cost_minor: MinorMoney | None = None
     tracking_type: TrackingType = "NONE"
     is_sales_return: bool = False
 

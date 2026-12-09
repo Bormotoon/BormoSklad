@@ -64,6 +64,7 @@ document_lines_table = sa.Table(
     sa.Column("assortment_id", postgresql.UUID(as_uuid=True), nullable=False),
     sa.Column("lot_id", postgresql.UUID(as_uuid=True), nullable=True),
     sa.Column("slot_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("target_slot_id", postgresql.UUID(as_uuid=True), nullable=True),
     sa.Column("quantity", sa.Numeric(18, 6), nullable=False),
     sa.Column("reserve_qty", sa.Numeric(18, 6), nullable=False),
     sa.Column("intransit_qty", sa.Numeric(18, 6), nullable=False),
@@ -83,4 +84,30 @@ document_links_table = sa.Table(
     sa.Column("parent_doc_id", postgresql.UUID(as_uuid=True), primary_key=True),
     sa.Column("child_doc_id", postgresql.UUID(as_uuid=True), primary_key=True),
     sa.Column("link_type", sa.Text, primary_key=True),
+)
+
+document_commitment_releases_table = sa.Table(
+    "document_commitment_releases",
+    metadata,
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("document_id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("order_doc_id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("warehouse_id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("assortment_id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("commitment_type", sa.Text, primary_key=True),
+    sa.Column("released_qty", sa.Numeric(18, 6), nullable=False),
+)
+
+automation_scenarios_table = sa.Table(
+    "automation_scenarios",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("trigger_doc_type", sa.Text, nullable=False),
+    sa.Column("trigger_event", sa.Text, nullable=False),
+    sa.Column("condition_expr", sa.Text, nullable=False),
+    sa.Column("action_type", sa.Text, nullable=False),
+    sa.Column("action_params", postgresql.JSONB, nullable=False),
+    sa.Column("enabled", sa.Boolean, nullable=False),
 )

@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID  # noqa: TC003
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bormosklad.core.money import MinorMoney, Qty
 
@@ -34,6 +34,7 @@ class DocumentLineCreate(BaseModel):
     assortment_id: UUID
     lot_id: UUID | None = None
     slot_id: UUID | None = None
+    target_slot_id: UUID | None = None
     quantity: Qty = Field(gt=Decimal("0"))
     reserve_qty: Qty = Field(default=Qty(Decimal("0")), ge=Decimal("0"))
     intransit_qty: Qty = Field(default=Qty(Decimal("0")), ge=Decimal("0"))
@@ -53,6 +54,7 @@ class DocumentLineRead(BaseModel):
     assortment_id: UUID
     lot_id: UUID | None
     slot_id: UUID | None
+    target_slot_id: UUID | None = None
     quantity: Decimal
     reserve_qty: Decimal
     intransit_qty: Decimal
@@ -112,6 +114,25 @@ class DocumentUpdate(BaseModel):
     external_code: str | None = None
     attributes_json: dict[str, Any] | None = None
     positions: list[DocumentLineCreate] | None = None
+
+    @field_validator(
+        "doc_number",
+        "moment",
+        "applicable",
+        "vat_enabled",
+        "vat_included",
+        "overhead_minor",
+        "overhead_dist",
+        "reserve_mode",
+        "attributes_json",
+        "positions",
+        mode="before",
+    )
+    @classmethod
+    def _reject_null_not_null_fields(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError("Field cannot be null")
+        return value
 
 
 class DocumentRead(BaseModel):

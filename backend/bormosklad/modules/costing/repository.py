@@ -43,13 +43,10 @@ async def fetch_open_layers_for_update(
                 """
                 SELECT f.*
                 FROM fifo_cost_layers AS f
-                LEFT JOIN assortment AS a
-                  ON a.tenant_id = f.tenant_id AND a.id = f.lot_id
                 WHERE f.tenant_id = %s
                   AND f.warehouse_id = %s
                   AND f.assortment_id = %s
                   AND f.remaining_qty > 0
-                  AND (f.lot_id IS NULL OR COALESCE(a.archived, FALSE) = FALSE)
                 ORDER BY f.expiry_date ASC NULLS LAST,
                          f.receipt_moment ASC,
                          f.source_ledger_seq ASC

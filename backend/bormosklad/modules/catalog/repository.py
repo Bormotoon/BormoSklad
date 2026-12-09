@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import sqlalchemy as sa
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from bormosklad.core.db import execute_sa, fetch_all_sa, fetch_one_sa
 from bormosklad.core.errors import BormoSkladError
@@ -48,6 +49,7 @@ async def insert_warehouse(
             tenant_id=tenant_id,
             name=payload.name,
             code=payload.code,
+            description=payload.description,
             address_storage=payload.address_storage,
             archived=payload.archived,
         )
@@ -140,40 +142,50 @@ async def insert_assortment(
 
     item_id = uuid7()
     now = datetime.now(UTC)
-    stmt = (
-        sa.insert(assortment_table)
-        .values(
-            id=item_id,
-            tenant_id=tenant_id,
-            kind=payload.kind,
-            parent_id=payload.parent_id,
-            folder_id=payload.folder_id,
-            name=payload.name,
-            code=payload.code,
-            article=payload.article,
-            external_code=payload.external_code,
-            sync_id=payload.sync_id,
-            uom_code=payload.uom_code,
-            weight_grams=payload.weight_grams,
-            volume_ml=payload.volume_ml,
-            buy_price_minor=payload.buy_price_minor,
-            sale_prices=Jsonb(payload.sale_prices),
-            barcodes=Jsonb(payload.barcodes),
-            tracking_type=payload.tracking_type,
-            lot_label=payload.lot_label,
-            expiry_date=payload.expiry_date,
-            bundle_overhead_minor=payload.bundle_overhead_minor,
-            attributes_json=Jsonb(payload.attributes_json),
-            owner_id=payload.owner_id,
-            department_id=payload.department_id,
-            shared=payload.shared,
-            archived=payload.archived,
-            updated_at=now,
+    values_dict = {
+        "id": item_id,
+        "tenant_id": tenant_id,
+        "kind": payload.kind,
+        "parent_id": payload.parent_id,
+        "folder_id": payload.folder_id,
+        "name": payload.name,
+        "code": payload.code,
+        "article": payload.article,
+        "external_code": payload.external_code,
+        "sync_id": payload.sync_id,
+        "uom_code": payload.uom_code,
+        "weight_grams": payload.weight_grams,
+        "volume_ml": payload.volume_ml,
+        "buy_price_minor": payload.buy_price_minor,
+        "sale_prices": Jsonb(payload.sale_prices),
+        "barcodes": Jsonb(payload.barcodes),
+        "tracking_type": payload.tracking_type,
+        "lot_label": payload.lot_label,
+        "expiry_date": payload.expiry_date,
+        "bundle_overhead_minor": payload.bundle_overhead_minor,
+        "attributes_json": Jsonb(payload.attributes_json),
+        "owner_id": payload.owner_id,
+        "department_id": payload.department_id,
+        "shared": payload.shared,
+        "archived": payload.archived,
+        "updated_at": now,
+    }
+    if payload.sync_id is not None:
+        stmt = (
+            pg_insert(assortment_table)
+            .values(**values_dict)
+            .on_conflict_do_nothing(index_elements=["tenant_id", "sync_id"])
+            .returning(*assortment_table.c)
         )
-        .returning(*assortment_table.c)
-    )
-    row = await fetch_one_sa(conn, stmt)
-    assert row is not None
+        row = await fetch_one_sa(conn, stmt)
+        if row is None:
+            existing = await get_assortment_by_sync_id(conn, tenant_id, payload.sync_id)
+            assert existing is not None
+            return existing
+    else:
+        stmt = sa.insert(assortment_table).values(**values_dict).returning(*assortment_table.c)
+        row = await fetch_one_sa(conn, stmt)
+        assert row is not None
     return AssortmentRead.model_validate(row)
 
 
@@ -306,7 +318,23 @@ async def set_bundle_components(
         raise BormoSkladError(f"Assortment {bundle_id} is not a bundle", code=3012)
 
     cur = await conn.execute(
-        "SELECT 1 FROM stock_ledger WHERE tenant_id = %s AND assortment_id = %s LIMIT 1",
+        """
+        SELECT 1
+        FROM document_lines AS dl
+        JOIN documents AS d
+          ON d.tenant_id = dl.tenant_id AND d.id = dl.document_id
+        WHERE dl.tenant_id = %s
+          AND dl.assortment_id = %s
+          AND d.deleted_at IS NULL
+          AND (
+              d.applicable = TRUE
+              OR EXISTS (
+                  SELECT 1 FROM stock_ledger AS sl
+                  WHERE sl.tenant_id = dl.tenant_id AND sl.orig_doc_line_id = dl.id
+              )
+          )
+        LIMIT 1
+        """,
         (tenant_id, bundle_id),
     )
     if await cur.fetchone() is not None:
@@ -319,6 +347,8 @@ async def set_bundle_components(
         if any(c.component_id == bundle_id for c in components):
             raise BormoSkladError("Bundle cannot contain itself", code=3015)
         comp_ids = [c.component_id for c in components]
+        if len(set(comp_ids)) != len(comp_ids):
+            raise BormoSkladError("Duplicate component_id in bundle components", code=3016)
         async with conn.cursor(row_factory=dict_row) as ccur:
             await ccur.execute(
                 """
