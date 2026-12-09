@@ -37,6 +37,7 @@ from bormosklad.modules.docs.schemas import (
 from bormosklad.modules.docs.service import allocate_overhead
 from bormosklad.modules.iam.rbac import enforce_closed_period
 from bormosklad.modules.integrations.marketplaces.state_table import bump_sync_state_in_tx
+from bormosklad.modules.integrations.webhooks import enqueue_stock_webhook_deliveries
 from bormosklad.modules.inventory.lots_slots import (
     upsert_lot_slot_balances_batch,
     validate_tracking_codes,
@@ -308,11 +309,31 @@ async def post_document_in_tx(
 ) -> None:
     """Post a document inside an active `tenant_tx`."""
     t0 = time.monotonic_ns()
-    if doc.doc_type in ("processing", "inventory"):
-        raise BormoSkladError(
-            f"Document type '{doc.doc_type}' must be posted via its dedicated service",
-            code=3025,
+    if doc.doc_type == "inventory":
+        await _post_inventory_document(conn, tenant_id, doc)
+        await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
+        await run_matching_scenarios(
+            conn,
+            tenant_id=tenant_id,
+            doc_type=doc.doc_type,
+            event="POST",
+            context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
         )
+        metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
+        return
+
+    if doc.doc_type == "processing":
+        await _post_processing_document(conn, tenant_id, doc)
+        await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
+        await run_matching_scenarios(
+            conn,
+            tenant_id=tenant_id,
+            doc_type=doc.doc_type,
+            event="POST",
+            context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+        )
+        metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
+        return
 
     if doc.doc_type == "customerorder":
         await _post_customerorder(conn, tenant_id, doc)
@@ -448,8 +469,14 @@ async def post_document_in_tx(
     await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
     affected_items = list({item_id for _, item_id, _, _, _ in expanded})
     await bump_sync_state_in_tx(conn, tenant_id, doc.warehouse_id, affected_items)
+    await enqueue_stock_webhook_deliveries(
+        conn, tenant_id=tenant_id, warehouse_id=doc.warehouse_id, assortment_ids=affected_items
+    )
     if doc.doc_type == "move" and doc.target_wh_id is not None:
         await bump_sync_state_in_tx(conn, tenant_id, doc.target_wh_id, affected_items)
+        await enqueue_stock_webhook_deliveries(
+            conn, tenant_id=tenant_id, warehouse_id=doc.target_wh_id, assortment_ids=affected_items
+        )
     await run_matching_scenarios(
         conn,
         tenant_id=tenant_id,
@@ -1478,6 +1505,456 @@ async def unpost_document_in_tx(
         event="UNPOST",
         context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
     )
+
+
+async def _post_inventory_document(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    doc: DocumentRead,
+) -> None:
+    if doc.warehouse_id is None:
+        raise BormoSkladError("Document inventory requires warehouse_id", code=3020)
+    if not doc.positions:
+        return
+
+    costing_method, stock_policy = await _get_tenant_settings(conn, tenant_id)
+    locked = await lock_stock_balances(
+        conn,
+        tenant_id,
+        [(doc.warehouse_id, ln.assortment_id) for ln in doc.positions],
+    )
+
+    ledger_inputs: list[LedgerEntryCreate] = []
+    cost_moves: list[PostingMoveInput] = []
+    lot_slot_updates: list[tuple[UUID, UUID, UUID | None, UUID | None, Decimal]] = []
+
+    for line in doc.positions:
+        if line.slot_id is not None:
+            cur_slot = await conn.execute(
+                """
+                SELECT COALESCE(SUM(qty), 0)
+                FROM stock_lot_slot_balances
+                WHERE tenant_id = %s
+                  AND warehouse_id = %s
+                  AND assortment_id = %s
+                  AND slot_id = %s
+                  AND lot_id IS NOT DISTINCT FROM %s
+                """,
+                (tenant_id, doc.warehouse_id, line.assortment_id, line.slot_id, line.lot_id),
+            )
+            slot_row = await cur_slot.fetchone()
+            expected_qty = Decimal(slot_row[0]) if slot_row is not None else Decimal("0")
+        else:
+            expected_qty = locked[(doc.warehouse_id, line.assortment_id)].stock_qty
+
+        delta = line.quantity - expected_qty
+        if delta == Decimal("0"):
+            continue
+        direction = 1 if delta > Decimal("0") else -1
+        abs_qty = Qty(abs(delta))
+        unit_cost = line.price_minor if direction == 1 else None
+        total_cost = calc_line_cost_minor(abs_qty, line.price_minor) if direction == 1 else None
+
+        if line.lot_id is not None or line.slot_id is not None:
+            lot_slot_updates.append(
+                (
+                    doc.warehouse_id,
+                    line.assortment_id,
+                    line.lot_id,
+                    line.slot_id,
+                    delta,
+                )
+            )
+        ledger_inputs.append(
+            LedgerEntryCreate(
+                tenant_id=tenant_id,
+                warehouse_id=doc.warehouse_id,
+                slot_id=line.slot_id,
+                assortment_id=line.assortment_id,
+                lot_id=line.lot_id,
+                document_id=doc.id,
+                doc_line_id=line.id,
+                doc_revision=doc.revision,
+                doc_type="inventory",
+                moment=doc.moment,
+                direction=direction,
+                qty_delta=abs_qty,
+                inward_unit_cost_minor=unit_cost,
+                inward_total_cost_minor=total_cost,
+                orig_doc_line_id=line.id,
+            )
+        )
+        cost_moves.append(
+            PostingMoveInput(
+                warehouse_id=doc.warehouse_id,
+                assortment_id=line.assortment_id,
+                lot_id=line.lot_id,
+                slot_id=line.slot_id,
+                expiry_date=None,
+                doc_line_id=line.id,
+                direction=direction,
+                qty=abs_qty,
+                inward_unit_cost_minor=unit_cost,
+                inward_total_cost_minor=total_cost,
+                tracking_type="NONE",
+                is_sales_return=False,
+            )
+        )
+
+    if not ledger_inputs:
+        return
+
+    if lot_slot_updates:
+        await upsert_lot_slot_balances_batch(conn, tenant_id=tenant_id, entries=lot_slot_updates)
+
+    appended = await append_ledger_entries(conn, ledger_inputs)
+    seq_by_line = {e.doc_line_id: e.seq_id for e in appended}
+    snaps = {
+        k: CostBalanceSnapshot(
+            warehouse_id=v.warehouse_id,
+            assortment_id=v.assortment_id,
+            stock_qty=v.stock_qty,
+            total_cost_minor=v.total_cost_minor,
+            last_moment=v.last_moment,
+            recalc_from=v.recalc_from,
+        )
+        for k, v in locked.items()
+    }
+    cost_out = await post_costing_moves(
+        conn,
+        tenant_id=tenant_id,
+        moment=doc.moment,
+        costing_method=costing_method,
+        stock_policy=stock_policy,
+        moves=cost_moves,
+        balances=snaps,
+        ledger_seq_by_line=seq_by_line,
+    )
+    if cost_out.line_results:
+        await conn.execute(
+            """
+            UPDATE stock_ledger AS sl
+            SET computed_cost_minor = v.cost_minor
+            FROM unnest(%s::bigint[], %s::bigint[]) AS v(seq_id, cost_minor)
+            WHERE sl.tenant_id = %s AND sl.seq_id = v.seq_id
+            """,
+            (
+                [seq_by_line[r.doc_line_id] for r in cost_out.line_results],
+                [r.computed_cost_minor for r in cost_out.line_results],
+                tenant_id,
+            ),
+        )
+        await conn.execute(
+            """
+            UPDATE document_lines AS dl
+            SET computed_cost_minor = v.cost_minor, has_negative_cost = v.has_neg
+            FROM unnest(%s::uuid[], %s::bigint[], %s::boolean[]) AS v(line_id, cost_minor, has_neg)
+            WHERE dl.tenant_id = %s AND dl.id = v.line_id
+            """,
+            (
+                [r.doc_line_id for r in cost_out.line_results],
+                [r.computed_cost_minor for r in cost_out.line_results],
+                [r.has_negative_cost for r in cost_out.line_results],
+                tenant_id,
+            ),
+        )
+    await update_stock_balances_batch(
+        conn,
+        tenant_id,
+        [
+            StockBalanceUpdate(
+                warehouse_id=b.warehouse_id,
+                assortment_id=b.assortment_id,
+                stock_qty=b.stock_qty,
+                total_cost_minor=b.total_cost_minor,
+                last_moment=b.last_moment,
+                recalc_from=b.recalc_from,
+            )
+            for b in cost_out.updated_balances
+        ],
+    )
+    await bump_sync_state_in_tx(
+        conn,
+        tenant_id,
+        doc.warehouse_id,
+        list({ln.assortment_id for ln in doc.positions}),
+    )
+
+
+async def _post_processing_document(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    doc: DocumentRead,
+) -> None:
+    if doc.warehouse_id is None:
+        raise BormoSkladError("Document processing requires warehouse_id", code=3020)
+    target_wh_id = doc.target_wh_id or doc.warehouse_id
+
+    materials: list[tuple[UUID, Qty]] = []
+    products: list[tuple[UUID, Qty, int]] = []
+    plan_overhead = MinorMoney(0)
+
+    raw_plan_id = doc.attributes_json.get("plan_id")
+    if raw_plan_id is not None:
+        plan_uuid = UUID(str(raw_plan_id))
+        vol = Decimal(str(doc.attributes_json.get("volume", "1")))
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "SELECT * FROM processing_plans WHERE tenant_id = %s AND id = %s",
+                (tenant_id, plan_uuid),
+            )
+            p_row = await cur.fetchone()
+            if p_row is None:
+                raise BormoSkladError(f"Processing plan {plan_uuid} not found", code=3061)
+            await cur.execute(
+                "SELECT COALESCE(SUM(labor_cost_minor), 0) AS labor_sum "
+                "FROM processing_stages WHERE tenant_id = %s AND plan_id = %s",
+                (tenant_id, plan_uuid),
+            )
+            s_row = await cur.fetchone()
+            labor_sum = int(s_row["labor_sum"]) if s_row is not None else 0
+            plan_overhead = MinorMoney(int(p_row["processing_overhead_minor"]) + labor_sum)
+            materials = [
+                (UUID(str(m["assortment_id"])), Qty(Decimal(str(m["quantity"])) * vol))
+                for m in p_row["materials_json"]
+            ]
+            products = [
+                (
+                    UUID(str(p["assortment_id"])),
+                    Qty(Decimal(str(p["quantity"])) * vol),
+                    int(p.get("cost_weight", 100)),
+                )
+                for p in p_row["products_json"]
+            ]
+    else:
+        for m in doc.attributes_json.get("materials", []):
+            materials.append((UUID(str(m["assortment_id"])), Qty(Decimal(str(m["quantity"])))))
+        raw_prods = doc.attributes_json.get("products")
+        if raw_prods:
+            for p in raw_prods:
+                products.append(
+                    (
+                        UUID(str(p["assortment_id"])),
+                        Qty(Decimal(str(p["quantity"]))),
+                        int(p.get("cost_weight", 100)),
+                    )
+                )
+        else:
+            products = [(ln.assortment_id, Qty(ln.quantity), 100) for ln in doc.positions]
+
+    all_keys: list[tuple[UUID, UUID]] = [(doc.warehouse_id, m_id) for m_id, _ in materials] + [
+        (target_wh_id, p_id) for p_id, _, _ in products
+    ]
+    if not all_keys:
+        return
+
+    costing_method, stock_policy = await _get_tenant_settings(conn, tenant_id)
+    locked = await lock_stock_balances(conn, tenant_id, all_keys)
+    snaps = {
+        k: CostBalanceSnapshot(
+            warehouse_id=v.warehouse_id,
+            assortment_id=v.assortment_id,
+            stock_qty=v.stock_qty,
+            total_cost_minor=v.total_cost_minor,
+            last_moment=v.last_moment,
+            recalc_from=v.recalc_from,
+        )
+        for k, v in locked.items()
+    }
+
+    total_input_cost = MinorMoney(0)
+    if materials:
+        mat_ledger: list[LedgerEntryCreate] = []
+        mat_moves: list[PostingMoveInput] = []
+        for m_id, m_qty in materials:
+            syn_id = uuid7()
+            mat_ledger.append(
+                LedgerEntryCreate(
+                    tenant_id=tenant_id,
+                    warehouse_id=doc.warehouse_id,
+                    slot_id=None,
+                    assortment_id=m_id,
+                    lot_id=None,
+                    document_id=doc.id,
+                    doc_line_id=syn_id,
+                    doc_revision=doc.revision,
+                    doc_type="processing",
+                    moment=doc.moment,
+                    direction=-1,
+                    qty_delta=m_qty,
+                    inward_unit_cost_minor=None,
+                    inward_total_cost_minor=None,
+                    orig_doc_line_id=syn_id,
+                )
+            )
+            mat_moves.append(
+                PostingMoveInput(
+                    warehouse_id=doc.warehouse_id,
+                    assortment_id=m_id,
+                    lot_id=None,
+                    slot_id=None,
+                    expiry_date=None,
+                    doc_line_id=syn_id,
+                    direction=-1,
+                    qty=m_qty,
+                    inward_unit_cost_minor=None,
+                    inward_total_cost_minor=None,
+                    tracking_type="NONE",
+                    is_sales_return=False,
+                )
+            )
+        appended_mat = await append_ledger_entries(conn, mat_ledger)
+        mat_seq = {e.doc_line_id: e.seq_id for e in appended_mat}
+        mat_out = await post_costing_moves(
+            conn,
+            tenant_id=tenant_id,
+            moment=doc.moment,
+            costing_method=costing_method,
+            stock_policy=stock_policy,
+            moves=mat_moves,
+            balances=snaps,
+            ledger_seq_by_line=mat_seq,
+        )
+        await conn.execute(
+            """
+            UPDATE stock_ledger AS sl
+            SET computed_cost_minor = v.cost_minor
+            FROM unnest(%s::bigint[], %s::bigint[]) AS v(seq_id, cost_minor)
+            WHERE sl.tenant_id = %s AND sl.seq_id = v.seq_id
+            """,
+            (
+                [mat_seq[r.doc_line_id] for r in mat_out.line_results],
+                [r.computed_cost_minor for r in mat_out.line_results],
+                tenant_id,
+            ),
+        )
+        total_input_cost = MinorMoney(sum(int(r.computed_cost_minor) for r in mat_out.line_results))
+        await update_stock_balances_batch(
+            conn,
+            tenant_id,
+            [
+                StockBalanceUpdate(
+                    warehouse_id=b.warehouse_id,
+                    assortment_id=b.assortment_id,
+                    stock_qty=b.stock_qty,
+                    total_cost_minor=b.total_cost_minor,
+                    last_moment=b.last_moment,
+                    recalc_from=b.recalc_from,
+                )
+                for b in mat_out.updated_balances
+            ],
+        )
+        for b in mat_out.updated_balances:
+            snaps[(b.warehouse_id, b.assortment_id)] = CostBalanceSnapshot(
+                warehouse_id=b.warehouse_id,
+                assortment_id=b.assortment_id,
+                stock_qty=b.stock_qty,
+                total_cost_minor=b.total_cost_minor,
+                last_moment=b.last_moment,
+                recalc_from=b.recalc_from,
+            )
+
+    if products:
+        total_ovh = MinorMoney(int(doc.overhead_minor) + int(plan_overhead))
+        allocated = allocate_processing_output_costs(
+            total_input_cost,
+            total_ovh,
+            [q for _, q, _ in products],
+            [w for _, _, w in products],
+            mode=(
+                "weighted" if doc.attributes_json.get("cost_mode") == "weighted" else "remap_equal"
+            ),
+        )
+        prod_ledger: list[LedgerEntryCreate] = []
+        prod_moves: list[PostingMoveInput] = []
+        for (p_id, p_qty, _), alloc_cost in zip(products, allocated, strict=True):
+            syn_id = uuid7()
+            q_scaled = qty_to_scaled_int(p_qty)
+            unit_cost = MinorMoney((int(alloc_cost) * QTY_SCALE) // q_scaled if q_scaled > 0 else 0)
+            prod_ledger.append(
+                LedgerEntryCreate(
+                    tenant_id=tenant_id,
+                    warehouse_id=target_wh_id,
+                    slot_id=None,
+                    assortment_id=p_id,
+                    lot_id=None,
+                    document_id=doc.id,
+                    doc_line_id=syn_id,
+                    doc_revision=doc.revision,
+                    doc_type="processing",
+                    moment=doc.moment,
+                    direction=1,
+                    qty_delta=p_qty,
+                    inward_unit_cost_minor=unit_cost,
+                    inward_total_cost_minor=alloc_cost,
+                    orig_doc_line_id=syn_id,
+                )
+            )
+            prod_moves.append(
+                PostingMoveInput(
+                    warehouse_id=target_wh_id,
+                    assortment_id=p_id,
+                    lot_id=None,
+                    slot_id=None,
+                    expiry_date=None,
+                    doc_line_id=syn_id,
+                    direction=1,
+                    qty=p_qty,
+                    inward_unit_cost_minor=unit_cost,
+                    inward_total_cost_minor=alloc_cost,
+                    tracking_type="NONE",
+                    is_sales_return=False,
+                )
+            )
+        appended_prod = await append_ledger_entries(conn, prod_ledger)
+        prod_seq = {e.doc_line_id: e.seq_id for e in appended_prod}
+        prod_out = await post_costing_moves(
+            conn,
+            tenant_id=tenant_id,
+            moment=doc.moment,
+            costing_method=costing_method,
+            stock_policy=stock_policy,
+            moves=prod_moves,
+            balances=snaps,
+            ledger_seq_by_line=prod_seq,
+        )
+        await conn.execute(
+            """
+            UPDATE stock_ledger AS sl
+            SET computed_cost_minor = v.cost_minor
+            FROM unnest(%s::bigint[], %s::bigint[]) AS v(seq_id, cost_minor)
+            WHERE sl.tenant_id = %s AND sl.seq_id = v.seq_id
+            """,
+            (
+                [prod_seq[r.doc_line_id] for r in prod_out.line_results],
+                [r.computed_cost_minor for r in prod_out.line_results],
+                tenant_id,
+            ),
+        )
+        await update_stock_balances_batch(
+            conn,
+            tenant_id,
+            [
+                StockBalanceUpdate(
+                    warehouse_id=b.warehouse_id,
+                    assortment_id=b.assortment_id,
+                    stock_qty=b.stock_qty,
+                    total_cost_minor=b.total_cost_minor,
+                    last_moment=b.last_moment,
+                    recalc_from=b.recalc_from,
+                )
+                for b in prod_out.updated_balances
+            ],
+        )
+
+    if materials:
+        await bump_sync_state_in_tx(
+            conn, tenant_id, doc.warehouse_id, list({m_id for m_id, _ in materials})
+        )
+    if products:
+        await bump_sync_state_in_tx(
+            conn, tenant_id, target_wh_id, list({p_id for p_id, _, _ in products})
+        )
 
 
 async def execute_production_task(

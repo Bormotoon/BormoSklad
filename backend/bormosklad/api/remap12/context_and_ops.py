@@ -233,6 +233,8 @@ async def remap_list_webhooks(
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     hooks = await list_webhooks(pool, auth.tenant_id)
+    if request.url.path.endswith("/webhookstock"):
+        hooks = [h for h in hooks if h.entity_type == "webhookstock"]
     return JSONResponse(
         content={"rows": [h.model_dump(mode="json") for h in hooks]},
         headers=rl_headers,
@@ -250,5 +252,15 @@ async def remap_create_webhook(
         raise PermissionDeniedError("Missing required scope: integrations:write")
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
-    hook = await create_webhook(pool, auth.tenant_id, payload)
+    eff_payload = (
+        WebhookCreate(
+            url=payload.url,
+            action=payload.action,
+            entity_type="webhookstock",
+            secret=payload.secret,
+        )
+        if request.url.path.endswith("/webhookstock")
+        else payload
+    )
+    hook = await create_webhook(pool, auth.tenant_id, eff_payload)
     return JSONResponse(content=hook.model_dump(mode="json"), headers=rl_headers)

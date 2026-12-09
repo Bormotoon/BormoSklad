@@ -158,6 +158,30 @@ _LINE_NET_REV_SQL = """
 """
 
 
+_COMMISSION_SQL = """
+CASE WHEN ct.contract_type = 'Commission'
+      AND dl.line_no = (
+          SELECT MIN(dl2.line_no)
+          FROM document_lines AS dl2
+          WHERE dl2.tenant_id = d.tenant_id AND dl2.document_id = d.id
+      )
+     THEN CASE WHEN d.doc_type IN ('demand', 'retaildemand')
+               THEN COALESCE(
+                   NULLIF(d.attributes_json->>'commission_minor', '')::bigint,
+                   d.overhead_minor,
+                   0
+               )
+               WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
+               THEN -COALESCE(
+                   NULLIF(d.attributes_json->>'commission_minor', '')::bigint,
+                   d.overhead_minor,
+                   0
+               )
+               ELSE 0 END
+     ELSE 0 END
+"""
+
+
 async def get_profitability_report(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
@@ -188,9 +212,11 @@ async def get_profitability_report(
                              WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
                              THEN -dl.computed_cost_minor
                              ELSE 0 END
-                    ), 0) AS cogs
+                    ), 0) AS cogs,
+                    COALESCE(SUM({_COMMISSION_SQL}), 0) AS commission
                 FROM documents AS d
                 JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+                LEFT JOIN contracts AS ct ON ct.tenant_id = d.tenant_id AND ct.id = d.contract_id
                 LEFT JOIN LATERAL (
                     SELECT lnk.parent_doc_id
                     FROM document_links AS lnk
@@ -238,9 +264,11 @@ async def get_profitability_report(
                              WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
                              THEN -dl.computed_cost_minor
                              ELSE 0 END
-                    ), 0) AS cogs
+                    ), 0) AS cogs,
+                    COALESCE(SUM({_COMMISSION_SQL}), 0) AS commission
                 FROM documents AS d
                 JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+                LEFT JOIN contracts AS ct ON ct.tenant_id = d.tenant_id AND ct.id = d.contract_id
                 LEFT JOIN counterparties AS c
                   ON c.tenant_id = d.tenant_id AND c.id = d.counterparty_id
                 WHERE d.tenant_id = %s
@@ -272,9 +300,11 @@ async def get_profitability_report(
                              WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
                              THEN -dl.computed_cost_minor
                              ELSE 0 END
-                    ), 0) AS cogs
+                    ), 0) AS cogs,
+                    COALESCE(SUM({_COMMISSION_SQL}), 0) AS commission
                 FROM documents AS d
                 JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+                LEFT JOIN contracts AS ct ON ct.tenant_id = d.tenant_id AND ct.id = d.contract_id
                 JOIN assortment AS a ON a.tenant_id = d.tenant_id AND a.id = dl.assortment_id
                 WHERE d.tenant_id = %s
                   AND d.applicable = TRUE
@@ -292,7 +322,8 @@ async def get_profitability_report(
     for r in rows:
         rev = int(r["revenue"])
         cogs = int(r["cogs"])
-        profit = rev - cogs
+        commission = int(r["commission"])
+        profit = rev - cogs - commission
         margin_bps = (profit * 10_000) // rev if rev > 0 else 0
         out.append(
             ProfitReportRow(

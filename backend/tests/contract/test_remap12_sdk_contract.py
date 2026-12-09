@@ -197,3 +197,96 @@ async def test_r4_24_remap12_full_sdk_contract(
         assert r_stk.status_code == 200
         assert len(r_stk.json()["rows"]) >= 1
         assert "price" not in r_stk.json()["rows"][0]
+
+        # 7. R5-10: fields=stock on demand positions (with cost masking)
+        r_dem_stk = await client.get(
+            f"/api/remap/1.2/entity/demand/{dem_id}",
+            params={"fields": "stock"},
+            headers=headers,
+        )
+        assert r_dem_stk.status_code == 200
+        pos_stock = r_dem_stk.json()["positions"]["rows"][0]["stock"]
+        assert "quantity" in pos_stock
+        assert "available" in pos_stock
+        assert "cost" in pos_stock
+
+        r_dem_stk_nc = await client.get(
+            f"/api/remap/1.2/entity/demand/{dem_id}",
+            params={"fields": "stock"},
+            headers=nocost_headers,
+        )
+        assert r_dem_stk_nc.status_code == 200
+        assert "cost" not in r_dem_stk_nc.json()["positions"]["rows"][0]["stock"]
+
+        # 8. R5-10: entity/webhookstock enqueues delivery on stock change
+        r_whs = await client.post(
+            "/api/remap/1.2/entity/webhookstock",
+            headers=headers,
+            json={"entity_type": "product", "action": "UPDATE", "url": "https://example.com/stk"},
+        )
+        assert r_whs.status_code in (200, 201)
+        assert r_whs.json()["entity_type"] == "webhookstock"
+
+        await create_document(
+            app_pool,
+            t_id,
+            DocumentCreate(
+                doc_type="enter",
+                doc_number="ENT-WHS-1",
+                applicable=True,
+                organization_id=org_id,
+                warehouse_id=wh.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=prod_id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(10000),
+                    )
+                ],
+            ),
+        )
+        async with tenant_tx(app_pool, t_id) as conn:
+            cur_deliv = await conn.execute(
+                "SELECT count(*) FROM webhook_deliveries "
+                "WHERE tenant_id = %s AND entity_type = 'webhookstock'",
+                (t_id,),
+            )
+            deliv_row = await cur_deliv.fetchone()
+            assert deliv_row is not None
+            assert int(deliv_row[0]) >= 1
+
+        # 9. R5-10: Commission contract deduction in profit report
+        async with tenant_tx(app_pool, t_id) as conn:
+            contract_id = uuid7()
+            await conn.execute(
+                """
+                INSERT INTO contracts (
+                    id, tenant_id, name, contract_type, organization_id, counterparty_id
+                ) VALUES (%s, %s, %s, 'Commission', %s, %s)
+                """,
+                (contract_id, t_id, "Comm Contract", org_id, cp_id),
+            )
+        await create_document(
+            app_pool,
+            t_id,
+            DocumentCreate(
+                doc_type="demand",
+                doc_number="DEM-COMM-1",
+                applicable=True,
+                organization_id=org_id,
+                counterparty_id=cp_id,
+                contract_id=contract_id,
+                warehouse_id=wh.id,
+                attributes_json={"commission_minor": 5000},
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=prod_id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(25000),
+                    )
+                ],
+            ),
+        )
+        r_prof = await client.get("/api/remap/1.2/report/profit/byproduct", headers=headers)
+        assert r_prof.status_code == 200
+        assert len(r_prof.json()["rows"]) >= 1

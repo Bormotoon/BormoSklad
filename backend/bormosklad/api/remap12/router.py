@@ -6,8 +6,11 @@ import base64
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from psycopg import AsyncConnection
 
 import bormosklad_core
 import orjson
@@ -312,6 +315,62 @@ def _require_remap_scope(auth: AuthContext, entity_type: str, action: str) -> No
         raise PermissionDeniedError(f"Missing required scope: {required}")
 
 
+async def _attach_doc_position_stocks(
+    conn: AsyncConnection,
+    *,
+    tenant_id: UUID,
+    docs_with_lines: list[tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]],
+    allowed_wh: list[UUID] | None,
+    can_view_cost: bool,
+) -> None:
+    """Batch-load `stock_balances` and attach `stock` to each serialized document position."""
+    assortment_ids = list(
+        {
+            lr["assortment_id"]
+            for _, lines, _ in docs_with_lines
+            for lr in lines
+            if lr.get("assortment_id") is not None
+        }
+    )
+    if not assortment_ids:
+        return
+    wh_ids = list({d["warehouse_id"] for d, _, _ in docs_with_lines if d.get("warehouse_id")})
+    by_wh_sku: dict[tuple[UUID, UUID], dict[str, Any]] = {}
+    if wh_ids:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT warehouse_id, assortment_id,
+                       stock_qty, reserve_qty, intransit_qty, available_qty, total_cost_minor
+                FROM stock_balances
+                WHERE tenant_id = %s
+                  AND warehouse_id = ANY(%s)
+                  AND assortment_id = ANY(%s)
+                  AND (%s::uuid[] IS NULL OR warehouse_id = ANY(%s::uuid[]))
+                """,
+                (tenant_id, wh_ids, assortment_ids, allowed_wh, allowed_wh),
+            )
+            for sr in await cur.fetchall():
+                by_wh_sku[(sr["warehouse_id"], sr["assortment_id"])] = sr
+
+    for doc_row, lines, serialized in docs_with_lines:
+        wh_id: UUID | None = doc_row.get("warehouse_id")
+        if wh_id is not None and allowed_wh is not None and wh_id not in allowed_wh:
+            continue
+        pos_rows = serialized.get("positions", {}).get("rows", [])
+        for lr, pos_dict in zip(lines, pos_rows, strict=False):
+            sr = by_wh_sku.get((wh_id, lr["assortment_id"])) if wh_id is not None else None
+            stock_obj: dict[str, Any] = {
+                "quantity": Decimal(str(sr["stock_qty"])) if sr else Decimal("0"),
+                "reserve": Decimal(str(sr["reserve_qty"])) if sr else Decimal("0"),
+                "intransit": Decimal(str(sr["intransit_qty"])) if sr else Decimal("0"),
+                "available": Decimal(str(sr["available_qty"])) if sr else Decimal("0"),
+            }
+            if can_view_cost:
+                stock_obj["cost"] = int(sr["total_cost_minor"]) if sr else 0
+            pos_dict["stock"] = stock_obj
+
+
 @remap12_router.get("/entity/{entity_type}")
 async def remap_list_entities(
     entity_type: str,
@@ -550,6 +609,17 @@ async def remap_list_entities(
                 )
                 for r in page
             ]
+            if fields == "stock" and page:
+                await _attach_doc_position_stocks(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    docs_with_lines=[
+                        (r, lines_by_doc.get(r["id"], []), out_row)
+                        for r, out_row in zip(page, rows_out, strict=True)
+                    ],
+                    allowed_wh=allowed_wh,
+                    can_view_cost=auth.can_view_cost,
+                )
         else:
             return remap_error_response(
                 status.HTTP_404_NOT_FOUND,
@@ -653,6 +723,7 @@ async def remap_get_entity(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
     expand: Annotated[str | None, Query()] = None,
+    fields: Annotated[str | None, Query()] = None,
 ) -> Response:
     _require_remap_scope(auth, entity_type, "read")
     rl_headers = check_rate_limit(auth)
@@ -735,6 +806,21 @@ async def remap_get_entity(
                     tz_name=tz_name,
                     can_view_cost=auth.can_view_cost,
                 )
+                if fields == "stock":
+                    get_allowed_wh: list[UUID] | None = None
+                    if auth.actor_id is not None:
+                        emp_get = await check_employee_abac(
+                            conn, tenant_id=auth.tenant_id, employee_id=auth.actor_id
+                        )
+                        if emp_get.allowed_warehouse_ids:
+                            get_allowed_wh = emp_get.allowed_warehouse_ids
+                    await _attach_doc_position_stocks(
+                        conn,
+                        tenant_id=auth.tenant_id,
+                        docs_with_lines=[(row, lines, row_out)],
+                        allowed_wh=get_allowed_wh,
+                        can_view_cost=auth.can_view_cost,
+                    )
         else:
             return remap_error_response(
                 status.HTTP_404_NOT_FOUND,

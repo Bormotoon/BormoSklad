@@ -357,6 +357,72 @@ async def test_f4_01_and_f4_02_metrics_mrp_execution_and_scenarios(
             assert Decimal(fin_bal[0]) == Decimal("2")
             assert int(fin_bal[1]) == 480_0000
 
+        # R5-09: Direct posting and unposting of `inventory` and `processing` documents
+        from bormosklad.modules.docs.schemas import DocumentUpdate
+        from bormosklad.services.posting import update_document
+
+        inv_doc = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="inventory",
+                doc_number="INV-R5-1",
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh_fin.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=fin.id,
+                        quantity=Qty(Decimal("5")),
+                        price_minor=MinorMoney(240_0000),
+                    )
+                ],
+            ),
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            bal_inv = await (
+                await conn.execute(
+                    "SELECT stock_qty FROM stock_balances "
+                    "WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s",
+                    (tenant.id, wh_fin.id, fin.id),
+                )
+            ).fetchone()
+            assert bal_inv is not None
+            assert Decimal(bal_inv[0]) == Decimal("5")
+
+        await update_document(app_pool, tenant.id, inv_doc.id, DocumentUpdate(applicable=False))
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            bal_unpost = await (
+                await conn.execute(
+                    "SELECT stock_qty FROM stock_balances "
+                    "WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s",
+                    (tenant.id, wh_fin.id, fin.id),
+                )
+            ).fetchone()
+            assert bal_unpost is not None
+            assert Decimal(bal_unpost[0]) == Decimal("2")
+
+        proc_doc = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="processing",
+                doc_number="PROC-R5-1",
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh_raw.id,
+                target_wh_id=wh_fin.id,
+                attributes_json={
+                    "plan_id": str(plan.id),
+                    "volume": "1",
+                    "cost_mode": "remap_equal",
+                },
+                positions=[],
+            ),
+        )
+        assert proc_doc.applicable is True
+        await update_document(app_pool, tenant.id, proc_doc.id, DocumentUpdate(applicable=False))
+
         # F4-02: AND/OR scenario with real audit_events insert
         await create_scenario(
             app_pool,

@@ -21,6 +21,8 @@ from bormosklad.core.outbox import enqueue_task
 from bormosklad.core.uuid7 import uuid7
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
@@ -240,6 +242,63 @@ async def enqueue_webhook_deliveries(
                 "tenant_id": str(tenant_id),
                 "delivery_id": str(delivery_id),
             },
+        )
+        delivery_ids.append(delivery_id)
+    return delivery_ids
+
+
+async def enqueue_stock_webhook_deliveries(
+    conn: AsyncConnection,
+    *,
+    tenant_id: UUID,
+    warehouse_id: UUID,
+    assortment_ids: Sequence[UUID],
+    base_url: str = "",
+    disable_webhooks: bool = False,
+) -> list[UUID]:
+    """Enqueue Remap 1.2 `webhookstock` deliveries on stock balance changes."""
+    if disable_webhooks or not assortment_ids:
+        return []
+
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT id FROM webhooks
+            WHERE tenant_id = %s
+              AND entity_type = 'webhookstock'
+              AND enabled = TRUE
+            """,
+            (tenant_id,),
+        )
+        hooks = await cur.fetchall()
+    if not hooks:
+        return []
+
+    payload = {
+        "reportUrl": f"{base_url}/api/remap/1.2/report/stock/all?warehouseId={warehouse_id}",
+        "stockType": "stock",
+        "warehouseId": str(warehouse_id),
+        "assortmentIds": [str(a) for a in assortment_ids],
+    }
+    safe_payload = orjson.loads(orjson.dumps(payload, default=str))
+    delivery_ids: list[UUID] = []
+    for h in hooks:
+        delivery_id = uuid7()
+        request_id = uuid7()
+        await conn.execute(
+            """
+            INSERT INTO webhook_deliveries (
+                id, tenant_id, webhook_id, request_id, entity_type, entity_id,
+                payload, attempt, status
+            ) VALUES (%s, %s, %s, %s, 'webhookstock', %s, %s, 1, 'PENDING')
+            """,
+            (delivery_id, tenant_id, h["id"], request_id, warehouse_id, Jsonb(safe_payload)),
+        )
+        await enqueue_task(
+            conn,
+            queue_name="webhooks",
+            task_name="integrations.deliver_webhook",
+            args={"tenant_id": str(tenant_id), "delivery_id": str(delivery_id)},
         )
         delivery_ids.append(delivery_id)
     return delivery_ids
