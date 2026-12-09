@@ -9,6 +9,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
+import httpx
 import bormosklad_core
 import orjson
 from fastapi import FastAPI, Request, Response, status
@@ -36,6 +37,7 @@ from bormosklad.core.errors import (
     PermissionDeniedError,
 )
 from bormosklad.core.observability import metrics_registry
+from bormosklad.modules.retail.marking import GIS_MT_TIMEOUT_SEC, HttpGisMtClient
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -51,8 +53,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         min_size=settings.db_pool_min_size,
         max_size=settings.db_pool_max_size,
     )
-    async with pool:
+    async with (
+        pool,
+        httpx.AsyncClient(timeout=GIS_MT_TIMEOUT_SEC) as gis_mt_http,
+    ):
         app.state.db_pool = pool
+        if settings.gis_mt_token or settings.gis_mt_api_key:
+            app.state.gis_mt_client = HttpGisMtClient(
+                base_url=settings.gis_mt_base_url,
+                token=settings.gis_mt_token,
+                api_key=settings.gis_mt_api_key,
+                client=gis_mt_http,
+            )
+        else:
+            app.state.gis_mt_client = None
         yield
 
 

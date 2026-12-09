@@ -303,6 +303,32 @@ async def get_bundle_components(
     return [BundleComponentRead.model_validate(r) for r in rows]
 
 
+async def get_bundle_components_batch(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    bundle_ids: list[UUID],
+) -> dict[UUID, list[BundleComponentRead]]:
+    """Fetch components for multiple bundles in one query."""
+    if not bundle_ids:
+        return {}
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT tenant_id, bundle_id, component_id, quantity
+            FROM bundle_components
+            WHERE tenant_id = %s AND bundle_id = ANY(%s)
+            ORDER BY bundle_id, component_id
+            """,
+            (tenant_id, bundle_ids),
+        )
+        rows = await cur.fetchall()
+    out: dict[UUID, list[BundleComponentRead]] = {bid: [] for bid in bundle_ids}
+    for r in rows:
+        comp = BundleComponentRead.model_validate(r)
+        out.setdefault(comp.bundle_id, []).append(comp)
+    return out
+
+
 async def set_bundle_components(
     conn: AsyncConnection,
     tenant_id: UUID,

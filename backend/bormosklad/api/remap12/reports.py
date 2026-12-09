@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -63,7 +63,7 @@ async def _get_allowed_warehouses(
 ) -> list[UUID] | None:
     if auth.actor_id is None:
         return None
-    from typing import Any, cast
+    from typing import cast
 
     async with tenant_tx(cast("Any", pool), auth.tenant_id) as conn:
         emp = await check_employee_abac(
@@ -88,22 +88,46 @@ async def report_stock_all(
     if allowed_wh is not None:
         allowed_set = set(allowed_wh)
         rows = [r for r in rows if r.warehouse_id in allowed_set]
+    agg: dict[UUID, dict[str, Any]] = {}
+    for r in rows:
+        cur_agg = agg.get(r.assortment_id)
+        if cur_agg is None:
+            agg[r.assortment_id] = {
+                "assortmentId": str(r.assortment_id),
+                "name": r.assortment_name,
+                "stock": r.stock_qty,
+                "reserve": r.reserve_qty,
+                "inTransit": r.intransit_qty,
+                "quantity": r.available_qty,
+                "stockDays": r.avg_age_days,
+                "cost_minor": r.total_cost_minor if r.total_cost_minor is not None else 0,
+                "has_cost": r.total_cost_minor is not None,
+            }
+        else:
+            cur_agg["stock"] = cur_agg["stock"] + r.stock_qty
+            cur_agg["reserve"] = cur_agg["reserve"] + r.reserve_qty
+            cur_agg["inTransit"] = cur_agg["inTransit"] + r.intransit_qty
+            cur_agg["quantity"] = cur_agg["quantity"] + r.available_qty
+            cur_agg["stockDays"] = max(cur_agg["stockDays"], r.avg_age_days)
+            if r.total_cost_minor is not None:
+                cur_agg["cost_minor"] = int(cur_agg["cost_minor"]) + int(r.total_cost_minor)
+                cur_agg["has_cost"] = True
     out = [
         {
-            "assortmentId": str(r.assortment_id),
-            "name": r.assortment_name,
-            "stock": r.stock_qty,
-            "reserve": r.reserve_qty,
-            "inTransit": r.intransit_qty,
-            "quantity": r.available_qty,
-            "stockDays": r.avg_age_days,
+            "assortmentId": item["assortmentId"],
+            "name": item["name"],
+            "stock": item["stock"],
+            "reserve": item["reserve"],
+            "inTransit": item["inTransit"],
+            "quantity": item["quantity"],
+            "stockDays": item["stockDays"],
             **(
-                {"cost": minor_to_kopeks(r.total_cost_minor)}
-                if auth.can_view_cost and r.total_cost_minor is not None
+                {"cost": minor_to_kopeks(int(item["cost_minor"]))}
+                if auth.can_view_cost and item["has_cost"]
                 else {}
             ),
         }
-        for r in rows
+        for item in agg.values()
     ]
     return remap_json_response(
         {"rows": mask_cost_fields(out, can_view_cost=auth.can_view_cost)},
@@ -202,13 +226,19 @@ async def report_profit(
 
     tz_name = await get_tenant_tz(pool, auth.tenant_id)
     dt_from, dt_to = _parse_range(moment_from, moment_to, tz_name=tz_name)
-    mode = (
-        "employee"
-        if group_by == "byemployee"
-        else "counterparty"
-        if group_by == "bycounterparty"
-        else "product"
-    )
+    group_map = {
+        "byproduct": "product",
+        "byemployee": "employee",
+        "bycounterparty": "counterparty",
+    }
+    mode = group_map.get(group_by)
+    if mode is None:
+        from fastapi import HTTPException, status
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown profitability report group_by: {group_by}",
+        )
     rows = await get_profitability_report(
         pool,
         auth.tenant_id,

@@ -169,6 +169,47 @@ async def api_list_documents(
     return mask_v2_payload(page, can_view_cost=auth.can_view_cost)
 
 
+@router.post(
+    "/states",
+    response_model=DocumentStateRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("docs:write"))],
+)
+async def api_create_document_state(
+    payload: DocumentStateCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> DocumentStateRead:
+    return await create_document_state(pool, auth.tenant_id, payload)
+
+
+@router.get(
+    "/states",
+    response_model=list[DocumentStateRead],
+    dependencies=[Depends(require_scope("docs:read"))],
+)
+async def api_list_document_states(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    doc_type: Annotated[str | None, Query()] = None,
+) -> list[DocumentStateRead]:
+    return await list_document_states(pool, auth.tenant_id, doc_type=doc_type)
+
+
+@router.post(
+    "/scenarios",
+    response_model=ScenarioRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("docs:write"))],
+)
+async def api_create_scenario(
+    payload: ScenarioCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> ScenarioRead:
+    return await create_scenario(pool, auth.tenant_id, payload)
+
+
 @router.get(
     "/{document_id}",
     response_model=DocumentRead,
@@ -308,47 +349,6 @@ async def api_print_document(
         media_type="application/pdf",
         headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
     )
-
-
-@router.post(
-    "/states",
-    response_model=DocumentStateRead,
-    status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_scope("docs:write"))],
-)
-async def api_create_document_state(
-    payload: DocumentStateCreate,
-    pool: DbPoolDep,
-    auth: AuthDep,
-) -> DocumentStateRead:
-    return await create_document_state(pool, auth.tenant_id, payload)
-
-
-@router.get(
-    "/states",
-    response_model=list[DocumentStateRead],
-    dependencies=[Depends(require_scope("docs:read"))],
-)
-async def api_list_document_states(
-    pool: DbPoolDep,
-    auth: AuthDep,
-    doc_type: Annotated[str | None, Query()] = None,
-) -> list[DocumentStateRead]:
-    return await list_document_states(pool, auth.tenant_id, doc_type=doc_type)
-
-
-@router.post(
-    "/scenarios",
-    response_model=ScenarioRead,
-    status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_scope("docs:write"))],
-)
-async def api_create_scenario(
-    payload: ScenarioCreate,
-    pool: DbPoolDep,
-    auth: AuthDep,
-) -> ScenarioRead:
-    return await create_scenario(pool, auth.tenant_id, payload)
 
 
 @router.post(

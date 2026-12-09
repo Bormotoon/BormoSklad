@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import time
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import httpx
+from psycopg import sql
 from psycopg.rows import dict_row
 
 from bormosklad.core.config import get_settings
@@ -41,25 +44,33 @@ if TYPE_CHECKING:
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
+logger = logging.getLogger(__name__)
+
 _worker_pool: AsyncConnectionPool[AsyncConnection] | None = None
+_pool_lock = asyncio.Lock()
 
 
 async def get_worker_pool() -> AsyncConnectionPool[AsyncConnection]:
     """Return a lazily initialized, reusable worker AsyncConnectionPool."""
     global _worker_pool
-    if _worker_pool is None:
-        settings = get_settings()
-        _worker_pool = create_db_pool(settings.database_url, min_size=1, max_size=8)
-        await _worker_pool.open()
+    if _worker_pool is not None:
+        return _worker_pool
+    async with _pool_lock:
+        if _worker_pool is None:
+            settings = get_settings()
+            pool = create_db_pool(settings.database_url, min_size=1, max_size=8)
+            await pool.open()
+            _worker_pool = pool
     return _worker_pool
 
 
 async def close_worker_pool() -> None:
     """Close the shared worker pool on shutdown."""
     global _worker_pool
-    if _worker_pool is not None:
-        await _worker_pool.close()
-        _worker_pool = None
+    async with _pool_lock:
+        if _worker_pool is not None:
+            await _worker_pool.close()
+            _worker_pool = None
 
 
 @worker_app.task(name="costing.repost_sku", queue="costing")
@@ -116,21 +127,27 @@ async def deliver_webhook(
     async with tenant_tx(active_pool, t_id) as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT wd.id, wd.request_id, wd.payload, wd.attempt, wd.status,
-                   w.url, w.secret
-            FROM webhook_deliveries AS wd
-            JOIN webhooks AS w
-              ON w.tenant_id = wd.tenant_id AND w.id = wd.webhook_id
-            WHERE wd.tenant_id = %s AND wd.id = %s
+            UPDATE webhook_deliveries AS wd
+            SET status = 'IN_PROGRESS'
+            FROM webhooks AS w
+            WHERE wd.tenant_id = %s
+              AND wd.id = %s
+              AND wd.status = 'PENDING'
+              AND w.tenant_id = wd.tenant_id
+              AND w.id = wd.webhook_id
+            RETURNING wd.id, wd.request_id, wd.payload, wd.attempt, wd.status,
+                      w.url, w.secret
             """,
             (t_id, d_id),
         )
         row = await cur.fetchone()
-
-    if row is None:
-        return "MISSING"
-    if str(row["status"]) == "DELIVERED":
-        return "DELIVERED"
+        if row is None:
+            await cur.execute(
+                "SELECT status FROM webhook_deliveries WHERE tenant_id = %s AND id = %s",
+                (t_id, d_id),
+            )
+            existing = await cur.fetchone()
+            return "MISSING" if existing is None else str(existing["status"])
 
     url = str(row["url"])
     secret: str | None = str(row["secret"]) if row["secret"] is not None else None
@@ -249,7 +266,8 @@ async def generate_monthly_checkpoints_task(
             (t_id,),
         )
         pairs = await cur.fetchall()
-        for pair in pairs:
+    for pair in pairs:
+        async with tenant_tx(pool, t_id) as conn:
             await generate_monthly_checkpoint(
                 conn,
                 tenant_id=t_id,
@@ -341,10 +359,13 @@ async def cleanup_expired_tokens_task(
             await cur.execute("SELECT id FROM tenants")
             t_ids = [r[0] for r in await cur.fetchall()]
     for t_id in t_ids:
-        async with tenant_tx(pool, t_id) as conn:
-            for tbl in ("revoked_tokens", "active_remap_tokens", "vendor_context_keys"):
-                res = await conn.execute(f"DELETE FROM {tbl} WHERE expires_at <= NOW()")  # noqa: S608
-                deleted += res.rowcount
+        try:
+            async with tenant_tx(pool, t_id) as conn:
+                for tbl in ("revoked_tokens", "active_remap_tokens", "vendor_context_keys"):
+                    res = await conn.execute(f"DELETE FROM {tbl} WHERE expires_at <= NOW()")  # noqa: S608
+                    deleted += res.rowcount
+        except Exception:
+            logger.exception("Failed cleanup_expired_tokens for tenant %s", t_id)
     async with pool.connection() as conn, conn.transaction():
         res = await conn.execute("DELETE FROM vendor_jti_nonces WHERE expires_at <= NOW()")
         deleted += res.rowcount
@@ -361,21 +382,24 @@ async def periodic_reconcile_all_marketplaces(timestamp: int = 0) -> int:  # noq
         t_ids = [r[0] for r in await cur.fetchall()]
     enqueued = 0
     for t_id in t_ids:
-        async with tenant_tx(pool, t_id) as conn, conn.cursor() as cur:
-            await cur.execute(
-                "SELECT id FROM marketplace_channels WHERE tenant_id = %s AND enabled = TRUE",
-                (t_id,),
-            )
-            ch_ids = [r[0] for r in await cur.fetchall()]
-            for ch_id in ch_ids:
-                await enqueue_task(
-                    conn,
-                    queue_name="marketplaces",
-                    task_name="integrations.reconcile_marketplace_channel",
-                    args={"tenant_id": str(t_id), "channel_id": str(ch_id)},
-                    queueing_lock=f"q:mp_reconcile:{t_id}:{ch_id}",
+        try:
+            async with tenant_tx(pool, t_id) as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT id FROM marketplace_channels WHERE tenant_id = %s AND enabled = TRUE",
+                    (t_id,),
                 )
-                enqueued += 1
+                ch_ids = [r[0] for r in await cur.fetchall()]
+                for ch_id in ch_ids:
+                    await enqueue_task(
+                        conn,
+                        queue_name="marketplaces",
+                        task_name="integrations.reconcile_marketplace_channel",
+                        args={"tenant_id": str(t_id), "channel_id": str(ch_id)},
+                        queueing_lock=f"q:mp_reconcile:{t_id}:{ch_id}",
+                    )
+                    enqueued += 1
+        except Exception:
+            logger.exception("Failed periodic_reconcile_all_marketplaces for tenant %s", t_id)
     return enqueued
 
 
@@ -388,12 +412,64 @@ async def periodic_monthly_checkpoints(timestamp: int = 0) -> int:  # noqa: ARG0
         await cur.execute("SELECT id FROM tenants")
         t_ids = [r[0] for r in await cur.fetchall()]
     for t_id in t_ids:
-        async with tenant_tx(pool, t_id) as conn:
-            await enqueue_task(
-                conn,
-                queue_name="costing",
-                task_name="costing.generate_monthly_checkpoints",
-                args={"tenant_id": str(t_id)},
-                queueing_lock=f"q:checkpoints:{t_id}",
-            )
+        try:
+            async with tenant_tx(pool, t_id) as conn:
+                await enqueue_task(
+                    conn,
+                    queue_name="costing",
+                    task_name="costing.generate_monthly_checkpoints",
+                    args={"tenant_id": str(t_id)},
+                    queueing_lock=f"q:checkpoints:{t_id}",
+                )
+        except Exception:
+            logger.exception("Failed periodic_monthly_checkpoints for tenant %s", t_id)
     return len(t_ids)
+
+
+@worker_app.periodic(cron="0 2 1 * *")
+@worker_app.task(name="ops.ensure_future_partitions", queue="default")
+async def ensure_future_partitions_task(
+    timestamp: int = 0,  # noqa: ARG001
+    months_ahead: int = 3,
+    pool: AsyncConnectionPool[AsyncConnection] | None = None,
+) -> int:
+    """Create monthly partitions for stock_ledger and audit_events up to N months ahead."""
+    active_pool = pool if pool is not None else await get_worker_pool()
+    base = datetime.now(UTC).date().replace(day=1)
+    created = 0
+    async with active_pool.connection() as conn, conn.transaction():
+        for offset in range(months_ahead + 1):
+            total_months = (base.year * 12 + (base.month - 1)) + offset
+            yr, mo = divmod(total_months, 12)
+            mo += 1
+            start_dt = date(yr, mo, 1)
+            next_total = total_months + 1
+            nyr, nmo = divmod(next_total, 12)
+            nmo += 1
+            end_dt = date(nyr, nmo, 1)
+            start_lit = f"{start_dt.isoformat()}T00:00:00Z"
+            end_lit = f"{end_dt.isoformat()}T00:00:00Z"
+            suffix = f"{yr}_{mo:02d}"
+            for parent in ("stock_ledger", "audit_events"):
+                part_name = f"{parent}_{suffix}"
+                await conn.execute(
+                    sql.SQL(
+                        "CREATE TABLE IF NOT EXISTS {part} PARTITION OF {parent} "
+                        "FOR VALUES FROM ({start}) TO ({end})"
+                    ).format(
+                        part=sql.Identifier(part_name),
+                        parent=sql.Identifier(parent),
+                        start=sql.Literal(start_lit),
+                        end=sql.Literal(end_lit),
+                    )
+                )
+                await conn.execute(
+                    sql.SQL(
+                        "DO $$ BEGIN "
+                        "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bormosklad_app') THEN "
+                        "REVOKE ALL ON TABLE {part} FROM bormosklad_app; "
+                        "END IF; END $$;"
+                    ).format(part=sql.Identifier(part_name))
+                )
+                created += 1
+    return created

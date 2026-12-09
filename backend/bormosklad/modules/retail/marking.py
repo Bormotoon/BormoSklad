@@ -133,7 +133,11 @@ class HttpGisMtClient:
                 code=3051,
             )
         data: dict[str, Any] = resp.json()
-        hosts = [str(h.get("host", "")).rstrip("/") for h in data.get("hosts", []) if h.get("host")]
+        hosts = [
+            h_str
+            for entry in data.get("hosts", [])
+            if (h_str := str(entry.get("host", "")).rstrip("/")).startswith("https://")
+        ]
         self._cdn_hosts = hosts or [self.base_url]
         self._cdn_expires_at = now + timedelta(seconds=self.cdn_ttl_sec)
         return self._cdn_hosts[0]

@@ -105,6 +105,45 @@ async def upsert_lot_slot_balance(
     )
 
 
+async def upsert_lot_slot_balances_batch(
+    conn: AsyncConnection,
+    *,
+    tenant_id: UUID,
+    entries: list[tuple[UUID, UUID, UUID | None, UUID | None, Decimal]],
+) -> None:
+    """Batch-update `stock_lot_slot_balances` for multiple (wh, item, lot, slot, delta) entries."""
+    if not entries:
+        return
+    agg: dict[tuple[UUID, UUID, UUID, UUID], Decimal] = {}
+    for wh_id, item_id, lot_id, slot_id, qty_delta in entries:
+        key = (wh_id, item_id, lot_id or ZERO_UUID, slot_id or ZERO_UUID)
+        agg[key] = agg.get(key, Decimal("0")) + qty_delta
+    wh_ids: list[UUID] = []
+    item_ids: list[UUID] = []
+    lot_ids: list[UUID] = []
+    slot_ids: list[UUID] = []
+    deltas: list[Decimal] = []
+    for (wh_id, item_id, l_id, s_id), delta in sorted(agg.items()):
+        wh_ids.append(wh_id)
+        item_ids.append(item_id)
+        lot_ids.append(l_id)
+        slot_ids.append(s_id)
+        deltas.append(delta)
+    await conn.execute(
+        """
+        INSERT INTO stock_lot_slot_balances (
+            tenant_id, warehouse_id, assortment_id, lot_id, slot_id, stock_qty
+        )
+        SELECT %s, v.wh_id, v.item_id, v.lot_id, v.slot_id, v.qty_delta
+        FROM UNNEST(%s::uuid[], %s::uuid[], %s::uuid[], %s::uuid[], %s::numeric[])
+            AS v(wh_id, item_id, lot_id, slot_id, qty_delta)
+        ON CONFLICT (tenant_id, warehouse_id, assortment_id, lot_id, slot_id) DO UPDATE
+        SET stock_qty = stock_lot_slot_balances.stock_qty + EXCLUDED.stock_qty
+        """,
+        (tenant_id, wh_ids, item_ids, lot_ids, slot_ids, deltas),
+    )
+
+
 async def suggest_fefo_lots(
     conn: AsyncConnection,
     *,

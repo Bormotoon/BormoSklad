@@ -249,13 +249,7 @@ async def get_pnl_report(
               AND fl.applicable = TRUE
               AND fl.direction = -1
               AND (pa.id IS NULL OR pa.kind IN ('EXPENSE', 'BOTH'))
-              AND (ld.id IS NULL OR ld.doc_type NOT IN ('supply', 'purchaseorder'))
-              AND NOT (
-                  pa.id IS NULL
-                  AND fl.counterparty_id IS NOT NULL
-                  AND fl.linked_doc_id IS NOT NULL
-                  AND ld.doc_type IN ('supply', 'enter', 'purchaseorder')
-              )
+              AND (ld.id IS NULL OR ld.doc_type NOT IN ('supply', 'enter', 'purchaseorder'))
               AND fl.moment >= %s
               AND fl.moment <= %s
             """,

@@ -112,7 +112,13 @@ def _coerce_value(
     if field in ("id", "agent", "organization", "store"):
         if raw.startswith("http"):
             return extract_uuid_from_href(raw)
-        return UUID(raw)
+        try:
+            return UUID(raw)
+        except ValueError as exc:
+            raise BormoSkladError(
+                f"Invalid UUID for filter '{field}': {raw}",
+                code=1030,
+            ) from exc
     return raw
 
 
@@ -124,31 +130,50 @@ def _compile_attr_predicate(
     *,
     tz_name: str = "UTC",
 ) -> ColumnElement[bool]:
-    if attr_type in ("long", "double"):
-        col = eai.c.val_num
-        val: Any = Decimal(raw_value)
-    elif attr_type == "time":
-        col = eai.c.val_ts
-        dt = datetime.fromisoformat(raw_value.replace(" ", "T"))
-        val = (
-            dt.replace(tzinfo=ZoneInfo(tz_name)).astimezone(UTC)
-            if dt.tzinfo is None
-            else dt.astimezone(UTC)
-        )
-    elif attr_type == "boolean":
-        col = eai.c.val_bool
-        val = raw_value.lower() == "true"
-    elif attr_type == "customentity":
-        col = eai.c.val_ref_id
-        val = extract_uuid_from_href(raw_value) if raw_value.startswith("http") else UUID(raw_value)
-    else:
-        col = eai.c.val_text
-        val = raw_value
+    col_map = {
+        "long": eai.c.val_num,
+        "double": eai.c.val_num,
+        "time": eai.c.val_ts,
+        "boolean": eai.c.val_bool,
+        "customentity": eai.c.val_ref_id,
+    }
+    col = col_map.get(attr_type, eai.c.val_text)
+    if raw_value == "":
+        if op == "=":
+            return col.is_(None)
+        if op == "!=":
+            return col.is_not(None)
+
+    try:
+        if attr_type in ("long", "double"):
+            val: Any = Decimal(raw_value)
+        elif attr_type == "time":
+            dt = datetime.fromisoformat(raw_value.replace(" ", "T"))
+            val = (
+                dt.replace(tzinfo=ZoneInfo(tz_name)).astimezone(UTC)
+                if dt.tzinfo is None
+                else dt.astimezone(UTC)
+            )
+        elif attr_type == "boolean":
+            val = raw_value.lower() == "true"
+        elif attr_type == "customentity":
+            val = (
+                extract_uuid_from_href(raw_value)
+                if raw_value.startswith("http")
+                else UUID(raw_value)
+            )
+        else:
+            val = raw_value
+    except (ValueError, ArithmeticError) as exc:
+        raise BormoSkladError(
+            f"Invalid attribute filter value '{raw_value}' for type '{attr_type}'",
+            code=1030,
+        ) from exc
 
     if op == "=":
-        return col.is_(None) if raw_value == "" else (col == val)
+        return col == val
     if op == "!=":
-        return col.is_not(None) if raw_value == "" else (col != val)
+        return col != val
     if op == "<":
         return col < val
     if op == ">":
@@ -192,15 +217,14 @@ def compile_remap_filter(
 
     for clause in clauses:
         if clause.field.startswith("attr."):
-            attr_uuid = UUID(clause.field.removeprefix("attr."))
+            try:
+                attr_uuid = UUID(clause.field.removeprefix("attr."))
+            except ValueError as exc:
+                raise BormoSkladError(
+                    f"Invalid attribute UUID in filter: '{clause.field}'", code=1030
+                ) from exc
             tbl_id_col = allowlist["id"]
-            tbl_tid_col = (
-                assortment_table.c.tenant_id
-                if entity_type in ("product", "assortment")
-                else counterparties_table.c.tenant_id
-                if entity_type == "counterparty"
-                else documents_table.c.tenant_id
-            )
+            tbl_tid_col = tbl_id_col.table.c.tenant_id
             eai = sa.table(
                 "entity_attribute_index",
                 sa.column("tenant_id"),
@@ -239,6 +263,12 @@ def compile_remap_filter(
 
         if clause.field == "isDeleted":
             want_deleted = clause.value.lower() == "true"
+            if clause.operator == "!=":
+                want_deleted = not want_deleted
+            elif clause.operator != "=":
+                raise BormoSkladError(
+                    f"Unsupported operator '{clause.operator}' for isDeleted", code=1031
+                )
             predicates.append(col.is_not(None) if want_deleted else col.is_(None))
             continue
 
@@ -293,9 +323,13 @@ def compile_remap_order(
     allowlist = ENTITY_ALLOWLISTS.get(entity_type, {})
     exprs: list[sa.UnaryExpression[Any]] = []
     for part in order_param.split(";"):
+        if not part.strip():
+            continue
         pieces = part.strip().split(",")
         field = pieces[0].strip()
         direction = pieces[1].strip().lower() if len(pieces) > 1 else "asc"
+        if direction not in ("asc", "desc"):
+            raise BormoSkladError(f"Invalid sort direction '{direction}' for '{field}'", code=1032)
         col = allowlist.get(field)
         if col is None:
             raise BormoSkladError(

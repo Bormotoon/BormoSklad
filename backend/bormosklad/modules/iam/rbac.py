@@ -344,10 +344,11 @@ async def set_closed_period(
     closed_until: datetime,
 ) -> None:
     """Set `tenants.closed_periods[doc_type]` (or `'*'` for all doc types)."""
+    eff_closed = closed_until.replace(tzinfo=UTC) if closed_until.tzinfo is None else closed_until
     async with pool.connection() as conn, conn.transaction():
         await conn.execute(
             "SELECT fn_set_tenant_closed_period(%s, %s, %s)",
-            (tenant_id, doc_type, closed_until.astimezone(UTC).isoformat()),
+            (tenant_id, doc_type, eff_closed.astimezone(UTC).isoformat()),
         )
 
 

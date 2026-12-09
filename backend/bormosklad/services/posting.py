@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from psycopg.rows import dict_row
@@ -38,7 +38,7 @@ from bormosklad.modules.docs.service import allocate_overhead
 from bormosklad.modules.iam.rbac import enforce_closed_period
 from bormosklad.modules.integrations.marketplaces.state_table import bump_sync_state_in_tx
 from bormosklad.modules.inventory.lots_slots import (
-    upsert_lot_slot_balance,
+    upsert_lot_slot_balances_batch,
     validate_tracking_codes,
 )
 from bormosklad.modules.inventory.repository import (
@@ -247,6 +247,26 @@ async def _expand_lines_for_posting(
     expanded: list[tuple[DocumentLineRead, UUID, Qty, str, MinorMoney | None]] = []
     is_outward_or_move = doc.doc_type in OUTWARD_DOC_TYPES or doc.doc_type == "move"
 
+    comps_by_bundle: dict[UUID, list[Any]] = {}
+    comp_tracking: dict[UUID, str] = {}
+    if is_outward_or_move:
+        bundle_ids = [lid for lid, m in meta_by_id.items() if m["kind"] == "bundle"]
+        if bundle_ids:
+            comps_by_bundle = dict(
+                await catalog_repo.get_bundle_components_batch(conn, tenant_id, bundle_ids)
+            )
+            comp_ids = list({c.component_id for comps in comps_by_bundle.values() for c in comps})
+            if comp_ids:
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        """
+                        SELECT id, tracking_type FROM assortment
+                        WHERE tenant_id = %s AND id = ANY(%s)
+                        """,
+                        (tenant_id, comp_ids),
+                    )
+                    comp_tracking = {r["id"]: str(r["tracking_type"]) for r in await cur.fetchall()}
+
     for line in doc.positions:
         meta = meta_by_id.get(line.assortment_id)
         if meta is None:
@@ -255,20 +275,10 @@ async def _expand_lines_for_posting(
         if kind == "service":
             continue
         if kind == "bundle" and is_outward_or_move:
-            comps = await catalog_repo.get_bundle_components(conn, tenant_id, line.assortment_id)
+            comps = comps_by_bundle.get(line.assortment_id, [])
             if not comps:
                 raise BormoSkladError(f"Bundle {line.assortment_id} has no components", code=3014)
             bundle_ovh = MinorMoney(int(meta.get("bundle_overhead_minor") or 0))
-            comp_ids = [c.component_id for c in comps]
-            async with conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(
-                    """
-                    SELECT id, tracking_type FROM assortment
-                    WHERE tenant_id = %s AND id = ANY(%s)
-                    """,
-                    (tenant_id, comp_ids),
-                )
-                comp_tracking = {r["id"]: r["tracking_type"] for r in await cur.fetchall()}
             for idx, comp in enumerate(comps):
                 comp_qty = Qty(line.quantity * comp.quantity)
                 expanded.append(
@@ -547,6 +557,7 @@ async def _post_single_warehouse_moves(
         doc.currency_rate if doc.currency_rate and doc.currency_rate > 0 else Decimal("1")
     )
 
+    lot_slot_updates: list[tuple[UUID, UUID, UUID | None, UUID | None, Decimal]] = []
     for line, item_id, qty, tracking_type, bundle_ovh in expanded:
         if bundle_ovh is not None and bundle_ovh > 0:
             bundle_ovh_by_orig_line[line.id] = int(calc_line_cost_minor(line.quantity, bundle_ovh))
@@ -561,14 +572,14 @@ async def _post_single_warehouse_moves(
             warehouse_id=warehouse_id,
         )
         if line.lot_id is not None or line.slot_id is not None:
-            await upsert_lot_slot_balance(
-                conn,
-                tenant_id=tenant_id,
-                warehouse_id=warehouse_id,
-                assortment_id=item_id,
-                lot_id=line.lot_id,
-                slot_id=line.slot_id,
-                qty_delta=qty if direction == 1 else -qty,
+            lot_slot_updates.append(
+                (
+                    warehouse_id,
+                    item_id,
+                    line.lot_id,
+                    line.slot_id,
+                    qty if direction == 1 else -qty,
+                )
             )
         move_line_id = uuid7() if item_id != line.assortment_id else line.id
         orig_line_by_move_id[move_line_id] = line.id
@@ -633,6 +644,8 @@ async def _post_single_warehouse_moves(
             )
         )
 
+    if lot_slot_updates:
+        await upsert_lot_slot_balances_batch(conn, tenant_id=tenant_id, entries=lot_slot_updates)
     appended = await append_ledger_entries(conn, ledger_inputs)
     seq_by_line = {e.doc_line_id: e.seq_id for e in appended}
     snaps = {
@@ -747,6 +760,7 @@ async def _post_move_document(
             )
             expiry_by_lot = {r["id"]: r["expiry_date"] for r in await cur.fetchall()}
 
+    out_lot_slot_updates: list[tuple[UUID, UUID, UUID | None, UUID | None, Decimal]] = []
     for line, item_id, qty, tracking_type, _ in expanded:
         await validate_tracking_codes(
             conn,
@@ -759,15 +773,7 @@ async def _post_move_document(
             warehouse_id=source_wh_id,
         )
         if line.lot_id is not None or line.slot_id is not None:
-            await upsert_lot_slot_balance(
-                conn,
-                tenant_id=tenant_id,
-                warehouse_id=source_wh_id,
-                assortment_id=item_id,
-                lot_id=line.lot_id,
-                slot_id=line.slot_id,
-                qty_delta=-qty,
-            )
+            out_lot_slot_updates.append((source_wh_id, item_id, line.lot_id, line.slot_id, -qty))
         move_id = line.id if item_id == line.assortment_id else uuid7()
         orig_line_by_move_id[move_id] = line.id
         out_ledger_inputs.append(
@@ -801,6 +807,10 @@ async def _post_move_document(
             )
         )
 
+    if out_lot_slot_updates:
+        await upsert_lot_slot_balances_batch(
+            conn, tenant_id=tenant_id, entries=out_lot_slot_updates
+        )
     out_appended = await append_ledger_entries(conn, out_ledger_inputs)
     out_seq_by_line = {e.doc_line_id: e.seq_id for e in out_appended}
     snaps = {
@@ -872,6 +882,7 @@ async def _post_move_document(
     in_ledger_inputs: list[LedgerEntryCreate] = []
     in_cost_moves: list[PostingMoveInput] = []
     in_orig_line_by_move_id: dict[UUID, UUID] = {}
+    in_lot_slot_updates: list[tuple[UUID, UUID, UUID | None, UUID | None, Decimal]] = []
     for (line, item_id, qty, tracking_type, _), out_move, share_ovh in zip(
         expanded, out_cost_moves, component_ovh, strict=True
     ):
@@ -887,15 +898,7 @@ async def _post_move_document(
         )
         target_slot = line.target_slot_id
         if line.lot_id is not None or target_slot is not None:
-            await upsert_lot_slot_balance(
-                conn,
-                tenant_id=tenant_id,
-                warehouse_id=target_wh_id,
-                assortment_id=item_id,
-                lot_id=line.lot_id,
-                slot_id=target_slot,
-                qty_delta=qty,
-            )
+            in_lot_slot_updates.append((target_wh_id, item_id, line.lot_id, target_slot, qty))
         actual_cost = out_cost_by_move_id[out_move.doc_line_id]
         exact_in_total = int(actual_cost) + share_ovh
         qty_scaled = qty_to_scaled_int(qty)
@@ -938,6 +941,8 @@ async def _post_move_document(
             )
         )
 
+    if in_lot_slot_updates:
+        await upsert_lot_slot_balances_batch(conn, tenant_id=tenant_id, entries=in_lot_slot_updates)
     in_appended = await append_ledger_entries(conn, in_ledger_inputs)
     in_seq_by_line = {e.doc_line_id: e.seq_id for e in in_appended}
     in_res = await post_costing_moves(
@@ -1070,14 +1075,26 @@ async def _expand_order_commitments(
             raw_qtys[line.assortment_id] = raw_qtys.get(line.assortment_id, Decimal("0")) + q
     if not raw_qtys:
         return {}
+    item_ids = list(raw_qtys.keys())
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            "SELECT id, kind FROM assortment WHERE tenant_id = %s AND id = ANY(%s)",
+            (tenant_id, item_ids),
+        )
+        kind_by_id = {r["id"]: r["kind"] for r in await cur.fetchall()}
+    bundle_ids = [item_id for item_id in item_ids if kind_by_id.get(item_id) == "bundle"]
+    comps_by_bundle = (
+        await catalog_repo.get_bundle_components_batch(conn, tenant_id, bundle_ids)
+        if bundle_ids
+        else {}
+    )
     out: dict[UUID, Decimal] = {}
     for item_id, q in raw_qtys.items():
-        assort = await catalog_repo.get_assortment_by_id(conn, tenant_id, item_id)
-        if assort is None or assort.kind == "service":
+        kind = kind_by_id.get(item_id)
+        if kind is None or kind == "service":
             continue
-        if assort.kind == "bundle":
-            comps = await catalog_repo.get_bundle_components(conn, tenant_id, item_id)
-            for comp in comps:
+        if kind == "bundle":
+            for comp in comps_by_bundle.get(item_id, []):
                 out[comp.component_id] = (
                     out.get(comp.component_id, Decimal("0")) + q * comp.quantity
                 )
@@ -1391,22 +1408,19 @@ async def unpost_document_in_tx(
 
         sync_by_wh: dict[UUID, list[UUID]] = {}
         delta_by_key: dict[tuple[UUID, UUID], Decimal] = {}
+        unpost_lot_slot_updates: list[tuple[UUID, UUID, UUID | None, UUID | None, Decimal]] = []
         for r in ledger_rows:
             wh_id = r["warehouse_id"]
             item_id = r["assortment_id"]
             delta = Decimal(r["qty_delta"]) * int(r["direction"])
             if r["lot_id"] is not None or r["slot_id"] is not None:
-                await upsert_lot_slot_balance(
-                    conn,
-                    tenant_id=tenant_id,
-                    warehouse_id=wh_id,
-                    assortment_id=item_id,
-                    lot_id=r["lot_id"],
-                    slot_id=r["slot_id"],
-                    qty_delta=-delta,
-                )
+                unpost_lot_slot_updates.append((wh_id, item_id, r["lot_id"], r["slot_id"], -delta))
             delta_by_key[(wh_id, item_id)] = (
                 delta_by_key.get((wh_id, item_id), Decimal("0")) + delta
+            )
+        if unpost_lot_slot_updates:
+            await upsert_lot_slot_balances_batch(
+                conn, tenant_id=tenant_id, entries=unpost_lot_slot_updates
             )
 
         for (wh_id, item_id), total_delta in sorted(delta_by_key.items()):

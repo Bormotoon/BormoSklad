@@ -130,6 +130,27 @@ async def update_layer_remaining_qty(
     await execute_sa(conn, stmt)
 
 
+async def update_layer_remaining_qtys_batch(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    updates: list[tuple[UUID, Decimal]],
+) -> None:
+    """Batch-update remaining_qty for multiple FIFO/FEFO layers in a single query."""
+    if not updates:
+        return
+    layer_ids = [lid for lid, _ in updates]
+    qtys = [qty for _, qty in updates]
+    await conn.execute(
+        """
+        UPDATE fifo_cost_layers AS f
+        SET remaining_qty = v.remaining_qty
+        FROM UNNEST(%s::uuid[], %s::numeric[]) AS v(id, remaining_qty)
+        WHERE f.tenant_id = %s AND f.id = v.id
+        """,
+        (layer_ids, qtys, tenant_id),
+    )
+
+
 async def delete_layers_for_sku(
     conn: AsyncConnection,
     tenant_id: UUID,

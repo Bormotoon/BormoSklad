@@ -213,7 +213,7 @@ class OzonHttpAdapter:
                     json={"filter": {"offer_id": chunk, "visibility": "ALL"}, "limit": 1000},
                 )
                 if resp.status_code >= 400:
-                    continue
+                    raise RuntimeError(f"Ozon fetch_stocks failed with HTTP {resp.status_code}")
                 data: dict[str, Any] = resp.json()
                 items = data.get("items") or data.get("result", {}).get("items", [])
                 for entry in items:
@@ -304,7 +304,9 @@ class WildberriesHttpAdapter:
                     json={"skus": chunk},
                 )
                 if resp.status_code >= 400:
-                    continue
+                    raise RuntimeError(
+                        f"Wildberries fetch_stocks failed with HTTP {resp.status_code}"
+                    )
                 data: dict[str, Any] = resp.json()
                 for entry in data.get("stocks", []):
                     sku = str(entry.get("sku", ""))
@@ -394,7 +396,9 @@ class YandexMarketHttpAdapter:
                     json={"skus": chunk},
                 )
                 if resp.status_code >= 400:
-                    continue
+                    raise RuntimeError(
+                        f"YandexMarket fetch_stocks failed with HTTP {resp.status_code}"
+                    )
                 data: dict[str, Any] = resp.json()
                 skus_list = data.get("result", {}).get("skus") or data.get("skus", [])
                 for entry in skus_list:

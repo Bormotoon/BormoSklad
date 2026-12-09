@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from bormosklad.api.v2.deps import AuthDep, DbPoolDep, require_scope, strip_v2_cost_fields
@@ -37,11 +37,13 @@ from bormosklad.modules.retail.service import (
 from bormosklad.services.posting import create_document_in_tx
 
 
-def get_marking_clients() -> tuple[GisMtClient | None, LocalModuleClient | None]:
-    """Build configured GIS MT and Local Module clients (overrideable via FastAPI DI)."""
+def get_marking_clients(
+    request: Request,
+) -> tuple[GisMtClient | None, LocalModuleClient | None]:
+    """Build or reuse configured GIS MT and Local Module clients (overrideable via FastAPI DI)."""
     settings = get_settings()
-    online: GisMtClient | None = None
-    if settings.gis_mt_token or settings.gis_mt_api_key:
+    online: GisMtClient | None = getattr(request.app.state, "gis_mt_client", None)
+    if online is None and (settings.gis_mt_token or settings.gis_mt_api_key):
         online = HttpGisMtClient(
             base_url=settings.gis_mt_base_url,
             token=settings.gis_mt_token,
@@ -248,6 +250,32 @@ async def pos_retail_demand(
         )
 
     async with tenant_tx(pool, auth.tenant_id) as conn:
+        if payload.sync_id is not None:
+            from bormosklad.modules.docs import repository as docs_repo
+
+            existing_doc = await docs_repo.get_document_by_sync_id(
+                conn, auth.tenant_id, "retaildemand", payload.sync_id
+            )
+            if existing_doc is not None:
+                cur_rec = await conn.execute(
+                    "SELECT * FROM fiscal_receipts "
+                    "WHERE tenant_id = %s AND document_id = %s LIMIT 1",
+                    (auth.tenant_id, existing_doc.id),
+                )
+                rec_row = await cur_rec.fetchone()
+                doc_dict = existing_doc.model_dump(mode="json")
+                if not auth.can_view_cost:
+                    doc_dict = strip_v2_cost_fields(doc_dict)
+                return {
+                    "document": doc_dict,
+                    "fiscal_receipt": (
+                        FiscalReceiptRead.model_validate(
+                            dict(zip([d[0] for d in cur_rec.description], rec_row, strict=True))
+                        ).model_dump(mode="json")
+                        if rec_row is not None and cur_rec.description is not None
+                        else None
+                    ),
+                }
         if not shift_ctx.allow_negative_stock and doc_lines:
             req_qty_by_sku: dict[UUID, Decimal] = {}
             for dl in doc_lines:
@@ -339,30 +367,32 @@ async def pos_retail_return(
         for ln in payload.lines
     ]
     async with tenant_tx(pool, auth.tenant_id) as conn:
-        if not shift_ctx.allow_negative_stock and doc_lines:
-            req_qty_by_sku: dict[UUID, Decimal] = {}
-            for dl in doc_lines:
-                req_qty_by_sku[dl.assortment_id] = (
-                    req_qty_by_sku.get(dl.assortment_id, Decimal("0")) + dl.quantity
-                )
-            sorted_skus = sorted(req_qty_by_sku.keys())
-            cur = await conn.execute(
-                """
-                SELECT assortment_id, available_qty
-                FROM stock_balances
-                WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = ANY(%s)
-                ORDER BY assortment_id ASC
-                FOR UPDATE
-                """,
-                (auth.tenant_id, payload.warehouse_id, sorted_skus),
+        if payload.sync_id is not None:
+            from bormosklad.modules.docs import repository as docs_repo
+
+            existing_doc = await docs_repo.get_document_by_sync_id(
+                conn, auth.tenant_id, "retailsalesreturn", payload.sync_id
             )
-            avail_map = {r[0]: Decimal(r[1]) for r in await cur.fetchall()}
-            for sku_id, needed in req_qty_by_sku.items():
-                if avail_map.get(sku_id, Decimal("0")) < needed:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail=f"Insufficient stock for assortment {sku_id} in retail store",
-                    )
+            if existing_doc is not None:
+                cur_rec = await conn.execute(
+                    "SELECT * FROM fiscal_receipts "
+                    "WHERE tenant_id = %s AND document_id = %s LIMIT 1",
+                    (auth.tenant_id, existing_doc.id),
+                )
+                rec_row = await cur_rec.fetchone()
+                doc_dict = existing_doc.model_dump(mode="json")
+                if not auth.can_view_cost:
+                    doc_dict = strip_v2_cost_fields(doc_dict)
+                return {
+                    "document": doc_dict,
+                    "fiscal_receipt": (
+                        FiscalReceiptRead.model_validate(
+                            dict(zip([d[0] for d in cur_rec.description], rec_row, strict=True))
+                        ).model_dump(mode="json")
+                        if rec_row is not None and cur_rec.description is not None
+                        else None
+                    ),
+                }
         doc = await create_document_in_tx(
             conn,
             auth.tenant_id,

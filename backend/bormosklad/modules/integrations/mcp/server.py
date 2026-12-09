@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from psycopg.rows import dict_row
-from pydantic import TypeAdapter
 
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import BormoSkladError
@@ -16,40 +15,6 @@ from bormosklad.core.money import MinorMoney, minor_to_decimal
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
-
-_DOC_TYPE_ADAPTER: TypeAdapter[
-    Literal[
-        "customerorder",
-        "purchaseorder",
-        "supply",
-        "enter",
-        "salesreturn",
-        "demand",
-        "loss",
-        "purchasereturn",
-        "move",
-        "retaildemand",
-        "retailsalesreturn",
-        "processing",
-        "inventory",
-    ]
-] = TypeAdapter(
-    Literal[
-        "customerorder",
-        "purchaseorder",
-        "supply",
-        "enter",
-        "salesreturn",
-        "demand",
-        "loss",
-        "purchasereturn",
-        "move",
-        "retaildemand",
-        "retailsalesreturn",
-        "processing",
-        "inventory",
-    ]
-)
 
 MCP_PROTOCOL_VERSION = "2026-07-28"
 

@@ -10,7 +10,6 @@ from pydantic import BaseModel, Field
 
 from bormosklad.api.v2.deps import AuthDep, DbPoolDep, require_scope
 from bormosklad.core.db import tenant_tx
-from bormosklad.modules.catalog.service import list_assortment
 from bormosklad.modules.integrations.commerceml.exchange import (
     export_commerceml_catalog,
     parse_commerceml_catalog,
@@ -143,6 +142,10 @@ async def api_replay_webhook_dlq(
     auth: AuthDep,
 ) -> dict[str, str]:
     delivery_id = await replay_dlq_entry(pool, auth.tenant_id, dlq_id)
+    if delivery_id is None:
+        from fastapi import HTTPException, status
+
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="DLQ entry not found")
     return {"delivery_id": str(delivery_id)}
 
 
@@ -190,7 +193,3 @@ async def api_generate_thermal_label(
         height_mm=payload.height_mm,
     )
     return Response(content=cmd, media_type="text/plain; charset=utf-8")
-
-
-# Keep unused import check clean if needed
-_ = list_assortment

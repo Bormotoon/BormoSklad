@@ -252,6 +252,7 @@ async def post_costing_moves(
         to_consume = move.qty
         total_consumed_cost = 0
         remaining_layers_cost = 0
+        layer_updates: list[tuple[UUID, Decimal]] = []
         for layer in layers:
             if to_consume <= 0:
                 remaining_layers_cost += calc_line_cost_minor(
@@ -265,10 +266,12 @@ async def post_costing_moves(
             ) - calc_line_cost_minor(new_remaining, layer.unit_cost_minor)
 
             total_consumed_cost += layer_cost
-            await repository.update_layer_remaining_qty(conn, tenant_id, layer.id, new_remaining)
+            layer_updates.append((layer.id, new_remaining))
             if new_remaining > 0:
                 remaining_layers_cost += calc_line_cost_minor(new_remaining, layer.unit_cost_minor)
             to_consume = to_consume - take
+        if layer_updates:
+            await repository.update_layer_remaining_qtys_batch(conn, tenant_id, layer_updates)
 
         has_negative = to_consume > 0
         computed_cost = MinorMoney(total_consumed_cost)

@@ -319,12 +319,16 @@ async def get_counterparty_settlements_report(
                 SELECT
                     d.counterparty_id,
                     COALESCE(SUM(CASE
-                        WHEN d.doc_type IN ('demand', 'retaildemand') THEN d.sum_minor
-                        WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn') THEN -d.sum_minor
+                        WHEN d.doc_type IN ('demand', 'retaildemand')
+                            THEN ROUND(d.sum_minor * d.currency_rate)::bigint
+                        WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
+                            THEN -ROUND(d.sum_minor * d.currency_rate)::bigint
                         ELSE 0 END), 0) AS demands_minor,
                     COALESCE(SUM(CASE
-                        WHEN d.doc_type = 'supply' THEN d.sum_minor
-                        WHEN d.doc_type = 'purchasereturn' THEN -d.sum_minor
+                        WHEN d.doc_type = 'supply'
+                            THEN ROUND(d.sum_minor * d.currency_rate)::bigint
+                        WHEN d.doc_type = 'purchasereturn'
+                            THEN -ROUND(d.sum_minor * d.currency_rate)::bigint
                         ELSE 0 END), 0) AS supplies_minor
                 FROM documents AS d
                 WHERE d.tenant_id = %s

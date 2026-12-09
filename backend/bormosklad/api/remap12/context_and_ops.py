@@ -49,17 +49,20 @@ async def remap_trash_entity(
         tenant = await iam_repo.get_tenant_by_id(conn, auth.tenant_id)
         if tenant is not None and not tenant.trash_enabled:
             raise BormoSkladError("Trash is disabled for this tenant", code=1051)
+        existing = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
+        if existing is None or existing.doc_type != entity_type:
+            return remap_error_response(
+                status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+            )
         if auth.actor_id is not None:
-            existing = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
-            if existing is not None:
-                await check_employee_abac(
-                    conn,
-                    tenant_id=auth.tenant_id,
-                    employee_id=auth.actor_id,
-                    warehouse_id=existing.warehouse_id,
-                    entity_department_id=existing.department_id,
-                    shared=existing.shared,
-                )
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=existing.warehouse_id,
+                entity_department_id=existing.department_id,
+                shared=existing.shared,
+            )
         ok = await delete_document_in_tx(conn, auth.tenant_id, entity_id)
         if not ok:
             return remap_error_response(
@@ -100,7 +103,7 @@ async def remap_restore_entity(
             (auth.tenant_id, entity_id),
         )
         doc_row = await doc_cur.fetchone()
-        if doc_row is None:
+        if doc_row is None or str(doc_row[0]) != entity_type:
             return remap_error_response(
                 status.HTTP_404_NOT_FOUND, "Not found in trash", code=1021, headers=rl_headers
             )

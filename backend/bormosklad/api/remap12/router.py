@@ -579,10 +579,26 @@ async def remap_list_entities(
 
     rows_out = mask_cost_fields(rows_out, can_view_cost=auth.can_view_cost)
     emp_href = f"{base_url.rstrip('/')}/api/remap/1.2/context/employee"
+    extra_params: dict[str, str] = {}
+    if filter_expr:
+        extra_params["filter"] = filter_expr
+    if search:
+        extra_params["search"] = search
+    if order:
+        extra_params["order"] = order
+    if expand:
+        extra_params["expand"] = expand
+    if fields:
+        extra_params["fields"] = fields
     body = {
         "context": {"employee": {"meta": {"href": emp_href}}},
         "meta": build_meta_array(
-            base_url, entity_type, size=total_size, limit=limit, offset=offset
+            base_url,
+            entity_type,
+            size=total_size,
+            limit=limit,
+            offset=offset,
+            extra_params=extra_params or None,
         ),
         "rows": rows_out,
     }
@@ -1122,7 +1138,15 @@ async def remap_update_entity(
     _require_remap_scope(auth, entity_type, "write")
     rl_headers = check_rate_limit(auth)
     disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
-    raw = orjson.loads(await request.body())
+    raw_body = await request.body()
+    if len(raw_body) > MAX_BODY_BYTES:
+        return remap_error_response(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            "Request body exceeds 20 MB limit",
+            code=1070,
+            headers=rl_headers,
+        )
+    raw = orjson.loads(raw_body)
     pool = request.app.state.db_pool
     base_url = get_settings().base_url
     tz_name = await _get_tenant_tz(pool, auth.tenant_id)
@@ -1329,12 +1353,12 @@ async def remap_update_entity(
             doc_kwargs["positions"] = pos_list
 
         async with tenant_tx(pool, auth.tenant_id) as conn:
+            existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
+            if existing_doc is None or existing_doc.doc_type != entity_type:
+                return remap_error_response(
+                    status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+                )
             if auth.actor_id is not None:
-                existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
-                if existing_doc is None:
-                    return remap_error_response(
-                        status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
-                    )
                 await check_employee_abac(
                     conn,
                     tenant_id=auth.tenant_id,
@@ -1426,12 +1450,12 @@ async def remap_delete_entity(
     pool = request.app.state.db_pool
     if entity_type in DOC_TYPES:
         async with tenant_tx(pool, auth.tenant_id) as conn:
+            existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
+            if existing_doc is None or existing_doc.doc_type != entity_type:
+                return remap_error_response(
+                    status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+                )
             if auth.actor_id is not None:
-                existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
-                if existing_doc is None:
-                    return remap_error_response(
-                        status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
-                    )
                 await check_employee_abac(
                     conn,
                     tenant_id=auth.tenant_id,
@@ -1479,7 +1503,7 @@ async def remap_export_document(
         )
     pool = request.app.state.db_pool
     doc = await get_document(pool, auth.tenant_id, entity_id)
-    if doc is None:
+    if doc is None or doc.doc_type != entity_type:
         return remap_error_response(
             status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
         )
@@ -1531,7 +1555,15 @@ async def remap_bulk_delete_entities(
             code=1001,
             headers=rl_headers,
         )
-    payload: Any = orjson.loads(await request.body())
+    raw_body = await request.body()
+    if len(raw_body) > MAX_BODY_BYTES:
+        return remap_error_response(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            "Request body exceeds 20 MB limit",
+            code=1070,
+            headers=rl_headers,
+        )
+    payload: Any = orjson.loads(raw_body)
     if not isinstance(payload, list):
         return remap_error_response(
             status.HTTP_400_BAD_REQUEST, "Expected JSON array", code=1005, headers=rl_headers
@@ -1552,11 +1584,11 @@ async def remap_bulk_delete_entities(
             if eid is None:
                 raise BormoSkladError("Missing meta.href UUID", code=1033)
             async with tenant_tx(pool, auth.tenant_id) as conn:
+                existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, eid)
+                if existing_doc is None or existing_doc.doc_type != entity_type:
+                    out.append({"errors": [{"error": "Not found", "code": 1021}]})
+                    continue
                 if auth.actor_id is not None:
-                    existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, eid)
-                    if existing_doc is None:
-                        out.append({"errors": [{"error": "Not found", "code": 1021}]})
-                        continue
                     await check_employee_abac(
                         conn,
                         tenant_id=auth.tenant_id,

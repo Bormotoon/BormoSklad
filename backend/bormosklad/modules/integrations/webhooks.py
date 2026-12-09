@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse, urlunparse
 from uuid import UUID  # noqa: TC003
 
+import orjson
 import sqlalchemy as sa
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -209,6 +210,7 @@ async def enqueue_webhook_deliveries(
         )
         hooks = await cur.fetchall()
 
+    safe_payload = orjson.loads(orjson.dumps(payload, default=str))
     delivery_ids: list[UUID] = []
     for h in hooks:
         delivery_id = uuid7()
@@ -227,7 +229,7 @@ async def enqueue_webhook_deliveries(
                 request_id,
                 entity_type,
                 entity_id,
-                Jsonb(payload),
+                Jsonb(safe_payload),
             ),
         )
         await enqueue_task(
@@ -248,7 +250,7 @@ async def record_delivery_failure_to_dlq(
     tenant_id: UUID,
     delivery_id: UUID,
     error_message: str,
-) -> UUID:
+) -> UUID | None:
     """Move a failed webhook delivery into `webhook_dlq` preserving `request_id`."""
     dlq_id = uuid7()
     async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -262,7 +264,8 @@ async def record_delivery_failure_to_dlq(
             (error_message, tenant_id, delivery_id),
         )
         row = await cur.fetchone()
-        assert row is not None
+        if row is None:
+            return None
         await conn.execute(
             """
             INSERT INTO webhook_dlq (
@@ -286,7 +289,7 @@ async def replay_dlq_entry(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
     dlq_id: UUID,
-) -> UUID:
+) -> UUID | None:
     """Manually replay a DLQ entry preserving its original `request_id`."""
     async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
@@ -299,7 +302,8 @@ async def replay_dlq_entry(
             (tenant_id, dlq_id),
         )
         row = await cur.fetchone()
-        assert row is not None
+        if row is None:
+            return None
         delivery_id: UUID = row["delivery_id"]
         await conn.execute(
             """
