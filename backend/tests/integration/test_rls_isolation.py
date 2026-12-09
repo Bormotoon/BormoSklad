@@ -99,6 +99,10 @@ async def _seed_tenant_data(
         (tenant_id, slug, f"Tenant {slug}"),
     )
     await conn.execute(
+        "INSERT INTO organizations (id, tenant_id, name) VALUES (%s, %s, %s)",
+        (org_id, tenant_id, f"Org {slug}"),
+    )
+    await conn.execute(
         "INSERT INTO departments (id, tenant_id, name) VALUES (%s, %s, %s)",
         (dept_id, tenant_id, f"Dept {slug}"),
     )
@@ -272,6 +276,7 @@ async def _cleanup_tenants(conn: AsyncConnection, tenant_ids: tuple[UUID, UUID])
         "warehouse_slots",
         "warehouses",
         "departments",
+        "organizations",
     )
     for table in tables_in_delete_order:
         await conn.execute(

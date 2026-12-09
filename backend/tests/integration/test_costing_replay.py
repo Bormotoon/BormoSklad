@@ -62,6 +62,11 @@ async def test_backdated_supply_recalculates_negative_sale_via_rust_replay(
                 checkpoint_month=datetime(2026, 3, 1, tzinfo=UTC).date(),
             )
 
+            # Seed organization to satisfy documents.organization_id FK
+            await conn.execute(
+                "INSERT INTO organizations (id, tenant_id, name) VALUES (%s, %s, %s)",
+                (org_id, tenant.id, "Replay Org"),
+            )
             # Insert demand doc + line (selling 2 units into negative at t1)
             await conn.execute(
                 """
@@ -283,4 +288,5 @@ async def test_backdated_supply_recalculates_negative_sale_via_rust_replay(
             await conn.execute("DELETE FROM documents WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM assortment WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM warehouses WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))

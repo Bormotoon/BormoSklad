@@ -26,19 +26,26 @@ class TokenRateLimiter:
         self.window_ms = window_ms
         self._lock = threading.Lock()
         self._buckets: dict[str, deque[int]] = defaultdict(deque)
+        self._check_count = 0
+        self._last_prune_ms = 0
 
     def check(self, token_id: str) -> RateLimitDecision:
         now_ms = int(time.monotonic() * 1000)
         cutoff = now_ms - self.window_ms
 
         with self._lock:
-            stale_keys = [
-                k
-                for k, dq in self._buckets.items()
-                if k != token_id and (not dq or dq[-1] <= cutoff)
-            ]
-            for k in stale_keys:
-                del self._buckets[k]
+            self._check_count += 1
+            if self._check_count % 256 == 0 or (
+                len(self._buckets) > 1000 and now_ms - self._last_prune_ms >= self.window_ms
+            ):
+                stale_keys = [
+                    k
+                    for k, dq in self._buckets.items()
+                    if k != token_id and (not dq or dq[-1] <= cutoff)
+                ]
+                for k in stale_keys:
+                    del self._buckets[k]
+                self._last_prune_ms = now_ms
 
             q = self._buckets[token_id]
             while q and q[0] <= cutoff:

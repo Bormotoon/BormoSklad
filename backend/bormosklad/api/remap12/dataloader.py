@@ -56,6 +56,8 @@ async def batch_expand_entities(
     limit: int,
     permitted: bool = True,
     can_view_cost: bool = True,
+    scopes: tuple[str, ...] = ("*",),
+    allowed_warehouse_ids: list[UUID] | None = None,
 ) -> list[dict[str, Any]]:
     """Iterative multi-hop DataLoader expanding `a.b.c` via `WHERE id = ANY($1)` per level."""
     paths = parse_expand_paths(expand_param, limit=limit)
@@ -71,6 +73,16 @@ async def batch_expand_entities(
         "contract": (contracts_table, "contract"),
         "project": (projects_table, "project"),
         "state": (document_states_table, "state"),
+    }
+    field_scope_map: dict[str, str] = {
+        "agent": "catalog:read",
+        "organization": "catalog:read",
+        "store": "catalog:read",
+        "targetStore": "catalog:read",
+        "assortment": "catalog:read",
+        "contract": "catalog:read",
+        "project": "catalog:read",
+        "state": "docs:read",
     }
 
     for level in range(MAX_EXPAND_DEPTH):
@@ -131,20 +143,35 @@ async def batch_expand_entities(
             if not ids or field not in field_table_map:
                 continue
             tbl, entity_type = field_table_map[field]
-            if not permitted:
+            req_scope = field_scope_map.get(field, "catalog:read")
+            has_field_scope = "*" in scopes or req_scope in scopes
+            if not permitted or not has_field_scope:
                 loaded[field] = {
                     eid: {"meta": build_meta(base_url, entity_type, eid, permitted=False)}
                     for eid in ids
                 }
                 continue
 
+            allowed_set: set[UUID] | None = (
+                set(allowed_warehouse_ids)
+                if allowed_warehouse_ids and field in ("store", "targetStore")
+                else None
+            )
+            query_ids = [eid for eid in ids if allowed_set is None or eid in allowed_set]
+            loaded[field] = {
+                eid: {"meta": build_meta(base_url, entity_type, eid, permitted=False)}
+                for eid in ids
+                if allowed_set is not None and eid not in allowed_set
+            }
+            if not query_ids:
+                continue
+
             stmt = sa.select(tbl).where(
                 tbl.c.tenant_id == tenant_id,
-                tbl.c.id == sa.any_(sa.literal(list(ids))),
+                tbl.c.id == sa.any_(sa.literal(query_ids)),
             )
             fetched = await fetch_all_sa(conn, stmt)
 
-            loaded[field] = {}
             for item in fetched:
                 eid = item["id"]
                 actual_type = (

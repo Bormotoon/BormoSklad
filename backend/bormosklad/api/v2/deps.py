@@ -28,6 +28,12 @@ _COST_FIELDS = frozenset(
         "bundle_overhead_minor",
         "allocated_overhead_minor",
         "overhead_minor",
+        "processing_overhead_minor",
+        "labor_cost_minor",
+        "cogs_minor",
+        "profit_minor",
+        "margin_bps",
+        "unit_cost_minor",
     }
 )
 

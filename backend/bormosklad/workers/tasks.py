@@ -14,6 +14,7 @@ import httpx
 from psycopg.rows import dict_row
 
 from bormosklad.core.config import get_settings
+from bormosklad.core.crypto import decrypt_credentials
 from bormosklad.core.db import create_db_pool, tenant_tx
 from bormosklad.core.observability import metrics_registry
 from bormosklad.core.outbox import enqueue_task
@@ -31,7 +32,7 @@ from bormosklad.modules.integrations.webhooks import (
     WebhookAction,
     enqueue_webhook_deliveries,
     record_delivery_failure_to_dlq,
-    validate_webhook_target_ip,
+    resolve_webhook_target,
 )
 from bormosklad.modules.inventory.repository import lock_stock_balances
 from bormosklad.workers.app import worker_app
@@ -124,11 +125,12 @@ async def deliver_webhook(
     err_msg: str | None = None
     delivered = False
     try:
-        safe_url = await validate_webhook_target_ip(url, resolve_dns=True)
-        headers: dict[str, str] = {"Content-Type": "application/json"}
+        connect_url, original_host, host_header, _port = await resolve_webhook_target(url)
+        headers: dict[str, str] = {"Content-Type": "application/json", "Host": host_header}
         if secret:
             sig = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
             headers["X-BormoSklad-Signature"] = sig
+        extensions = {"sni_hostname": original_host} if connect_url.startswith("https://") else None
 
         async with httpx.AsyncClient(
             timeout=10.0,
@@ -136,10 +138,11 @@ async def deliver_webhook(
             transport=transport,
         ) as client:
             resp = await client.post(
-                safe_url,
+                connect_url,
                 params={"requestId": request_id},
                 content=body_bytes,
                 headers=headers,
+                extensions=extensions,
             )
         if 200 <= resp.status_code < 300:
             delivered = True
@@ -241,7 +244,7 @@ async def generate_monthly_checkpoints_task(
 
 def _build_adapter_for_channel(row: dict[str, Any]) -> MarketplaceAdapter:
     provider = str(row["provider"])
-    creds: dict[str, Any] = row.get("credentials_json") or {}
+    creds = decrypt_credentials(row.get("credentials_json"))
     if provider == "ozon":
         return OzonHttpAdapter(
             client_id=str(creds.get("client_id", "")),

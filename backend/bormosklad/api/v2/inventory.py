@@ -156,6 +156,14 @@ async def api_create_warehouse_slot(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> WarehouseSlotRead:
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=payload.warehouse_id,
+            )
     return await create_warehouse_slot(pool, auth.tenant_id, payload)
 
 
@@ -169,6 +177,14 @@ async def api_list_warehouse_slots(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> list[WarehouseSlotRead]:
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=warehouse_id,
+            )
     return await list_warehouse_slots(pool, auth.tenant_id, warehouse_id)
 
 
@@ -182,6 +198,14 @@ async def api_inventory_count(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> list[InventoryDiscrepancy] | JSONResponse:
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=payload.warehouse_id,
+            )
     res = await compute_inventory_discrepancies(
         pool,
         auth.tenant_id,

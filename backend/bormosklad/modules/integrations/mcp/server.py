@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from psycopg.rows import dict_row
@@ -102,20 +102,18 @@ async def execute_mcp_tool(
     pool: AsyncConnectionPool[AsyncConnection],
     *,
     tenant_id: UUID,
-    actor_id: UUID | None,  # noqa: ARG001
+    actor_id: UUID | None,
     can_view_cost: bool,
     tool_name: str,
     arguments: dict[str, Any],
+    allowed_warehouse_ids: list[UUID] | None = None,
+    emp_department_id: UUID | None = None,
 ) -> dict[str, Any]:
-    """Execute an MCP tool inside `tenant_tx` enforcing `can_view_cost` and audit logging."""
+    """Execute an MCP tool inside `tenant_tx` enforcing `can_view_cost`, ABAC, and audit logging."""
     if tool_name == "get_stock_balances":
         wh_id = UUID(str(arguments["warehouse_id"])) if arguments.get("warehouse_id") else None
-        raw_allowed = arguments.get("_allowed_warehouse_ids")
-        allowed_wh_ids = (
-            [UUID(str(w)) for w in cast("list[Any]", raw_allowed)]
-            if isinstance(raw_allowed, list) and raw_allowed
-            else None
-        )
+        if wh_id is not None and allowed_warehouse_ids and wh_id not in allowed_warehouse_ids:
+            raise BormoSkladError("Access denied to warehouse", code=4033)
         async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
@@ -129,7 +127,7 @@ async def execute_mcp_tool(
                 ORDER BY a.name
                 LIMIT 100
                 """,
-                (tenant_id, wh_id, wh_id, allowed_wh_ids, allowed_wh_ids),
+                (tenant_id, wh_id, wh_id, allowed_warehouse_ids, allowed_warehouse_ids),
             )
             rows = await cur.fetchall()
         return {
@@ -218,18 +216,40 @@ async def execute_mcp_tool(
 
     if tool_name == "list_orders":
         doc_type = str(arguments.get("doc_type", "customerorder"))
+        if doc_type not in {"customerorder", "purchaseorder"}:
+            raise BormoSkladError(
+                f"Invalid doc_type for list_orders: {doc_type} "
+                "(allowed: customerorder, purchaseorder)",
+                code=4031,
+            )
         async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 """
                 SELECT id, doc_type, doc_number, moment, applicable, sum_minor
                 FROM documents
                 WHERE tenant_id = %s AND doc_type = %s AND deleted_at IS NULL
+                  AND (%s::uuid[] IS NULL OR warehouse_id IS NULL OR warehouse_id = ANY(%s::uuid[]))
+                  AND (
+                      %s::boolean = FALSE
+                      OR shared = TRUE
+                      OR department_id IS NULL
+                      OR (%s::uuid IS NOT NULL AND department_id = %s::uuid)
+                  )
                 ORDER BY moment DESC
                 LIMIT 50
                 """,
-                (tenant_id, doc_type),
+                (
+                    tenant_id,
+                    doc_type,
+                    allowed_warehouse_ids,
+                    allowed_warehouse_ids,
+                    actor_id is not None,
+                    emp_department_id,
+                    emp_department_id,
+                ),
             )
             rows = await cur.fetchall()
+        mask_purchase_sum = doc_type == "purchaseorder" and not can_view_cost
         return {
             "orders": [
                 {
@@ -237,7 +257,11 @@ async def execute_mcp_tool(
                     "doc_type": r["doc_type"],
                     "doc_number": r["doc_number"],
                     "applicable": r["applicable"],
-                    "sum": str(minor_to_decimal(MinorMoney(int(r["sum_minor"])))),
+                    "sum": (
+                        "RESTRICTED: insufficient permissions (can_view_cost=False)"
+                        if mask_purchase_sum
+                        else str(minor_to_decimal(MinorMoney(int(r["sum_minor"]))))
+                    ),
                 }
                 for r in rows
             ]

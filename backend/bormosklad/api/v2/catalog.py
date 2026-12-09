@@ -112,6 +112,10 @@ async def api_create_assortment(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> AssortmentRead | JSONResponse:
+    if not auth.can_view_cost and payload.buy_price_minor != 0:
+        from bormosklad.core.errors import PermissionDeniedError
+
+        raise PermissionDeniedError("Cannot set buy_price_minor without can_view_cost")
     item = await create_assortment(pool, auth.tenant_id, payload)
     return mask_v2_payload(
         item, can_view_cost=auth.can_view_cost, status_code=status.HTTP_201_CREATED
@@ -172,6 +176,10 @@ async def api_update_assortment(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> AssortmentRead | JSONResponse:
+    if not auth.can_view_cost and "buy_price_minor" in payload.model_fields_set:
+        from bormosklad.core.errors import PermissionDeniedError
+
+        raise PermissionDeniedError("Cannot modify buy_price_minor without can_view_cost")
     item = await update_assortment(pool, auth.tenant_id, assortment_id, payload)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assortment not found")

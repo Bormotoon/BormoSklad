@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import secrets
@@ -202,9 +203,12 @@ def verify_password(password: str, password_hash: str | None) -> bool:
     return hmac.compare_digest(actual, expected)
 
 
+_DUMMY_PASSWORD_HASH = hash_password("bormosklad-timing-oracle-dummy-password")
+
+
 def _extract_role_scopes(permissions: dict[str, Any]) -> tuple[str, ...]:
     if not permissions:
-        return ("*",)
+        return ()
     raw_scopes = permissions.get("scopes")
     if isinstance(raw_scopes, list):
         return tuple(str(s) for s in cast("list[Any]", raw_scopes))
@@ -216,7 +220,7 @@ def _extract_role_scopes(permissions: dict[str, Any]) -> tuple[str, ...]:
             for act, allowed in cast("dict[str, Any]", actions).items():
                 if allowed:
                     scopes.append(f"{resource}:{act}")
-    return tuple(scopes) if scopes else ("*",)
+    return tuple(scopes)
 
 
 async def create_employee(
@@ -224,7 +228,11 @@ async def create_employee(
     tenant_id: UUID,
     payload: EmployeeCreate,
 ) -> EmployeeRead:
-    pw_hash = hash_password(payload.password) if payload.password is not None else None
+    pw_hash = (
+        await asyncio.to_thread(hash_password, payload.password)
+        if payload.password is not None
+        else None
+    )
     async with tenant_tx(pool, tenant_id) as conn:
         stmt = (
             sa.insert(employees_table)
@@ -262,12 +270,16 @@ async def authenticate_employee_by_login(
         employees_table.c.archived.is_(False),
     )
     row = await fetch_one_sa(conn, stmt)
-    if row is None or not verify_password(password, row.get("password_hash")):
+    if row is None:
+        await asyncio.to_thread(verify_password, password, _DUMMY_PASSWORD_HASH)
+        raise AuthenticationError("Invalid login or password")
+    pw_ok = await asyncio.to_thread(verify_password, password, row.get("password_hash"))
+    if not pw_ok:
         raise AuthenticationError("Invalid login or password")
 
     emp = EmployeeRead.model_validate(row)
     effective_can_view_cost = emp.can_view_cost
-    scopes: tuple[str, ...] = ("*",)
+    scopes: tuple[str, ...] = ()
 
     if emp.role_id is not None:
         role_stmt = sa.select(roles_table).where(
@@ -317,7 +329,6 @@ async def check_employee_abac(
     if (
         not shared
         and entity_department_id is not None
-        and emp.department_id is not None
         and emp.department_id != entity_department_id
     ):
         raise PermissionDeniedError(
@@ -335,12 +346,8 @@ async def set_closed_period(
     """Set `tenants.closed_periods[doc_type]` (or `'*'` for all doc types)."""
     async with pool.connection() as conn, conn.transaction():
         await conn.execute(
-            """
-            UPDATE tenants
-            SET closed_periods = jsonb_set(closed_periods, ARRAY[%s], to_jsonb(%s::text), true)
-            WHERE id = %s
-            """,
-            (doc_type, closed_until.astimezone(UTC).isoformat(), tenant_id),
+            "SELECT fn_set_tenant_closed_period(%s, %s, %s)",
+            (tenant_id, doc_type, closed_until.astimezone(UTC).isoformat()),
         )
 
 

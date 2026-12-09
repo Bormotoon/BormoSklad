@@ -133,14 +133,22 @@ async def api_list_documents(
                     == sa.any_(sa.literal(allowed_wh, sa.ARRAY(sa.Uuid))),
                 )
             )
-        if emp_department_id is not None:
-            stmt = stmt.where(
-                sa.or_(
-                    documents_table.c.shared.is_(True),
-                    documents_table.c.department_id.is_(None),
-                    documents_table.c.department_id == emp_department_id,
+        if auth.actor_id is not None:
+            if emp_department_id is not None:
+                stmt = stmt.where(
+                    sa.or_(
+                        documents_table.c.shared.is_(True),
+                        documents_table.c.department_id.is_(None),
+                        documents_table.c.department_id == emp_department_id,
+                    )
                 )
-            )
+            else:
+                stmt = stmt.where(
+                    sa.or_(
+                        documents_table.c.shared.is_(True),
+                        documents_table.c.department_id.is_(None),
+                    )
+                )
         if doc_type is not None:
             stmt = stmt.where(documents_table.c.doc_type == doc_type)
         if after_id is not None:

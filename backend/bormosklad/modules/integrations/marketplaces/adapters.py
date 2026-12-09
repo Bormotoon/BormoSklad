@@ -8,6 +8,7 @@ import time
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import quote
 
 import httpx
 from psycopg.rows import dict_row
@@ -270,7 +271,7 @@ class WildberriesHttpAdapter:
                         resp = await _request_with_retry_after(
                             http,
                             "PUT",
-                            f"{self.base_url}/api/v3/stocks/{wh_id}",
+                            f"{self.base_url}/api/v3/stocks/{quote(str(wh_id), safe='')}",
                             headers=headers,
                             json=payload,
                         )
@@ -298,7 +299,7 @@ class WildberriesHttpAdapter:
                 resp = await _request_with_retry_after(
                     http,
                     "POST",
-                    f"{self.base_url}/api/v3/stocks/{self.warehouse_id}",
+                    f"{self.base_url}/api/v3/stocks/{quote(str(self.warehouse_id), safe='')}",
                     headers=headers,
                     json={"skus": chunk},
                 )
@@ -355,10 +356,11 @@ class YandexMarketHttpAdapter:
                     ]
                 }
                 try:
+                    cid_q = quote(str(self.campaign_id), safe="")
                     resp = await _request_with_retry_after(
                         http,
                         "PUT",
-                        f"{self.base_url}/campaigns/{self.campaign_id}/offers/stocks",
+                        f"{self.base_url}/campaigns/{cid_q}/offers/stocks",
                         headers=headers,
                         json=payload,
                     )
@@ -383,10 +385,11 @@ class YandexMarketHttpAdapter:
         try:
             for i in range(0, len(external_skus), 500):
                 chunk = list(external_skus[i : i + 500])
+                cid_q = quote(str(self.campaign_id), safe="")
                 resp = await _request_with_retry_after(
                     http,
                     "POST",
-                    f"{self.base_url}/campaigns/{self.campaign_id}/offers/stocks",
+                    f"{self.base_url}/campaigns/{cid_q}/offers/stocks",
                     headers=headers,
                     json={"skus": chunk},
                 )

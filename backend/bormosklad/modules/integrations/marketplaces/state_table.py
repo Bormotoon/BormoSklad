@@ -9,6 +9,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
+from bormosklad.core.crypto import encrypt_credentials
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.outbox import enqueue_task
 from bormosklad.core.uuid7 import uuid7
@@ -73,7 +74,7 @@ async def create_marketplace_channel(
                 warehouse_id,
                 safety_buffer,
                 external_warehouse_id,
-                Jsonb(credentials_json or {}),
+                Jsonb(encrypt_credentials(credentials_json or {})),
             ),
         )
         row = await cur.fetchone()

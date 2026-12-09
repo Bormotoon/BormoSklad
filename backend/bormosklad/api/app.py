@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import hmac
+import logging
 import time
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
@@ -36,6 +39,8 @@ from bormosklad.core.observability import metrics_registry
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -116,11 +121,14 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(ValueError)
     async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
+        logger.warning("Validation ValueError on %s: %s", request.url.path, exc)
         if request.url.path.startswith("/api/remap/1.2/"):
-            return remap_error_response(status.HTTP_400_BAD_REQUEST, str(exc), code=1005)
+            return remap_error_response(
+                status.HTTP_400_BAD_REQUEST, "Invalid request value", code=1005
+            )
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
-            content={"detail": str(exc), "code": 1005},
+            content={"detail": "Invalid request value", "code": 1005},
         )
 
     @app.exception_handler(orjson.JSONDecodeError)
@@ -192,36 +200,54 @@ def create_app() -> FastAPI:
             )
 
     metrics_cache: dict[str, float | int] = {"ts": 0.0, "depth": 0, "lag": 0}
+    metrics_lock = asyncio.Lock()
 
     @app.get("/metrics", tags=["system"])
     async def prometheus_metrics(request: Request) -> PlainTextResponse:
+        settings = get_settings()
+        if settings.env not in ("development", "test") or settings.metrics_token:
+            expected = settings.metrics_token or settings.admin_api_key
+            auth_hdr = request.headers.get("authorization", "")
+            admin_hdr = request.headers.get("x-admin-key", "")
+            bearer_tok = (
+                auth_hdr.removeprefix("Bearer ").strip() if auth_hdr.startswith("Bearer ") else ""
+            )
+            if not (
+                (bearer_tok and hmac.compare_digest(bearer_tok, expected))
+                or (admin_hdr and hmac.compare_digest(admin_hdr, settings.admin_api_key))
+            ):
+                return PlainTextResponse("Unauthorized", status_code=status.HTTP_401_UNAUTHORIZED)
+
         now = time.monotonic()
-        if now - float(metrics_cache["ts"]) >= 5.0:
-            pool = getattr(request.app.state, "db_pool", None)
-            depth = 0
-            lag = 0
-            if pool is not None:
-                try:
-                    async with pool.connection() as conn:
-                        cur = await conn.execute(
-                            "SELECT procrastinate_depth, sync_lag_count "
-                            "FROM public.get_system_metrics_snapshot()"
-                        )
-                        snap = await cur.fetchone()
-                        if snap is not None:
-                            depth = int(snap[0])
-                            lag = int(snap[1])
-                except Exception:
-                    depth = 0
-                    lag = 0
-            metrics_cache["ts"] = now
-            metrics_cache["depth"] = depth
-            metrics_cache["lag"] = lag
+        async with metrics_lock:
+            if now - float(metrics_cache["ts"]) >= 5.0:
+                pool = getattr(request.app.state, "db_pool", None)
+                depth = 0
+                lag = 0
+                if pool is not None:
+                    try:
+                        async with pool.connection() as conn:
+                            cur = await conn.execute(
+                                "SELECT procrastinate_depth, sync_lag_count "
+                                "FROM public.get_system_metrics_snapshot()"
+                            )
+                            snap = await cur.fetchone()
+                            if snap is not None:
+                                depth = int(snap[0])
+                                lag = int(snap[1])
+                    except Exception:
+                        depth = 0
+                        lag = 0
+                metrics_cache["ts"] = now
+                metrics_cache["depth"] = depth
+                metrics_cache["lag"] = lag
+            depth_val = int(metrics_cache["depth"])
+            lag_val = int(metrics_cache["lag"])
 
         return PlainTextResponse(
             metrics_registry.render_prometheus(
-                procrastinate_depth=int(metrics_cache["depth"]),
-                sync_lag_count=int(metrics_cache["lag"]),
+                procrastinate_depth=depth_val,
+                sync_lag_count=lag_val,
             ),
             media_type="text/plain; version=0.0.4",
         )

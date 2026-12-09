@@ -91,6 +91,33 @@ class PosCashOpRequest(BaseModel):
     amount_minor: MinorMoney = Field(ge=0)
 
 
+async def _check_pos_shift_abac(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    shift_id: UUID,
+) -> None:
+    if auth.actor_id is None:
+        return
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        cur = await conn.execute(
+            """
+            SELECT rs.warehouse_id
+            FROM retail_shifts AS sh
+            JOIN retail_stores AS rs ON rs.tenant_id = sh.tenant_id AND rs.id = sh.retail_store_id
+            WHERE sh.tenant_id = %s AND sh.id = %s
+            """,
+            (auth.tenant_id, shift_id),
+        )
+        row = await cur.fetchone()
+        if row is not None:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=row[0],
+            )
+
+
 @pos10_router.post(
     "/entity/retailstore",
     response_model=RetailStoreRead,
@@ -101,6 +128,14 @@ async def pos_create_store(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> RetailStoreRead:
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=payload.warehouse_id,
+            )
     return await create_retail_store(pool, auth.tenant_id, payload)
 
 
@@ -114,6 +149,20 @@ async def pos_open_shift(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> RetailShiftRead:
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            cur = await conn.execute(
+                "SELECT warehouse_id FROM retail_stores WHERE tenant_id = %s AND id = %s",
+                (auth.tenant_id, payload.retail_store_id),
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                await check_employee_abac(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    employee_id=auth.actor_id,
+                    warehouse_id=row[0],
+                )
     return await open_retail_shift(
         pool,
         auth.tenant_id,
@@ -135,6 +184,7 @@ async def pos_close_shift(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> RetailShiftRead:
+    await _check_pos_shift_abac(pool, auth, shift_id)
     shift = await close_retail_shift(
         pool, auth.tenant_id, shift_id, closing_cash_minor=payload.closing_cash_minor
     )
@@ -353,6 +403,7 @@ async def pos_cash_in(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> FiscalReceiptRead:
+    await _check_pos_shift_abac(pool, auth, payload.retail_shift_id)
     await require_open_shift(pool, auth.tenant_id, payload.retail_shift_id)
     return await record_fiscal_receipt(
         pool,
@@ -374,6 +425,7 @@ async def pos_cash_out(
     pool: DbPoolDep,
     auth: AuthDep,
 ) -> FiscalReceiptRead:
+    await _check_pos_shift_abac(pool, auth, payload.retail_shift_id)
     await require_open_shift(pool, auth.tenant_id, payload.retail_shift_id)
     return await record_fiscal_receipt(
         pool,

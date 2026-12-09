@@ -82,27 +82,32 @@ async def mcp_rpc(
         required_scope = tool_scope_map.get(tool_name)
         if required_scope is not None and not has_scope(auth, required_scope):
             raise PermissionDeniedError(f"Missing required scope: {required_scope}")
-        if auth.actor_id is not None and tool_name == "get_stock_balances":
-            wh_arg = args.get("warehouse_id")
-            async with tenant_tx(pool, auth.tenant_id) as conn:
-                emp = await check_employee_abac(
-                    conn,
-                    tenant_id=auth.tenant_id,
-                    employee_id=auth.actor_id,
-                    warehouse_id=UUID(str(wh_arg)) if wh_arg is not None else None,
-                )
-            if wh_arg is None and emp.allowed_warehouse_ids:
-                args = {
-                    **args,
-                    "_allowed_warehouse_ids": [str(w) for w in emp.allowed_warehouse_ids],
-                }
+        allowed_wh_ids: list[UUID] | None = None
+        emp_dept_id: UUID | None = None
         try:
+            if auth.actor_id is not None and tool_name in tool_scope_map:
+                wh_arg = args.get("warehouse_id")
+                wh_uuid = UUID(str(wh_arg)) if wh_arg is not None else None
+                async with tenant_tx(pool, auth.tenant_id) as conn:
+                    emp = await check_employee_abac(
+                        conn,
+                        tenant_id=auth.tenant_id,
+                        employee_id=auth.actor_id,
+                        warehouse_id=wh_uuid,
+                    )
+                if emp.allowed_warehouse_ids:
+                    allowed_wh_ids = emp.allowed_warehouse_ids
+                emp_dept_id = emp.department_id
             if tool_name == "create_draft_document":
                 doc_type: DocType = args["doc_type"]
                 doc_create = DocumentCreate(
                     doc_type=doc_type,
                     doc_number=str(args["doc_number"]),
                     organization_id=UUID(str(args["organization_id"])),
+                    warehouse_id=UUID(str(args["warehouse_id"]))
+                    if args.get("warehouse_id") is not None
+                    else None,
+                    department_id=emp_dept_id,
                     applicable=False,
                     positions=[],
                 )
@@ -130,6 +135,8 @@ async def mcp_rpc(
                     can_view_cost=auth.can_view_cost,
                     tool_name=tool_name,
                     arguments=args,
+                    allowed_warehouse_ids=allowed_wh_ids,
+                    emp_department_id=emp_dept_id,
                 )
             return {
                 "jsonrpc": "2.0",

@@ -27,8 +27,8 @@ ALTER TABLE revoked_tokens FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_revoked_tokens ON revoked_tokens;
 CREATE POLICY tenant_isolation_revoked_tokens ON revoked_tokens
     FOR ALL TO bormosklad_app
-    USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
 
 CREATE TABLE IF NOT EXISTS active_remap_tokens (
     subject_key TEXT PRIMARY KEY,
@@ -45,8 +45,8 @@ ALTER TABLE active_remap_tokens FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_active_remap_tokens ON active_remap_tokens;
 CREATE POLICY tenant_isolation_active_remap_tokens ON active_remap_tokens
     FOR ALL TO bormosklad_app
-    USING (tenant_id = current_setting('app.tenant_id', true)::uuid)
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
 
 -- ============================================================================
 -- P1-02: Exact checkpoint cutoff cursor (cutoff_moment, cutoff_seq_id)

@@ -13,7 +13,7 @@ from bormosklad.api.app import create_app
 from bormosklad.api.auth import issue_scoped_token
 from bormosklad.core.db import create_db_pool
 from bormosklad.core.uuid7 import uuid7
-from bormosklad.modules.iam.rbac import EmployeeCreate, create_employee
+from bormosklad.modules.iam.rbac import EmployeeCreate, RoleCreate, create_employee, create_role
 from bormosklad.modules.iam.schemas import TenantCreate
 from bormosklad.modules.iam.service import create_tenant
 from tests.conftest import APP_DATABASE_URL
@@ -37,10 +37,21 @@ async def test_remap12_full_contract_flow(
         app.state.db_pool = pool
         tenant = await create_tenant(pool, TenantCreate(slug=slug, name="Remap Tenant"))
         tenant_id = tenant.id
+        admin_role = await create_role(
+            pool,
+            tenant_id,
+            RoleCreate(name="Admin", can_view_cost=True, permissions={"scopes": ["*"]}),
+        )
         await create_employee(
             pool,
             tenant_id,
-            EmployeeCreate(name="Admin", login="admin", can_view_cost=True, password="secret"),
+            EmployeeCreate(
+                name="Admin",
+                login="admin",
+                role_id=admin_role.id,
+                can_view_cost=True,
+                password="secret",
+            ),
         )
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -303,4 +314,5 @@ async def test_remap12_full_contract_flow(
         await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant_id,))
         await conn.execute("DELETE FROM warehouses WHERE tenant_id = %s", (tenant_id,))
         await conn.execute("DELETE FROM employees WHERE tenant_id = %s", (tenant_id,))
+        await conn.execute("DELETE FROM roles WHERE tenant_id = %s", (tenant_id,))
         await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant_id,))

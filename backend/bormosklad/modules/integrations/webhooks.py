@@ -6,7 +6,7 @@ import asyncio
 import ipaddress
 import socket
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 from uuid import UUID  # noqa: TC003
 
 import sqlalchemy as sa
@@ -41,6 +41,8 @@ webhooks_table = sa.Table(
 
 
 def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return (
         ip.is_loopback
         or ip.is_link_local
@@ -70,14 +72,25 @@ def _validate_webhook_url_static(url: str) -> tuple[str, str, int]:
     return cleaned, host, port
 
 
-async def validate_webhook_target_ip(url: str, *, resolve_dns: bool = False) -> str:
-    """Validate webhook URL and optionally resolve DNS to block SSRF / DNS rebinding."""
+async def resolve_webhook_target(url: str) -> tuple[str, str, str, int]:
+    """Resolve and pin webhook target IP to prevent TOCTOU DNS-rebinding SSRF.
+
+    Returns `(connect_url_with_ip, original_host, host_header, port)`.
+    """
     cleaned, host, port = _validate_webhook_url_static(url)
-    if not resolve_dns:
-        return cleaned
+    parsed = urlparse(cleaned)
+    default_port = 443 if parsed.scheme == "https" else 80
+    host_header = host if port == default_port else f"{host}:{port}"
+
+    pinned_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     try:
         ip = ipaddress.ip_address(host)
-    except ValueError:
+        if _is_disallowed_ip(ip):
+            raise ValueError("Webhook URL cannot target loopback, link-local, or private IPs")
+        pinned_ip = ip
+    except ValueError as exc:
+        if "cannot target" in str(exc):
+            raise
         infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
         for info in infos:
             addr_raw = str(info[4][0]).split("%", 1)[0]
@@ -86,9 +99,25 @@ async def validate_webhook_target_ip(url: str, *, resolve_dns: bool = False) -> 
                 raise ValueError(
                     f"Webhook hostname {host!r} resolves to disallowed IP {resolved_ip}"
                 ) from None
+            if pinned_ip is None:
+                pinned_ip = resolved_ip
+        if pinned_ip is None:
+            raise ValueError(f"Webhook hostname {host!r} did not resolve to any IP") from None
+
+    ip_lit = f"[{pinned_ip}]" if isinstance(pinned_ip, ipaddress.IPv6Address) else str(pinned_ip)
+    netloc = f"{ip_lit}:{port}"
+    connect_url = urlunparse(
+        (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+    )
+    return connect_url, host, host_header, port
+
+
+async def validate_webhook_target_ip(url: str, *, resolve_dns: bool = False) -> str:
+    """Validate webhook URL and optionally resolve DNS to block SSRF / DNS rebinding."""
+    cleaned, _, _ = _validate_webhook_url_static(url)
+    if not resolve_dns:
         return cleaned
-    if _is_disallowed_ip(ip):
-        raise ValueError("Webhook URL cannot target loopback, link-local, or private IPs")
+    await resolve_webhook_target(cleaned)
     return cleaned
 
 

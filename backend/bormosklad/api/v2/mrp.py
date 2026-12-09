@@ -6,12 +6,14 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from bormosklad.api.v2.deps import AuthDep, DbPoolDep, mask_v2_payload, require_scope
+from bormosklad.core.db import tenant_tx
 from bormosklad.core.money import MinorMoney
+from bormosklad.modules.iam.rbac import check_employee_abac
 from bormosklad.modules.mrp.service import (
     ProcessingPlanCreate,
     ProcessingPlanRead,
@@ -53,8 +55,11 @@ async def api_create_processing_plan(
     payload: ProcessingPlanCreate,
     pool: DbPoolDep,
     auth: AuthDep,
-) -> ProcessingPlanRead:
-    return await create_processing_plan(pool, auth.tenant_id, payload)
+) -> ProcessingPlanRead | JSONResponse:
+    plan = await create_processing_plan(pool, auth.tenant_id, payload)
+    return mask_v2_payload(
+        plan, can_view_cost=auth.can_view_cost, status_code=status.HTTP_201_CREATED
+    )
 
 
 @router.post(
@@ -89,8 +94,23 @@ async def api_create_production_task(
     payload: ProductionTaskCreateRequest,
     pool: DbPoolDep,
     auth: AuthDep,
-) -> ProductionTaskRead:
-    return await create_production_task(
+) -> ProductionTaskRead | JSONResponse:
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=payload.warehouse_id,
+            )
+            if payload.target_wh_id != payload.warehouse_id:
+                await check_employee_abac(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    employee_id=auth.actor_id,
+                    warehouse_id=payload.target_wh_id,
+                )
+    task = await create_production_task(
         pool,
         auth.tenant_id,
         plan_id=payload.plan_id,
@@ -98,6 +118,9 @@ async def api_create_production_task(
         target_wh_id=payload.target_wh_id,
         organization_id=payload.organization_id,
         volume=payload.volume,
+    )
+    return mask_v2_payload(
+        task, can_view_cost=auth.can_view_cost, status_code=status.HTTP_201_CREATED
     )
 
 
@@ -112,6 +135,31 @@ async def api_execute_production_task(
     auth: AuthDep,
     payload: ExecuteTaskRequest | None = None,
 ) -> ProductionTaskRead | JSONResponse:
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            cur = await conn.execute(
+                "SELECT warehouse_id, target_wh_id "
+                "FROM production_tasks WHERE tenant_id = %s AND id = %s",
+                (auth.tenant_id, task_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Production task not found"
+                )
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=row[0],
+            )
+            if row[1] != row[0]:
+                await check_employee_abac(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    employee_id=auth.actor_id,
+                    warehouse_id=row[1],
+                )
     mode = payload.mode if payload is not None else "weighted"
     task = await execute_production_task(pool, auth.tenant_id, task_id, mode=mode)
     return mask_v2_payload(task, can_view_cost=auth.can_view_cost)

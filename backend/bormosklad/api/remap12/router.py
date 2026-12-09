@@ -30,7 +30,7 @@ from bormosklad.api.remap12.filter_compiler import (
     escape_like,
 )
 from bormosklad.api.remap12.meta import build_meta_array
-from bormosklad.api.remap12.ratelimit import default_rate_limiter
+from bormosklad.api.remap12.ratelimit import TokenRateLimiter, default_rate_limiter
 from bormosklad.api.remap12.serializers import (
     RemapCounterpartyPayload,
     RemapDocumentPayload,
@@ -157,7 +157,7 @@ async def _resolve_basic_auth(
     async with pool.connection() as conn, conn.transaction():
         tenant = await iam_repo.get_tenant_by_slug(conn, slug)
     if tenant is None:
-        raise AuthenticationError(f"Unknown tenant login: {login}")
+        raise AuthenticationError("Invalid login or password")
 
     async with tenant_tx(pool, tenant.id) as conn:
         emp, can_view_cost, scopes = await authenticate_employee_by_login(
@@ -231,6 +231,9 @@ def _register_subrouters_early() -> None:
 _register_subrouters_early()
 
 
+_login_rate_limiter = TokenRateLimiter(limit=20, window_ms=60_000)
+
+
 @remap12_router.post("/security/token")
 async def remap_security_token(
     request: Request,
@@ -243,7 +246,16 @@ async def remap_security_token(
             "Basic Authorization required",
             code=1056,
         )
-    ctx = await _resolve_basic_auth(request, authorization.removeprefix("Basic ").strip())
+    client_ip = request.client.host if request.client else "unknown"
+    raw_basic = authorization.removeprefix("Basic ").strip()
+    try:
+        login_part = base64.b64decode(raw_basic).decode("utf-8").split(":", 1)[0]
+    except Exception:
+        login_part = "invalid"
+    rl_decision = _login_rate_limiter.check(f"login:{client_ip}:{login_part}")
+    if not rl_decision.allowed:
+        raise RateLimitExceededError(_login_rate_limiter.headers(rl_decision))
+    ctx = await _resolve_basic_auth(request, raw_basic)
     token = issue_scoped_token(
         tenant_id=ctx.tenant_id,
         actor_id=ctx.actor_id,
@@ -352,6 +364,13 @@ async def remap_list_entities(
 
             stock_by_item: dict[UUID, dict[str, Any]] = {}
             if fields == "stock" and page:
+                allowed_wh_stock: list[UUID] | None = None
+                if auth.actor_id is not None:
+                    emp_stock = await check_employee_abac(
+                        conn, tenant_id=auth.tenant_id, employee_id=auth.actor_id
+                    )
+                    if emp_stock.allowed_warehouse_ids:
+                        allowed_wh_stock = emp_stock.allowed_warehouse_ids
                 async with conn.cursor(row_factory=dict_row) as cur:
                     await cur.execute(
                         """
@@ -362,9 +381,15 @@ async def remap_list_entities(
                                SUM(available_qty) AS available_qty
                         FROM stock_balances
                         WHERE tenant_id = %s AND assortment_id = ANY(%s)
+                          AND (%s::uuid[] IS NULL OR warehouse_id = ANY(%s::uuid[]))
                         GROUP BY assortment_id
                         """,
-                        (auth.tenant_id, [r["id"] for r in page]),
+                        (
+                            auth.tenant_id,
+                            [r["id"] for r in page],
+                            allowed_wh_stock,
+                            allowed_wh_stock,
+                        ),
                     )
                     for sr in await cur.fetchall():
                         stock_by_item[sr["assortment_id"]] = sr
@@ -470,14 +495,22 @@ async def remap_list_entities(
                         == sa.any_(sa.literal(allowed_wh, sa.ARRAY(sa.Uuid))),
                     )
                 )
-            if emp_dept_id is not None:
-                stmt = stmt.where(
-                    sa.or_(
-                        documents_table.c.shared.is_(True),
-                        documents_table.c.department_id.is_(None),
-                        documents_table.c.department_id == emp_dept_id,
+            if auth.actor_id is not None:
+                if emp_dept_id is not None:
+                    stmt = stmt.where(
+                        sa.or_(
+                            documents_table.c.shared.is_(True),
+                            documents_table.c.department_id.is_(None),
+                            documents_table.c.department_id == emp_dept_id,
+                        )
                     )
-                )
+                else:
+                    stmt = stmt.where(
+                        sa.or_(
+                            documents_table.c.shared.is_(True),
+                            documents_table.c.department_id.is_(None),
+                        )
+                    )
             if not has_is_deleted_filter:
                 stmt = stmt.where(documents_table.c.deleted_at.is_(None))
             if search:
@@ -525,6 +558,13 @@ async def remap_list_entities(
                 headers=rl_headers,
             )
 
+        expand_allowed_wh: list[UUID] | None = None
+        if auth.actor_id is not None:
+            emp_exp = await check_employee_abac(
+                conn, tenant_id=auth.tenant_id, employee_id=auth.actor_id
+            )
+            if emp_exp.allowed_warehouse_ids:
+                expand_allowed_wh = emp_exp.allowed_warehouse_ids
         rows_out = await batch_expand_entities(
             conn,
             tenant_id=auth.tenant_id,
@@ -533,6 +573,8 @@ async def remap_list_entities(
             expand_param=expand,
             limit=limit,
             can_view_cost=auth.can_view_cost,
+            scopes=auth.scopes,
+            allowed_warehouse_ids=expand_allowed_wh,
         )
 
     rows_out = mask_cost_fields(rows_out, can_view_cost=auth.can_view_cost)
@@ -691,6 +733,13 @@ async def remap_get_entity(
             )
 
         if expand:
+            expand_allowed_wh_one: list[UUID] | None = None
+            if auth.actor_id is not None:
+                emp_exp_one = await check_employee_abac(
+                    conn, tenant_id=auth.tenant_id, employee_id=auth.actor_id
+                )
+                if emp_exp_one.allowed_warehouse_ids:
+                    expand_allowed_wh_one = emp_exp_one.allowed_warehouse_ids
             expanded = await batch_expand_entities(
                 conn,
                 tenant_id=auth.tenant_id,
@@ -699,6 +748,8 @@ async def remap_get_entity(
                 expand_param=expand,
                 limit=100,
                 can_view_cost=auth.can_view_cost,
+                scopes=auth.scopes,
+                allowed_warehouse_ids=expand_allowed_wh_one,
             )
             row_out = expanded[0]
 
@@ -810,6 +861,8 @@ async def _create_single_remap_entity_in_tx(
 ) -> dict[str, Any]:
     if entity_type in ("product", "variant", "bundle", "service"):
         p = RemapProductPayload.model_validate(item)
+        if not can_view_cost and "buyPrice" in p.model_fields_set:
+            raise PermissionDeniedError("Cannot set buyPrice without can_view_cost")
         created = await create_assortment_in_tx(
             conn,
             tenant_id,
@@ -1088,6 +1141,8 @@ async def remap_update_entity(
         if "archived" in p.model_fields_set:
             upd_kwargs["archived"] = p.archived
         if "buyPrice" in p.model_fields_set:
+            if not auth.can_view_cost:
+                raise PermissionDeniedError("Cannot modify buyPrice without can_view_cost")
             upd_kwargs["buy_price_minor"] = (
                 kopeks_to_minor(p.buyPrice.value) if p.buyPrice else kopeks_to_minor(0)
             )
@@ -1295,6 +1350,28 @@ async def remap_update_entity(
                         tenant_id=auth.tenant_id,
                         employee_id=auth.actor_id,
                         warehouse_id=new_wh,
+                        entity_department_id=existing_doc.department_id,
+                        shared=existing_doc.shared,
+                    )
+                if (
+                    existing_doc.target_wh_id is not None
+                    and existing_doc.target_wh_id != existing_doc.warehouse_id
+                ):
+                    await check_employee_abac(
+                        conn,
+                        tenant_id=auth.tenant_id,
+                        employee_id=auth.actor_id,
+                        warehouse_id=existing_doc.target_wh_id,
+                        entity_department_id=existing_doc.department_id,
+                        shared=existing_doc.shared,
+                    )
+                new_target_wh = doc_kwargs.get("target_wh_id")
+                if new_target_wh is not None and new_target_wh != existing_doc.target_wh_id:
+                    await check_employee_abac(
+                        conn,
+                        tenant_id=auth.tenant_id,
+                        employee_id=auth.actor_id,
+                        warehouse_id=new_target_wh,
                         entity_department_id=existing_doc.department_id,
                         shared=existing_doc.shared,
                     )

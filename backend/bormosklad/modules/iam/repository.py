@@ -20,28 +20,46 @@ if TYPE_CHECKING:
 
 
 async def insert_tenant(conn: AsyncConnection, payload: TenantCreate) -> TenantRead:
-    """Insert a new tenant row."""
+    """Insert a new tenant row via SECURITY DEFINER onboarding helper."""
     tenant_id = uuid7()
     now = datetime.now(UTC)
-    stmt = (
-        sa.insert(tenants_table)
-        .values(
-            id=tenant_id,
-            slug=payload.slug,
-            name=payload.name,
-            timezone=payload.timezone,
-            base_currency=payload.base_currency,
-            costing_method=payload.costing_method,
-            stock_policy=payload.stock_policy,
-            trash_enabled=payload.trash_enabled,
-            closed_periods=Jsonb({}),
-            created_at=now,
+    cur = await conn.execute(
+        """
+        SELECT id, slug, name, timezone, base_currency,
+               costing_method, stock_policy, trash_enabled,
+               closed_periods, created_at
+        FROM fn_create_tenant(
+            %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s
         )
-        .returning(*tenants_table.c)
+        """,
+        (
+            tenant_id,
+            payload.slug,
+            payload.name,
+            payload.timezone,
+            payload.base_currency,
+            payload.costing_method,
+            payload.stock_policy,
+            payload.trash_enabled,
+            Jsonb({}),
+            now,
+        ),
     )
-    row = await fetch_one_sa(conn, stmt)
+    row = await cur.fetchone()
     assert row is not None
-    return TenantRead.model_validate(row)
+    cols = (
+        "id",
+        "slug",
+        "name",
+        "timezone",
+        "base_currency",
+        "costing_method",
+        "stock_policy",
+        "trash_enabled",
+        "closed_periods",
+        "created_at",
+    )
+    return TenantRead.model_validate(dict(zip(cols, row, strict=True)))
 
 
 async def get_tenant_by_id(conn: AsyncConnection, tenant_id: UUID) -> TenantRead | None:

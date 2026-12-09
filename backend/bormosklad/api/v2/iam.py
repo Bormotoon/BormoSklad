@@ -116,12 +116,18 @@ async def create_token(
             raise PermissionDeniedError("Cannot escalate can_view_cost")
         if "*" not in caller_auth.scopes and not set(eff_scopes).issubset(set(caller_auth.scopes)):
             raise PermissionDeniedError("Cannot escalate scopes")
+        if caller_auth.actor_id is not None:
+            if payload.actor_id is not None and payload.actor_id != caller_auth.actor_id:
+                raise PermissionDeniedError("Cannot impersonate another actor")
+            eff_actor_id = caller_auth.actor_id
+        else:
+            eff_actor_id = payload.actor_id
         tenant = await get_tenant(pool, payload.tenant_id)
         if tenant is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
         token = issue_scoped_token(
             tenant_id=payload.tenant_id,
-            actor_id=payload.actor_id,
+            actor_id=eff_actor_id,
             can_view_cost=eff_cvc,
             scopes=tuple(eff_scopes),
             ttl_seconds=payload.ttl_seconds,

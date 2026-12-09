@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -10,7 +12,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
-from bormosklad.api.auth import issue_scoped_token
+from bormosklad.api.auth import issue_scoped_token, revoke_token, verify_scoped_token
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import PermissionDeniedError
 from bormosklad.core.uuid7 import uuid7
@@ -54,7 +56,7 @@ async def vendor_install_or_activate(
         tenant_id=tid,
         can_view_cost=False,
         scopes=("catalog:read", "docs:read", "docs:write", "inventory:read"),
-        token_id=f"vendor:{app_uid}:{tid}",
+        token_id=f"vendor:{app_uid}:{tid}:{uuid7()}",
     )
     async with tenant_tx(pool, tid) as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
@@ -65,6 +67,7 @@ async def vendor_install_or_activate(
             ON CONFLICT (tenant_id, app_uid) DO UPDATE
             SET status = 'ACTIVE',
                 name = EXCLUDED.name,
+                access_token = EXCLUDED.access_token,
                 widgets_json = EXCLUDED.widgets_json,
                 buttons_json = EXCLUDED.buttons_json
             RETURNING *
@@ -119,10 +122,20 @@ async def vendor_deactivate_app(
     if sub != app_uid or (account_id is not None and account_id != tid):
         raise PermissionDeniedError("JWT subject mismatch")
     async with tenant_tx(pool, tid) as conn:
-        await conn.execute(
-            "UPDATE vendor_apps SET status = 'SUSPENDED' WHERE tenant_id = %s AND app_uid = %s",
+        cur = await conn.execute(
+            """
+            UPDATE vendor_apps
+            SET status = 'SUSPENDED'
+            WHERE tenant_id = %s AND app_uid = %s
+            RETURNING access_token
+            """,
             (tid, app_uid),
         )
+        row = await cur.fetchone()
+    if row is not None and row[0]:
+        with suppress(Exception):
+            ctx = verify_scoped_token(str(row[0]))
+            await revoke_token(pool, tid, ctx.token_id, datetime.fromtimestamp(ctx.exp, tz=UTC))
     return {"status": "SUSPENDED"}
 
 

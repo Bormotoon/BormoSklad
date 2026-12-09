@@ -26,7 +26,7 @@ from bormosklad.modules.catalog.service import (
     create_warehouse,
 )
 from bormosklad.modules.docs.schemas import DocumentCreate, DocumentLineCreate
-from bormosklad.modules.iam.rbac import EmployeeCreate, create_employee
+from bormosklad.modules.iam.rbac import EmployeeCreate, RoleCreate, create_employee, create_role
 from bormosklad.modules.iam.schemas import TenantCreate
 from bormosklad.modules.iam.service import create_tenant
 from bormosklad.services.posting import create_document
@@ -83,12 +83,18 @@ async def test_p0_security_end_to_end(
                 ),
             )
 
+            cashier_role = await create_role(
+                pool,
+                tenant_id,
+                RoleCreate(name="Cashier", can_view_cost=False, permissions={"scopes": ["*"]}),
+            )
             emp = await create_employee(
                 pool,
                 tenant_id,
                 EmployeeCreate(
                     name="Restricted Cashier",
                     login="cashier",
+                    role_id=cashier_role.id,
                     allowed_warehouse_ids=[wh1.id],
                     can_view_cost=False,
                     password="correct-password",
@@ -215,6 +221,7 @@ async def test_p0_security_end_to_end(
                 await conn.execute("DELETE FROM warehouses WHERE tenant_id = %s", (tenant_id,))
                 await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant_id,))
                 await conn.execute("DELETE FROM employees WHERE tenant_id = %s", (tenant_id,))
+                await conn.execute("DELETE FROM roles WHERE tenant_id = %s", (tenant_id,))
                 await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant_id,))
 
 

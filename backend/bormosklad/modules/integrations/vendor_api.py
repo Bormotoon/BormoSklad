@@ -99,8 +99,12 @@ async def verify_vendor_jwt_with_jti(
     except (ValueError, TypeError) as exc:
         raise PermissionDeniedError("Invalid Vendor JWT payload") from exc
 
-    if exp_ts < int(datetime.now(UTC).timestamp()):
+    now_dt = datetime.now(UTC)
+    now_ts = int(now_dt.timestamp())
+    if exp_ts < now_ts:
         raise PermissionDeniedError("Vendor JWT expired")
+    if exp_ts - now_ts > 3600:
+        raise PermissionDeniedError("Vendor JWT lifetime exceeds 1 hour")
 
     try:
         jti_raw = payload["jti"]
@@ -114,6 +118,7 @@ async def verify_vendor_jwt_with_jti(
     except (ValueError, KeyError, TypeError) as exc:
         raise PermissionDeniedError("Invalid Vendor JWT claims") from exc
 
+    nonce_expires_at = max(now_dt + timedelta(minutes=10), datetime.fromtimestamp(exp_ts, tz=UTC))
     async with pool.connection() as conn, conn.transaction():
         await conn.execute("DELETE FROM vendor_jti_nonces WHERE expires_at <= NOW()")
         cur = await conn.execute(
@@ -123,7 +128,7 @@ async def verify_vendor_jwt_with_jti(
             ON CONFLICT (jti) DO NOTHING
             RETURNING jti
             """,
-            (jti, datetime.now(UTC) + timedelta(minutes=10)),
+            (jti, nonce_expires_at),
         )
         if await cur.fetchone() is None:
             raise PermissionDeniedError("Vendor JWT JTI replay detected")

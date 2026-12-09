@@ -3,8 +3,16 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_INSECURE_DEFAULTS = frozenset(
+    {
+        "dev-admin-api-key-change-me",
+        "dev-insecure-change-me-in-production",
+        "dev-vendor-jwt-secret-change-me",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -43,6 +51,8 @@ class Settings(BaseSettings):
         default="dev-vendor-jwt-secret-change-me",
         alias="VENDOR_JWT_SECRET",
     )
+    credentials_key: str = Field(default="", alias="BORMOSKLAD_CREDENTIALS_KEY")
+    metrics_token: str = Field(default="", alias="BORMOSKLAD_METRICS_TOKEN")
 
     # Chestny ZNAK (GIS MT True API & Local Module)
     gis_mt_base_url: str = Field(
@@ -58,6 +68,21 @@ class Settings(BaseSettings):
         default=False,
         alias="MARKING_ALLOW_OFFLINE_STRUCTURAL_FALLBACK",
     )
+
+    @model_validator(mode="after")
+    def _validate_production_secrets(self) -> Settings:
+        if self.env not in ("development", "test"):
+            for name, val in (
+                ("BORMOSKLAD_SECRET_KEY", self.secret_key),
+                ("BORMOSKLAD_ADMIN_API_KEY", self.admin_api_key),
+                ("VENDOR_JWT_SECRET", self.vendor_jwt_secret),
+            ):
+                if val in _INSECURE_DEFAULTS or val.startswith("dev-") or len(val) < 32:
+                    raise ValueError(
+                        f"{name} must be a strong non-default secret (>= 32 chars) "
+                        f"when BORMOSKLAD_ENV={self.env!r}"
+                    )
+        return self
 
 
 _ENV_PREFIXES = (

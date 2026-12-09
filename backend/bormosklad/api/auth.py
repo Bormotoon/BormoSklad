@@ -77,18 +77,22 @@ def verify_scoped_token(token: str) -> AuthContext:
     padded = b64 + "=" * (-len(b64) % 4)
     try:
         data: dict[str, Any] = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        exp = int(data.get("exp", 0))
+        tenant_id = UUID(str(data["tid"]))
+        actor_id = UUID(str(data["aid"])) if data.get("aid") else None
     except Exception as exc:
         raise AuthenticationError("Malformed bearer token payload") from exc
 
-    exp = int(data.get("exp", 0))
     if exp < int(datetime.now(UTC).timestamp()):
         raise AuthenticationError("Bearer token expired")
 
+    raw_scp = data.get("scp")
+    scopes = tuple(str(s) for s in raw_scp) if isinstance(raw_scp, list) else ()
     return AuthContext(
-        tenant_id=UUID(str(data["tid"])),
-        actor_id=UUID(str(data["aid"])) if data.get("aid") else None,
-        can_view_cost=bool(data.get("cvc", True)),
-        scopes=tuple(str(s) for s in data.get("scp", ["*"])),
+        tenant_id=tenant_id,
+        actor_id=actor_id,
+        can_view_cost=bool(data.get("cvc", False)),
+        scopes=scopes,
         token_id=str(data.get("jti", "unknown")),
         exp=exp,
     )

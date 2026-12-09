@@ -138,6 +138,8 @@ async def remap_list_audit(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> JSONResponse:
+    if not has_scope(auth, "iam:read"):
+        raise PermissionDeniedError("Missing required scope: iam:read")
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     events = await list_audit_events(pool, auth.tenant_id)
@@ -153,6 +155,13 @@ async def remap_get_async_task(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> Response:
+    if not (
+        has_scope(auth, "reporting:read")
+        or has_scope(auth, "docs:read")
+        or has_scope(auth, "catalog:read")
+        or has_scope(auth, "iam:read")
+    ):
+        raise PermissionDeniedError("Missing required read scope for async task")
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     task = await get_async_task(pool, auth.tenant_id, task_id)
@@ -184,6 +193,12 @@ async def remap_context_company_settings(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> JSONResponse:
+    if not (
+        has_scope(auth, "iam:read")
+        or has_scope(auth, "catalog:read")
+        or has_scope(auth, "docs:read")
+    ):
+        raise PermissionDeniedError("Missing required scope for companysettings")
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     async with pool.connection() as conn, conn.transaction():
@@ -210,6 +225,8 @@ async def remap_list_webhooks(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> JSONResponse:
+    if not has_scope(auth, "integrations:read"):
+        raise PermissionDeniedError("Missing required scope: integrations:read")
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     hooks = await list_webhooks(pool, auth.tenant_id)
@@ -226,6 +243,8 @@ async def remap_create_webhook(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> JSONResponse:
+    if not has_scope(auth, "integrations:write"):
+        raise PermissionDeniedError("Missing required scope: integrations:write")
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     hook = await create_webhook(pool, auth.tenant_id, payload)

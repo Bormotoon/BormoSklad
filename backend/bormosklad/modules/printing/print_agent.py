@@ -44,6 +44,12 @@ def generate_thermal_label(
     )
 
 
+def _is_disallowed_printer_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified
+
+
 def validate_printer_target(
     host: str,
     port: int,
@@ -62,7 +68,7 @@ def validate_printer_target(
         if cleaned.lower() in {"localhost", "localhost.localdomain"}:
             raise BormoSkladError("Loopback printer host is disallowed", code=4021) from None
         return
-    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+    if _is_disallowed_printer_ip(ip):
         raise BormoSkladError(f"Disallowed printer IP address: {cleaned}", code=4021)
 
 
@@ -76,26 +82,29 @@ async def send_raw_to_printer(
     """Send raw ZPL/TSPL bytes to a network thermal printer (TCP port 9100)."""
     validate_printer_target(host, port)
     cleaned = host.strip()
+    connect_host: str | None = None
     try:
-        ipaddress.ip_address(cleaned)
+        ip = ipaddress.ip_address(cleaned)
+        if _is_disallowed_printer_ip(ip):
+            raise BormoSkladError(f"Disallowed printer IP address: {cleaned}", code=4021)
+        connect_host = str(ip)
     except ValueError:
         infos = await asyncio.to_thread(socket.getaddrinfo, cleaned, port, type=socket.SOCK_STREAM)
         for info in infos:
             addr_raw = str(info[4][0]).split("%", 1)[0]
             resolved_ip = ipaddress.ip_address(addr_raw)
-            if (
-                resolved_ip.is_loopback
-                or resolved_ip.is_link_local
-                or resolved_ip.is_multicast
-                or resolved_ip.is_unspecified
-            ):
+            if _is_disallowed_printer_ip(resolved_ip):
                 raise BormoSkladError(
                     f"Printer host {cleaned!r} resolves to disallowed IP {resolved_ip}",
                     code=4021,
                 ) from None
+            if connect_host is None:
+                connect_host = str(resolved_ip)
+    if connect_host is None:
+        raise BormoSkladError(f"Printer host {cleaned!r} did not resolve", code=4021)
     data = payload.encode("utf-8")
     _, writer = await asyncio.wait_for(
-        asyncio.open_connection(host, port),
+        asyncio.open_connection(connect_host, port),
         timeout=timeout_sec,
     )
     try:

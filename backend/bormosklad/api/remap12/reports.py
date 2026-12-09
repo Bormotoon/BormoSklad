@@ -197,6 +197,7 @@ async def report_profit(
     _require_reporting_scope(auth)
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
+    await _get_allowed_warehouses(pool, auth)
     from bormosklad.api.remap12.router import get_tenant_tz
 
     tz_name = await get_tenant_tz(pool, auth.tenant_id)
@@ -247,6 +248,7 @@ async def report_counterparty_settlements(
     _require_reporting_scope(auth)
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
+    await _get_allowed_warehouses(pool, auth)
     rows = await get_counterparty_settlements_report(pool, auth.tenant_id)
     return remap_json_response(
         {
