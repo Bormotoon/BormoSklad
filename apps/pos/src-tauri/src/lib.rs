@@ -570,9 +570,91 @@ impl SqliteWalStore {
 pub mod tauri_app {
     use super::*;
 
+    pub struct PosState(pub std::sync::Mutex<SqliteWalStore>);
+
+    #[tauri::command]
+    pub fn pos_upsert_catalog(
+        state: tauri::State<'_, PosState>,
+        item: LocalCatalogItem,
+    ) -> Result<(), String> {
+        let store = state.0.lock().map_err(|e| e.to_string())?;
+        store.upsert_catalog(&[item]).map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
+    pub fn pos_scan_barcode(
+        state: tauri::State<'_, PosState>,
+        barcode: String,
+    ) -> Result<Option<LocalCatalogItem>, String> {
+        let store = state.0.lock().map_err(|e| e.to_string())?;
+        store.find_by_barcode(&barcode).map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
+    pub fn pos_enqueue_receipt(
+        state: tauri::State<'_, PosState>,
+        receipt: OfflineReceipt,
+        receipt_type: String,
+        payload_json: String,
+    ) -> Result<bool, String> {
+        let store = state.0.lock().map_err(|e| e.to_string())?;
+        store
+            .enqueue_receipt(&receipt, &receipt_type, &payload_json)
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
+    pub fn pos_pending_count(state: tauri::State<'_, PosState>) -> Result<usize, String> {
+        let store = state.0.lock().map_err(|e| e.to_string())?;
+        store.pending_count().map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
+    pub fn pos_claim_pending(
+        state: tauri::State<'_, PosState>,
+    ) -> Result<Vec<ClaimedOfflineReceipt>, String> {
+        let mut store = state.0.lock().map_err(|e| e.to_string())?;
+        store.claim_pending().map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
+    pub fn pos_ack_synced(
+        state: tauri::State<'_, PosState>,
+        sync_ids: Vec<String>,
+    ) -> Result<(), String> {
+        let mut store = state.0.lock().map_err(|e| e.to_string())?;
+        store.ack_synced(&sync_ids).map_err(|e| e.to_string())
+    }
+
+    #[tauri::command]
+    pub fn pos_nack_failed(
+        state: tauri::State<'_, PosState>,
+        sync_ids: Vec<String>,
+    ) -> Result<(), String> {
+        let mut store = state.0.lock().map_err(|e| e.to_string())?;
+        store.nack_failed(&sync_ids).map_err(|e| e.to_string())
+    }
+
     #[tauri::command]
     pub fn pos_encode_receipt(store_name: String, doc_number: String, total_minor: i64) -> Vec<u8> {
         build_escpos_receipt(&store_name, &doc_number, total_minor)
+    }
+
+    #[tauri::command]
+    pub fn pos_encode_receipt_detailed(
+        store_name: String,
+        doc_number: String,
+        total_minor: i64,
+        lines: Vec<ReceiptPrintLine>,
+        qr_payload: Option<String>,
+    ) -> Vec<u8> {
+        build_escpos_receipt_detailed(
+            &store_name,
+            &doc_number,
+            total_minor,
+            &lines,
+            qr_payload.as_deref(),
+        )
     }
 
     #[tauri::command]
@@ -592,9 +674,20 @@ pub mod tauri_app {
     }
 
     pub fn run() {
+        let store = SqliteWalStore::open(Path::new("bormosklad_pos.sqlite"))
+            .expect("open BormoSklad POS SQLite WAL store");
         tauri::Builder::default()
+            .manage(PosState(std::sync::Mutex::new(store)))
             .invoke_handler(tauri::generate_handler![
+                pos_upsert_catalog,
+                pos_scan_barcode,
+                pos_enqueue_receipt,
+                pos_pending_count,
+                pos_claim_pending,
+                pos_ack_synced,
+                pos_nack_failed,
                 pos_encode_receipt,
+                pos_encode_receipt_detailed,
                 pos_validate_marking
             ])
             .run(tauri::generate_context!())
