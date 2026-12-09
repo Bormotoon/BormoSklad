@@ -54,4 +54,4 @@ logs/
 
 # TODO files
 TODO.md
-docs/todos
+docs/todos*.tsbuildinfo

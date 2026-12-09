@@ -8,6 +8,9 @@
     "devUrl": "http://localhost:5174"
   },
   "app": {
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' https://markirovka.crpt.ru http://localhost:8000; style-src 'self' 'unsafe-inline'"
+    },
     "windows": [
       {
         "title": "BormoSklad POS",

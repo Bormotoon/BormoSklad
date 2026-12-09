@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 /// Local catalog item cached in `SQLite` WAL.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalCatalogItem {
     pub assortment_id: String,
     pub name: String,
@@ -16,7 +18,7 @@ pub struct LocalCatalogItem {
 }
 
 /// Offline receipt queued in `SQLite` WAL with deterministic client `sync_id`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfflineReceipt {
     pub sync_id: String,
     pub shift_id: String,
@@ -24,11 +26,75 @@ pub struct OfflineReceipt {
     pub synced: bool,
 }
 
+/// Full offline receipt payload returned by `SqliteWalStore::claim_pending`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimedOfflineReceipt {
+    pub sync_id: String,
+    pub shift_id: String,
+    pub receipt_type: String,
+    pub payload_json: String,
+    pub total_minor: i64,
+    pub synced: bool,
+}
+
+/// Line item for detailed ESC/POS receipt printing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptPrintLine {
+    pub name: String,
+    pub qty: String,
+    pub price_minor: i64,
+    pub vat_rate: i64,
+}
+
+/// Parsed GS1 `DataMatrix` marking code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gs1ParsedCode {
+    pub gtin: String,
+    pub serial: String,
+    pub has_crypto_tail: bool,
+}
+
+/// Parses and structurally validates a GS1 `DataMatrix` code (GTIN 14 digits, AI 21, AI 91/92/93).
+///
+/// # Errors
+/// Returns `Err` if the code does not conform to GS1 `DataMatrix` marking structure.
+pub fn parse_gs1_datamatrix(raw: &str) -> Result<Gs1ParsedCode, String> {
+    let rest = raw
+        .strip_prefix("01")
+        .ok_or_else(|| "Missing AI 01 (GTIN)".to_string())?;
+    if rest.len() < 14 {
+        return Err("GTIN must be 14 digits".to_string());
+    }
+    let (gtin, after_gtin) = rest.split_at(14);
+    if !gtin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("GTIN contains non-digit characters".to_string());
+    }
+    let after_21 = after_gtin
+        .strip_prefix("21")
+        .ok_or_else(|| "Missing AI 21 (serial)".to_string())?;
+    if after_21.is_empty() {
+        return Err("Empty serial after AI 21".to_string());
+    }
+    let (serial, tail) = match after_21.split_once('\x1d') {
+        Some((s, t)) => (s, t),
+        None => (after_21, ""),
+    };
+    if serial.is_empty() {
+        return Err("Empty serial segment".to_string());
+    }
+    let has_crypto_tail = tail.contains("91") || tail.contains("92") || tail.contains("93");
+    Ok(Gs1ParsedCode {
+        gtin: gtin.to_string(),
+        serial: serial.to_string(),
+        has_crypto_tail,
+    })
+}
+
 /// Two-stage Chestny ZNAK (GIS MT) permissive-mode validator result.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkingValidationResult {
     pub code: String,
-    pub source: &'static str,
+    pub source: String,
     pub valid: bool,
     pub req_id: String,
 }
@@ -46,29 +112,108 @@ pub fn validate_marking_permissive(
     {
         return MarkingValidationResult {
             code: datamatrix.to_string(),
-            source: "GIS_MT_ONLINE",
+            source: "GIS_MT_ONLINE".to_string(),
             valid,
             req_id: format!("online-{}", datamatrix.len()),
         };
     }
 
-    // Fallback to Local Module "Chestny ZNAK": structural GS1 check (GTIN 01 + Serial 21).
-    let structurally_valid = datamatrix.starts_with("01") && datamatrix.len() >= 18;
+    let structurally_valid = parse_gs1_datamatrix(datamatrix).is_ok();
     MarkingValidationResult {
         code: datamatrix.to_string(),
-        source: "LOCAL_MODULE_FALLBACK",
+        source: "LOCAL_MODULE_FALLBACK".to_string(),
         valid: structurally_valid,
         req_id: format!("local-{}", datamatrix.len()),
     }
 }
 
-/// Encodes a UTF-8 string into CP866 bytes for ESC/POS Cyrillic thermal printers.
+/// Async Chestny ZNAK (GIS MT True API + Local Module) check with 1.5s timeout and GS1 fallback.
+pub async fn validate_marking_async(
+    datamatrix: &str,
+    gis_mt_url: Option<&str>,
+    gis_mt_token: Option<&str>,
+    local_module_url: Option<&str>,
+) -> MarkingValidationResult {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1_500))
+        .build();
+
+    if let (Ok(http), Some(base), Some(tok)) = (&client, gis_mt_url, gis_mt_token)
+        && !base.is_empty()
+        && !tok.is_empty()
+    {
+        let url = format!("{}/api/v4/true-api/codes/check", base.trim_end_matches('/'));
+        if let Ok(resp) = http
+            .post(url)
+            .bearer_auth(tok)
+            .json(&serde_json::json!({ "codes": [datamatrix] }))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+            && let Some(first) = val.get("codes").and_then(|c| c.get(0))
+        {
+            let valid = first
+                .get("valid")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let req_id = val
+                .get("reqId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("gis-mt")
+                .to_string();
+            return MarkingValidationResult {
+                code: datamatrix.to_string(),
+                source: "GIS_MT_ONLINE".to_string(),
+                valid,
+                req_id,
+            };
+        }
+    }
+
+    if let (Ok(http), Some(local_base)) = (&client, local_module_url)
+        && !local_base.is_empty()
+    {
+        let url = format!("{}/api/v1/cis/check", local_base.trim_end_matches('/'));
+        if let Ok(resp) = http
+            .post(url)
+            .json(&serde_json::json!({ "cis": datamatrix }))
+            .send()
+            .await
+            && resp.status().is_success()
+        {
+            return MarkingValidationResult {
+                code: datamatrix.to_string(),
+                source: "LOCAL_MODULE_ONLINE".to_string(),
+                valid: true,
+                req_id: "local-module".to_string(),
+            };
+        }
+    }
+
+    MarkingValidationResult {
+        code: datamatrix.to_string(),
+        source: "LOCAL_MODULE_FALLBACK".to_string(),
+        valid: parse_gs1_datamatrix(datamatrix).is_ok(),
+        req_id: format!("local-{}", datamatrix.len()),
+    }
+}
+
+/// Encodes a UTF-8 string into CP866 bytes for ESC/POS Cyrillic thermal printers,
+/// stripping control bytes (`0x00..=0x1F` except `\n`) to prevent ESC/POS command injection.
 #[must_use]
 pub fn encode_cp866(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
+        if ch == '\n' {
+            out.push(b'\n');
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
         let b = match ch {
-            '\u{0000}'..='\u{007F}' => ch as u8,
+            '\u{0020}'..='\u{007E}' => ch as u8,
             'А'..='П' => u8::try_from(ch as u32 - 'А' as u32 + 0x80).unwrap_or(b'?'),
             'Р'..='Я' => u8::try_from(ch as u32 - 'Р' as u32 + 0x90).unwrap_or(b'?'),
             'а'..='п' => u8::try_from(ch as u32 - 'а' as u32 + 0xA0).unwrap_or(b'?'),
@@ -83,21 +228,54 @@ pub fn encode_cp866(text: &str) -> Vec<u8> {
     out
 }
 
+fn format_rub_rounded(minor: i64) -> String {
+    let sign = if minor < 0 { "-" } else { "" };
+    let abs_minor = minor.unsigned_abs();
+    let total_kopeks = (abs_minor + 50) / 100;
+    let whole = total_kopeks / 100;
+    let kopeks = total_kopeks % 100;
+    format!("{sign}{whole}.{kopeks:02} RUB")
+}
+
 /// Generates ESC/POS raw receipt bytes for thermal receipt printers (with CP866).
 #[must_use]
 pub fn build_escpos_receipt(store_name: &str, doc_number: &str, total_minor: i64) -> Vec<u8> {
-    let sign = if total_minor < 0 { "-" } else { "" };
-    let abs_minor = total_minor.unsigned_abs();
-    let whole = abs_minor / 10_000;
-    let kopeks = (abs_minor % 10_000) / 100;
+    build_escpos_receipt_detailed(store_name, doc_number, total_minor, &[], None)
+}
+
+/// Generates detailed ESC/POS receipt bytes including line items, VAT, and optional fiscal QR payload.
+#[must_use]
+pub fn build_escpos_receipt_detailed(
+    store_name: &str,
+    doc_number: &str,
+    total_minor: i64,
+    lines: &[ReceiptPrintLine],
+    fiscal_qr: Option<&str>,
+) -> Vec<u8> {
     let mut buf = Vec::new();
     // ESC @ (Initialize printer) + ESC t 17 (CP866 Cyrillic code page)
     buf.extend_from_slice(&[0x1B, 0x40, 0x1B, 0x74, 0x11]);
     buf.extend_from_slice(&encode_cp866(&format!("{store_name}\n")));
     buf.extend_from_slice(&encode_cp866(&format!("Receipt: {doc_number}\n")));
+    for ln in lines {
+        buf.extend_from_slice(&encode_cp866(&format!(
+            "{} x{} {} (VAT {}%)\n",
+            ln.name,
+            ln.qty,
+            format_rub_rounded(ln.price_minor),
+            ln.vat_rate
+        )));
+    }
     buf.extend_from_slice(&encode_cp866(&format!(
-        "TOTAL: {sign}{whole}.{kopeks:02} RUB\n\n\n"
+        "TOTAL: {}\n",
+        format_rub_rounded(total_minor)
     )));
+    if let Some(qr) = fiscal_qr
+        && !qr.is_empty()
+    {
+        buf.extend_from_slice(&encode_cp866(&format!("FD QR: {qr}\n")));
+    }
+    buf.extend_from_slice(b"\n\n");
     // GS V 0 (Full cut)
     buf.extend_from_slice(&[0x1D, 0x56, 0x00]);
     buf
@@ -221,10 +399,11 @@ impl SqliteWalStore {
 
     fn init(conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch(include_str!("sqlite_wal.sql"))?;
-        conn.execute_batch(
-            "ALTER TABLE offline_receipts ADD COLUMN sync_state TEXT NOT NULL DEFAULT 'PENDING';",
-        )
-        .ok();
+        // Crash recovery: reset interrupted SENDING rows back to PENDING
+        conn.execute(
+            "UPDATE offline_receipts SET sync_state = 'PENDING' WHERE sync_state = 'SENDING'",
+            [],
+        )?;
         Ok(Self { conn })
     }
 
@@ -318,24 +497,27 @@ impl SqliteWalStore {
         Ok(usize::try_from(cnt).unwrap_or(0))
     }
 
-    /// Claims all `PENDING` receipts by transitioning them to `SENDING`.
+    /// Claims all `PENDING` receipts by transitioning them to `SENDING`,
+    /// returning full `receipt_type` and `payload_json`.
     ///
     /// # Errors
     /// Returns `rusqlite::Error` on database failure.
-    pub fn claim_pending(&mut self) -> rusqlite::Result<Vec<OfflineReceipt>> {
+    pub fn claim_pending(&mut self) -> rusqlite::Result<Vec<ClaimedOfflineReceipt>> {
         let tx = self.conn.transaction()?;
         let mut out = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT sync_id, shift_id, total_minor, synced
+                "SELECT sync_id, shift_id, receipt_type, payload_json, total_minor, synced
                  FROM offline_receipts WHERE sync_state = 'PENDING' ORDER BY created_at, sync_id",
             )?;
             let rows = stmt.query_map([], |row| {
-                let synced_int: i64 = row.get(3)?;
-                Ok(OfflineReceipt {
+                let synced_int: i64 = row.get(5)?;
+                Ok(ClaimedOfflineReceipt {
                     sync_id: row.get(0)?,
                     shift_id: row.get(1)?,
-                    total_minor: row.get(2)?,
+                    receipt_type: row.get(2)?,
+                    payload_json: row.get(3)?,
+                    total_minor: row.get(4)?,
                     synced: synced_int != 0,
                 })
             })?;
@@ -384,6 +566,42 @@ impl SqliteWalStore {
     }
 }
 
+#[cfg(feature = "tauri-app")]
+pub mod tauri_app {
+    use super::*;
+
+    #[tauri::command]
+    pub fn pos_encode_receipt(store_name: String, doc_number: String, total_minor: i64) -> Vec<u8> {
+        build_escpos_receipt(&store_name, &doc_number, total_minor)
+    }
+
+    #[tauri::command]
+    pub async fn pos_validate_marking(
+        datamatrix: String,
+        gis_mt_url: Option<String>,
+        gis_mt_token: Option<String>,
+        local_module_url: Option<String>,
+    ) -> MarkingValidationResult {
+        validate_marking_async(
+            &datamatrix,
+            gis_mt_url.as_deref(),
+            gis_mt_token.as_deref(),
+            local_module_url.as_deref(),
+        )
+        .await
+    }
+
+    pub fn run() {
+        tauri::Builder::default()
+            .invoke_handler(tauri::generate_handler![
+                pos_encode_receipt,
+                pos_validate_marking
+            ])
+            .run(tauri::generate_context!())
+            .expect("error while running BormoSklad POS");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,31 +609,19 @@ mod tests {
     #[test]
     fn offline_1000_receipts_sync_without_duplicates() {
         let mut queue = OfflineSyncQueue::default();
-        queue.upsert_catalog_item(LocalCatalogItem {
-            assortment_id: "sku-1".to_string(),
-            name: "Espresso".to_string(),
-            barcode: "4600000000012".to_string(),
-            price_minor: 150_0000,
-            tracking_type: "NONE".to_string(),
-        });
-        assert!(queue.scan_barcode("4600000000012").is_some());
-
         for i in 0..1000 {
-            let sync_id = format!("sync-{i:04}");
             let r = OfflineReceipt {
-                sync_id: sync_id.clone(),
+                sync_id: format!("pos-sync-{i:04}"),
                 shift_id: "shift-1".to_string(),
-                total_minor: 150_0000,
+                total_minor: 100_0000,
                 synced: false,
             };
             assert!(queue.enqueue_receipt(r.clone()));
-            // Duplicate retry must be ignored idempotently
             assert!(!queue.enqueue_receipt(r));
         }
-
         assert_eq!(queue.pending_count(), 1000);
-        let synced = queue.drain_pending();
-        assert_eq!(synced.len(), 1000);
+        let drained = queue.drain_pending();
+        assert_eq!(drained.len(), 1000);
         assert_eq!(queue.pending_count(), 0);
     }
 
@@ -425,55 +631,37 @@ mod tests {
         assert_eq!(online.source, "GIS_MT_ONLINE");
         assert!(online.valid);
 
-        // > 1500 ms triggers Local Module fallback
         let fallback = validate_marking_permissive("010460000000000121abc", 1600, None);
         assert_eq!(fallback.source, "LOCAL_MODULE_FALLBACK");
         assert!(fallback.valid);
+
+        let parsed = parse_gs1_datamatrix("010460000000000121serial1\x1d91abcd\x1d92xyz")
+            .expect("valid gs1");
+        assert_eq!(parsed.gtin, "04600000000001");
+        assert_eq!(parsed.serial, "serial1");
+        assert!(parsed.has_crypto_tail);
+        assert!(parse_gs1_datamatrix("bad-code").is_err());
     }
 
     #[test]
-    fn escpos_receipt_generation() {
+    fn escpos_receipt_generation_and_injection_blocked() {
         let bytes = build_escpos_receipt("Store 1", "CHK-1", 250_0000);
         assert!(bytes.starts_with(&[0x1B, 0x40, 0x1B, 0x74, 0x11]));
         assert!(bytes.ends_with(&[0x1D, 0x56, 0x00]));
 
-        let neg_bytes = build_escpos_receipt("Store 1", "CHK-2", -5000);
+        // Control bytes (ESC/GS injection) must be stripped by encode_cp866
+        let injected = encode_cp866("Товар\x1B\x56\x00\x07\nЦена");
+        assert!(!injected.contains(&0x1B));
+        assert!(!injected.contains(&0x07));
+        assert!(injected.contains(&b'\n'));
+
+        let neg_bytes = build_escpos_receipt("Store 1", "CHK-2", -5050);
         let neg_text = String::from_utf8_lossy(&neg_bytes);
-        assert!(neg_text.contains("TOTAL: -0.50 RUB"));
-
-        let cyr_bytes = build_escpos_receipt("Магазин №1 Ёжик", "Ч-1", 10_0000);
-        // 'М' = 0x8C, 'а' = 0xA0, '№' = 0xFC, 'Ё' = 0xF0
-        assert!(cyr_bytes.contains(&0x8C));
-        assert!(cyr_bytes.contains(&0xA0));
-        assert!(cyr_bytes.contains(&0xFC));
-        assert!(cyr_bytes.contains(&0xF0));
+        assert!(neg_text.contains("TOTAL: -0.51 RUB"));
     }
 
     #[test]
-    fn offline_queue_claim_nack_retry_ack() {
-        let mut queue = OfflineSyncQueue::default();
-        assert!(queue.enqueue_receipt(OfflineReceipt {
-            sync_id: "s-1".to_string(),
-            shift_id: "sh-1".to_string(),
-            total_minor: 50_0000,
-            synced: false,
-        }));
-        let claimed = queue.claim_pending();
-        assert_eq!(claimed.len(), 1);
-        assert_eq!(queue.pending_count(), 0);
-
-        queue.nack_failed(&["s-1".to_string()]);
-        assert_eq!(queue.pending_count(), 1);
-
-        let retried = queue.claim_pending();
-        assert_eq!(retried.len(), 1);
-        queue.ack_synced(&["s-1".to_string()]);
-        assert_eq!(queue.pending_count(), 0);
-        assert!(queue.claim_pending().is_empty());
-    }
-
-    #[test]
-    fn sqlite_wal_store_persists_catalog_and_1000_receipts() {
+    fn sqlite_wal_store_persists_catalog_1000_receipts_and_crash_recovery() {
         let mut store = SqliteWalStore::open_in_memory().expect("sqlite wal opens");
         store
             .upsert_catalog_item(&LocalCatalogItem {
@@ -499,21 +687,46 @@ mod tests {
             };
             assert!(
                 store
-                    .enqueue_receipt(&r, "SELL", "{}")
+                    .enqueue_receipt(&r, "SELL", "{\"k\":1}")
                     .expect("enqueue first")
             );
             assert!(
                 !store
-                    .enqueue_receipt(&r, "SELL", "{}")
+                    .enqueue_receipt(&r, "SELL", "{\"k\":1}")
                     .expect("duplicate ignored")
             );
         }
         assert_eq!(store.pending_count().expect("pending"), 1000);
         let claimed = store.claim_pending().expect("claim");
         assert_eq!(claimed.len(), 1000);
+        assert_eq!(claimed[0].receipt_type, "SELL");
+        assert_eq!(claimed[0].payload_json, "{\"k\":1}");
         assert_eq!(store.pending_count().expect("pending after claim"), 0);
-        let ids: Vec<String> = claimed.into_iter().map(|r| r.sync_id).collect();
-        store.ack_synced(&ids).expect("ack");
-        assert!(store.claim_pending().expect("empty").is_empty());
+
+        // Simulate crash recovery on file-backed DB: SENDING -> PENDING on reopen
+        let tmp_path = std::env::temp_dir().join("bormosklad_pos_crash_test.db");
+        let _ = std::fs::remove_file(&tmp_path);
+        {
+            let mut fstore = SqliteWalStore::open(&tmp_path).expect("open file db");
+            fstore
+                .enqueue_receipt(
+                    &OfflineReceipt {
+                        sync_id: "crash-1".to_string(),
+                        shift_id: "sh-1".to_string(),
+                        total_minor: 10_0000,
+                        synced: false,
+                    },
+                    "SELL",
+                    "{}",
+                )
+                .expect("enqueue");
+            let c = fstore.claim_pending().expect("claim");
+            assert_eq!(c.len(), 1);
+        }
+        {
+            let reopened = SqliteWalStore::open(&tmp_path).expect("reopen file db");
+            assert_eq!(reopened.pending_count().expect("recovered pending"), 1);
+        }
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

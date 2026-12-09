@@ -1,5 +1,6 @@
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
+PRAGMA synchronous = FULL;
+PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS local_catalog (
@@ -20,5 +21,9 @@ CREATE TABLE IF NOT EXISTS offline_receipts (
     payload_json TEXT NOT NULL,
     total_minor INTEGER NOT NULL,
     synced INTEGER NOT NULL DEFAULT 0,
+    sync_state TEXT NOT NULL DEFAULT 'PENDING',
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_offline_receipts_sync_created
+    ON offline_receipts (sync_state, created_at);

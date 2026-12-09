@@ -1,39 +1,71 @@
 import { useEffect, useState } from "react";
-import { Tag } from "lucide-react";
+import { Copy, Download, Tag } from "lucide-react";
 import type { ApiClient } from "../api/client";
+
+function clampMm(v: number): number {
+  if (!Number.isFinite(v)) return 40;
+  return Math.max(10, Math.min(200, Math.round(v)));
+}
 
 export function LabelEditor({ client }: { client: ApiClient }) {
   const [title, setTitle] = useState("Кофе зерновой 1кг");
   const [barcode, setBarcode] = useState("010460000000000121abc");
   const [price, setPrice] = useState("1 250.00 ₽");
   const [lang, setLang] = useState<"zpl" | "tspl">("zpl");
+  const [barcodeType, setBarcodeType] = useState<
+    "datamatrix" | "gs1_128" | "ean13" | "price_tag"
+  >("datamatrix");
   const [dpi, setDpi] = useState<203 | 300>(203);
   const [widthMm, setWidthMm] = useState(58);
   const [heightMm, setHeightMm] = useState(40);
   const [commands, setCommands] = useState("");
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    let active = true;
-    void client
-      .generateThermalLabel({
-        lang,
-        title,
-        barcode_data: barcode,
-        price_text: price,
-        dpi,
-        width_mm: widthMm,
-        height_mm: heightMm,
-      })
-      .then((out) => {
-        if (active) setCommands(out);
-      })
-      .catch(() => {
-        if (active) setCommands("Ошибка генерации этикетки на сервере");
-      });
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void client
+        .generateThermalLabel(
+          {
+            lang,
+            title,
+            barcode_data: barcode,
+            price_text: price,
+            barcode_type: barcodeType,
+            dpi,
+            width_mm: clampMm(widthMm),
+            height_mm: clampMm(heightMm),
+          },
+          controller.signal,
+        )
+        .then((out) => setCommands(out))
+        .catch((err: unknown) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setCommands("Ошибка генерации этикетки на сервере");
+        });
+    }, 250);
     return () => {
-      active = false;
+      clearTimeout(timer);
+      controller.abort();
     };
-  }, [client, lang, title, barcode, price, dpi, widthMm, heightMm]);
+  }, [client, lang, title, barcode, price, barcodeType, dpi, widthMm, heightMm]);
+
+  const handleCopy = async () => {
+    if (!commands) return;
+    await navigator.clipboard?.writeText(commands);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
+  const handleDownload = () => {
+    const blob = new Blob([commands], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `label.${lang}`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   return (
     <div className="grid gap-6 md:grid-cols-2">
@@ -55,6 +87,23 @@ export function LabelEditor({ client }: { client: ApiClient }) {
             </select>
           </label>
           <label className="block">
+            <span className="text-slate-600">Штрихкод</span>
+            <select
+              value={barcodeType}
+              onChange={(e) =>
+                setBarcodeType(
+                  e.target.value as "datamatrix" | "gs1_128" | "ean13" | "price_tag",
+                )
+              }
+              className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+            >
+              <option value="datamatrix">GS1 DataMatrix</option>
+              <option value="gs1_128">GS1-128</option>
+              <option value="ean13">EAN-13</option>
+              <option value="price_tag">Ценник</option>
+            </select>
+          </label>
+          <label className="block">
             <span className="text-slate-600">DPI</span>
             <select
               value={dpi}
@@ -65,66 +114,82 @@ export function LabelEditor({ client }: { client: ApiClient }) {
               <option value={300}>300 DPI</option>
             </select>
           </label>
-          <label className="block">
-            <span className="text-slate-600">Ширина (мм)</span>
-            <input
-              type="number"
-              value={widthMm}
-              onChange={(e) => setWidthMm(Number(e.target.value))}
-              className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
-            />
-          </label>
-          <label className="block">
-            <span className="text-slate-600">Высота (мм)</span>
-            <input
-              type="number"
-              value={heightMm}
-              onChange={(e) => setHeightMm(Number(e.target.value))}
-              className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
-            />
-          </label>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block">
+              <span className="text-slate-600">Ширина</span>
+              <input
+                type="number"
+                min={10}
+                max={200}
+                value={widthMm}
+                onChange={(e) => setWidthMm(clampMm(Number(e.target.value)))}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-600">Высота</span>
+              <input
+                type="number"
+                min={10}
+                max={200}
+                value={heightMm}
+                onChange={(e) => setHeightMm(clampMm(Number(e.target.value)))}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5"
+              />
+            </label>
+          </div>
         </div>
-        <input
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
-          placeholder="Наименование"
-        />
-        <input
-          value={barcode}
-          onChange={(e) => setBarcode(e.target.value)}
-          className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-sm"
-          placeholder="DataMatrix / GS1-128 / EAN-13"
-        />
-        <input
-          value={price}
-          onChange={(e) => setPrice(e.target.value)}
-          className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
-          placeholder="Цена"
-        />
+        <label className="block text-sm">
+          <span className="text-slate-600">Наименование</span>
+          <input
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+          />
+        </label>
+        <label className="block text-sm">
+          <span className="text-slate-600">Код маркировки / Штрихкод</span>
+          <input
+            value={barcode}
+            onChange={(e) => setBarcode(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono"
+          />
+        </label>
+        <label className="block text-sm">
+          <span className="text-slate-600">Цена</span>
+          <input
+            value={price}
+            onChange={(e) => setPrice(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+          />
+        </label>
       </div>
 
-      <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-        <h3 className="text-sm font-semibold text-slate-700">
-          Миллиметровая сетка ({widthMm}×{heightMm} мм)
-        </h3>
-        <div
-          className="relative flex flex-col justify-between rounded border-2 border-dashed border-slate-400 p-3"
-          style={{
-            width: `${widthMm * 4}px`,
-            height: `${heightMm * 4}px`,
-            backgroundImage:
-              "linear-gradient(to right, #e2e8f0 1px, transparent 1px), linear-gradient(to bottom, #e2e8f0 1px, transparent 1px)",
-            backgroundSize: "8px 8px",
-          }}
-        >
-          <div className="truncate text-xs font-semibold text-slate-900">{title}</div>
-          <div className="font-mono text-[10px] text-slate-600">
-            [DataMatrix: {barcode.slice(0, 16)}…]
+      <div className="rounded-xl border border-slate-200 bg-slate-950 p-4 text-slate-100 shadow-sm">
+        <div className="mb-2 flex items-center justify-between">
+          <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Команды принтера ({lang.toUpperCase()})
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-xs hover:bg-slate-800"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              {copied ? "Скопировано" : "Копировать"}
+            </button>
+            <button
+              type="button"
+              onClick={handleDownload}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-xs hover:bg-slate-800"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Скачать
+            </button>
           </div>
-          <div className="text-sm font-bold text-slate-900">{price}</div>
         </div>
-        <pre className="overflow-auto rounded-lg bg-slate-900 p-3 text-xs text-emerald-300">
+        <pre className="max-h-80 overflow-auto whitespace-pre-wrap font-mono text-xs text-emerald-300">
           {commands}
         </pre>
       </div>

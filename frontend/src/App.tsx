@@ -1,8 +1,21 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Boxes, FileText, LogOut, Tag, Warehouse as WarehouseIcon } from "lucide-react";
+import {
+  Boxes,
+  Building2,
+  Factory,
+  FileText,
+  Landmark,
+  LogOut,
+  Shield,
+  Store,
+  Tag,
+  Warehouse as WarehouseIcon,
+  Webhook,
+} from "lucide-react";
 import {
   ApiClient,
   type AssortmentItem,
+  type Counterparty,
   type DocumentRecord,
   type Organization,
   type StockBalance,
@@ -11,47 +24,136 @@ import {
 import { CatalogScreen } from "./components/CatalogScreen";
 import { DocumentsScreen } from "./components/DocumentsScreen";
 import { LabelEditor } from "./components/LabelEditor";
+import {
+  FinanceScreen,
+  IamScreen,
+  IntegrationsScreen,
+  MrpScreen,
+  RefsScreen,
+  RetailScreen,
+} from "./components/ErpModules";
+
+type RoutePath =
+  | "catalog"
+  | "docs"
+  | "labels"
+  | "refs"
+  | "finance"
+  | "mrp"
+  | "retail"
+  | "integrations"
+  | "iam";
+
+const TOKEN_STORAGE_KEY = "bormosklad_access_token";
 
 export function App() {
   const [tenantId, setTenantId] = useState("");
   const [login, setLogin] = useState("admin");
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
-  const [token, setToken] = useState<string | null>(null);
-  const [tab, setTab] = useState<"catalog" | "docs" | "labels">("catalog");
+  const [token, setToken] = useState<string | null>(() =>
+    typeof window !== "undefined" ? window.sessionStorage.getItem(TOKEN_STORAGE_KEY) : null,
+  );
+  const [tab, setTab] = useState<RoutePath>("catalog");
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [selectedWh, setSelectedWh] = useState<string>("");
   const [organizations, setOrganizations] = useState<Organization[]>([]);
+  const [counterparties, setCounterparties] = useState<Counterparty[]>([]);
   const [assortment, setAssortment] = useState<AssortmentItem[]>([]);
   const [balances, setBalances] = useState<StockBalance[]>([]);
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const client = useMemo(() => (token ? new ApiClient(token) : null), [token]);
+  const handleLogout = useCallback(() => {
+    window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    setToken(null);
+  }, []);
 
-  const refresh = useCallback(async () => {
+  const client = useMemo(
+    () => (token ? new ApiClient(token, handleLogout) : null),
+    [token, handleLogout],
+  );
+
+  const refreshStatic = useCallback(async () => {
     if (!client) return;
-    const [whs, orgs, items, bals, docs] = await Promise.all([
-      client.listWarehouses(),
-      client.listOrganizations(),
-      client.listAssortment(),
-      client.listBalances(selectedWh || undefined),
-      client.listDocuments(),
-    ]);
-    setWarehouses(whs);
-    setOrganizations(orgs);
-    setAssortment(items);
-    setBalances(bals);
-    setDocuments(docs);
+    try {
+      const [whs, orgs, cps, items, docs] = await Promise.all([
+        client.listWarehouses(),
+        client.listOrganizations(),
+        client.listCounterparties().catch(() => []),
+        client.listAssortment(),
+        client.listDocuments(),
+      ]);
+      setWarehouses(whs);
+      setOrganizations(orgs);
+      setCounterparties(cps);
+      setAssortment(items);
+      setDocuments(docs);
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err));
+    }
+  }, [client]);
+
+  const refreshBalances = useCallback(async () => {
+    if (!client) return;
+    try {
+      const bals = await client.listBalances(selectedWh || undefined);
+      setBalances(bals);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err));
+    }
   }, [client, selectedWh]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    if (!client) return;
+    let cancelled = false;
+    void Promise.all([
+      client.listWarehouses(),
+      client.listOrganizations(),
+      client.listCounterparties().catch(() => []),
+      client.listAssortment(),
+      client.listDocuments(),
+    ])
+      .then(([whs, orgs, cps, items, docs]) => {
+        if (cancelled) return;
+        setWarehouses(whs);
+        setOrganizations(orgs);
+        setCounterparties(cps);
+        setAssortment(items);
+        setDocuments(docs);
+        setLoadError(null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setLoadError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
 
-  const handleLogin = async () => {
+  useEffect(() => {
+    if (!client) return;
+    let cancelled = false;
+    void client
+      .listBalances(selectedWh || undefined)
+      .then((bals) => {
+        if (!cancelled) setBalances(bals);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setLoadError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, selectedWh]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
     setAuthError(null);
     try {
       const t = await ApiClient.issueToken(tenantId.trim(), login.trim(), password);
+      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, t);
       setToken(t);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : String(err));
@@ -61,23 +163,29 @@ export function App() {
   if (!token || !client) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4">
-        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+        <form
+          onSubmit={(e) => void handleLogin(e)}
+          className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
+        >
           <h1 className="text-xl font-bold text-slate-900">BormoSklad</h1>
           <p className="mt-1 text-sm text-slate-500">Вход в учётную систему</p>
           <div className="mt-4 space-y-3">
             <input
+              aria-label="Tenant UUID"
               value={tenantId}
               onChange={(e) => setTenantId(e.target.value)}
               placeholder="Tenant UUID (0195...)"
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
             <input
+              aria-label="Логин сотрудника"
               value={login}
               onChange={(e) => setLogin(e.target.value)}
               placeholder="Логин сотрудника"
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
             <input
+              aria-label="Пароль"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -87,95 +195,122 @@ export function App() {
           </div>
           {authError && <p className="mt-3 text-sm text-red-600">{authError}</p>}
           <button
-            type="button"
-            onClick={handleLogin}
-            className="mt-4 w-full rounded-lg bg-slate-900 py-2 text-sm font-medium text-white hover:bg-slate-800"
+            type="submit"
+            className="mt-4 w-full rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
           >
             Войти
           </button>
-        </div>
+        </form>
       </div>
     );
   }
 
+  const navItems: Array<{ id: RoutePath; label: string; icon: React.ReactNode }> = [
+    { id: "catalog", label: "Каталог", icon: <Boxes className="h-4 w-4" /> },
+    { id: "docs", label: "Документы", icon: <FileText className="h-4 w-4" /> },
+    { id: "labels", label: "Этикетки", icon: <Tag className="h-4 w-4" /> },
+    { id: "refs", label: "Справочники", icon: <Building2 className="h-4 w-4" /> },
+    { id: "finance", label: "Финансы", icon: <Landmark className="h-4 w-4" /> },
+    { id: "mrp", label: "Производство", icon: <Factory className="h-4 w-4" /> },
+    { id: "retail", label: "Розница", icon: <Store className="h-4 w-4" /> },
+    { id: "integrations", label: "Интеграции", icon: <Webhook className="h-4 w-4" /> },
+    { id: "iam", label: "Доступ", icon: <Shield className="h-4 w-4" /> },
+  ];
+
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div className="min-h-screen bg-slate-50 text-slate-900">
       <header className="border-b border-slate-200 bg-white px-6 py-3">
-        <div className="mx-auto flex max-w-6xl items-center justify-between">
-          <div className="flex items-center gap-6">
-            <span className="text-lg font-bold text-slate-900">BormoSklad</span>
-            <nav className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setTab("catalog")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium ${
-                  tab === "catalog" ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"
-                }`}
-              >
-                <Boxes className="h-4 w-4" /> Товары и остатки
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab("docs")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium ${
-                  tab === "docs" ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"
-                }`}
-              >
-                <FileText className="h-4 w-4" /> Документы
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab("labels")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium ${
-                  tab === "labels" ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-100"
-                }`}
-              >
-                <Tag className="h-4 w-4" /> Этикетки
-              </button>
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="text-lg font-bold tracking-tight">BormoSklad</span>
+            <nav aria-label="Основная навигация" className="flex flex-wrap gap-1 text-sm">
+              {navItems.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium ${
+                    tab === item.id
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-600 hover:bg-slate-100"
+                  }`}
+                >
+                  {item.icon}
+                  {item.label}
+                </button>
+              ))}
             </nav>
           </div>
-          <div className="flex items-center gap-3 text-sm">
-            <WarehouseIcon className="h-4 w-4 text-slate-500" />
-            <select
-              value={selectedWh}
-              onChange={(e) => setSelectedWh(e.target.value)}
-              className="rounded-lg border border-slate-300 px-2.5 py-1 text-sm"
-            >
-              <option value="">Все склады</option>
-              {warehouses.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.name}
-                </option>
-              ))}
-            </select>
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-1.5 text-sm">
+              <WarehouseIcon className="h-4 w-4 text-slate-500" />
+              <select
+                aria-label="Фильтр по складу"
+                value={selectedWh}
+                onChange={(e) => setSelectedWh(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-sm"
+              >
+                <option value="">Все склады</option>
+                {warehouses.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+            </div>
             <button
               type="button"
-              onClick={() => setToken(null)}
-              title="Выйти"
-              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-50"
             >
-              <LogOut className="h-4 w-4" />
+              <LogOut className="h-3.5 w-3.5" />
+              Выйти
             </button>
           </div>
         </div>
       </header>
-
-      <main className="mx-auto max-w-6xl p-6">
-        {tab === "catalog" ? (
-          <CatalogScreen items={assortment} balances={balances} />
-        ) : tab === "docs" ? (
+      <main className="mx-auto max-w-7xl p-6">
+        {loadError && (
+          <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm text-red-700">
+            {loadError}
+          </div>
+        )}
+        {tab === "catalog" && (
+          <CatalogScreen
+            client={client}
+            items={assortment}
+            balances={balances}
+            onCreated={() => void refreshStatic()}
+          />
+        )}
+        {tab === "docs" && (
           <DocumentsScreen
             client={client}
             documents={documents}
             organizations={organizations}
+            counterparties={counterparties}
             warehouses={warehouses}
             selectedWarehouseId={selectedWh}
             assortment={assortment}
-            onCreated={() => void refresh()}
+            onCreated={() => {
+              void refreshStatic();
+              void refreshBalances();
+            }}
           />
-        ) : (
-          <LabelEditor client={client} />
         )}
+        {tab === "labels" && <LabelEditor client={client} />}
+        {tab === "refs" && (
+          <RefsScreen
+            warehouses={warehouses}
+            organizations={organizations}
+            counterparties={counterparties}
+          />
+        )}
+        {tab === "finance" && <FinanceScreen client={client} />}
+        {tab === "mrp" && <MrpScreen client={client} />}
+        {tab === "retail" && <RetailScreen client={client} />}
+        {tab === "integrations" && <IntegrationsScreen client={client} />}
+        {tab === "iam" && <IamScreen client={client} />}
       </main>
     </div>
   );

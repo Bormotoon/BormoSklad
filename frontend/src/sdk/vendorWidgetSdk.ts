@@ -11,7 +11,7 @@ export function initVendorWidget(
 ): () => void {
   const targetOrigin = parentOrigin ?? window.location.origin;
   const handler = (event: MessageEvent<WidgetContextMessage>) => {
-    if (parentOrigin && event.origin !== parentOrigin) {
+    if (event.origin !== targetOrigin) {
       return;
     }
     if (event.data && typeof event.data.name === "string") {
