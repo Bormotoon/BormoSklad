@@ -302,6 +302,99 @@ async def test_remap12_full_contract_flow(
                 )
             assert expanded[0]["contract"]["agent"]["name"] == "Expand Agent"
 
+            # R6-03.1: Bulk Upsert (update by id/meta + create new in one POST array)
+            bulk_r = await client.post(
+                "/api/remap/1.2/entity/product",
+                headers=headers,
+                json=[
+                    {"id": prod["id"], "name": "Coffee Beans Updated"},
+                    {"name": "Bulk New Tea", "code": "TEA-01"},
+                ],
+            )
+            assert bulk_r.status_code == 200
+            bulk_rows = bulk_r.json()
+            assert len(bulk_rows) == 2
+            assert bulk_rows[0]["id"] == prod["id"]
+            assert bulk_rows[0]["name"] == "Coffee Beans Updated"
+            tea_id = bulk_rows[1]["id"]
+
+            # R6-03.2: Default archived=false filter on GET /entity/product
+            arch_put = await client.put(
+                f"/api/remap/1.2/entity/product/{tea_id}",
+                headers=headers,
+                json={"archived": True},
+            )
+            assert arch_put.status_code == 200
+            assert arch_put.json()["archived"] is True
+
+            list_default = await client.get("/api/remap/1.2/entity/product", headers=headers)
+            assert list_default.status_code == 200
+            default_ids = [r["id"] for r in list_default.json()["rows"]]
+            assert prod["id"] in default_ids
+            assert tea_id not in default_ids
+
+            list_archived = await client.get(
+                "/api/remap/1.2/entity/product",
+                params={"filter": "archived=true"},
+                headers=headers,
+            )
+            assert list_archived.status_code == 200
+            assert any(r["id"] == tea_id for r in list_archived.json()["rows"])
+
+            # R6-03.3: groupBy on /entity/assortment and /report/stock/all
+            grp_assort = await client.get(
+                "/api/remap/1.2/entity/assortment",
+                params={"groupBy": "product"},
+                headers=headers,
+            )
+            assert grp_assort.status_code == 200
+            grp_stock = await client.get(
+                "/api/remap/1.2/report/stock/all",
+                params={"groupBy": "variant"},
+                headers=headers,
+            )
+            assert grp_stock.status_code == 200
+            grp_bad = await client.get(
+                "/api/remap/1.2/report/stock/all",
+                params={"groupBy": "bad_group"},
+                headers=headers,
+            )
+            assert grp_bad.status_code == 400
+
+            # R6-03.4: /audit pagination, meta, and filter
+            from bormosklad.modules.iam.rbac import record_audit_event
+
+            async with tenant_tx(pool, tenant_id) as conn:
+                await record_audit_event(
+                    conn,
+                    tenant_id=tenant_id,
+                    actor_id=None,
+                    entity_type="product",
+                    entity_id=UUID(str(prod["id"])),
+                    action="update",
+                )
+                await record_audit_event(
+                    conn,
+                    tenant_id=tenant_id,
+                    actor_id=None,
+                    entity_type="demand",
+                    entity_id=UUID(str(prod["id"])),
+                    action="create",
+                )
+            audit_r = await client.get(
+                "/api/remap/1.2/audit",
+                params={"limit": 1, "offset": 0, "filter": "entityType=product"},
+                headers=headers,
+            )
+            assert audit_r.status_code == 200
+            audit_data = audit_r.json()
+            assert "meta" in audit_data
+            assert audit_data["meta"]["limit"] == 1
+            assert audit_data["meta"]["offset"] == 0
+            assert audit_data["meta"]["size"] >= 1
+            assert len(audit_data["rows"]) == 1
+            assert audit_data["rows"][0]["entity_type"] == "product"
+
     async with admin_pool.connection() as conn, conn.transaction():
         await conn.execute("DELETE FROM contracts WHERE tenant_id = %s", (tenant_id,))
         await conn.execute("DELETE FROM fifo_cost_layers WHERE tenant_id = %s", (tenant_id,))

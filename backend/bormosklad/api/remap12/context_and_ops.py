@@ -6,10 +6,12 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, Response, status
+import bormosklad_core
+from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from bormosklad.api.auth import AuthContext
+from bormosklad.api.remap12.meta import build_meta_array
 from bormosklad.api.remap12.router import (
     DOC_TYPES,
     check_rate_limit,
@@ -17,12 +19,14 @@ from bormosklad.api.remap12.router import (
     remap_error_response,
 )
 from bormosklad.api.v2.deps import has_scope
+from bormosklad.core.config import get_settings
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import BormoSkladError, PermissionDeniedError
 from bormosklad.modules.docs import service as docs_service
 from bormosklad.modules.iam import service as iam_service
 from bormosklad.modules.iam.rbac import (
     check_employee_abac,
+    count_audit_events,
     get_async_task,
     list_audit_events,
     record_audit_event,
@@ -39,11 +43,15 @@ async def remap_trash_entity(
     entity_id: UUID,
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    x_lognex_webhook_disable: Annotated[
+        str | None, Header(alias="X-Lognex-WebHook-Disable")
+    ] = None,
 ) -> Response:
     req_scope = f"{'docs' if entity_type in DOC_TYPES else 'catalog'}:delete"
     if not has_scope(auth, req_scope):
         raise PermissionDeniedError(f"Missing required scope: {req_scope}")
     rl_headers = check_rate_limit(auth)
+    disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
     pool = request.app.state.db_pool
     async with tenant_tx(pool, auth.tenant_id) as conn:
         tenant = await iam_service.get_tenant_by_id(conn, auth.tenant_id)
@@ -63,7 +71,9 @@ async def remap_trash_entity(
                 entity_department_id=existing.department_id,
                 shared=existing.shared,
             )
-        ok = await delete_document_in_tx(conn, auth.tenant_id, entity_id)
+        ok = await delete_document_in_tx(
+            conn, auth.tenant_id, entity_id, disable_webhooks=disable_webhooks
+        )
         if not ok:
             return remap_error_response(
                 status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
@@ -140,14 +150,51 @@ async def remap_restore_entity(
 async def remap_list_audit(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    filter_expr: Annotated[str | None, Query(alias="filter")] = None,
 ) -> JSONResponse:
     if not has_scope(auth, "iam:read"):
         raise PermissionDeniedError("Missing required scope: iam:read")
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
-    events = await list_audit_events(pool, auth.tenant_id)
+    entity_type_filter: str | None = None
+    actor_id_filter: UUID | None = None
+    if filter_expr:
+        for clause in bormosklad_core.parse_remap_filter(filter_expr):
+            if clause.field == "entityType" and clause.operator == "=":
+                entity_type_filter = clause.value
+            elif clause.field in ("actorId", "uid") and clause.operator == "=":
+                try:
+                    actor_id_filter = UUID(clause.value)
+                except ValueError as exc:
+                    raise BormoSkladError("Invalid UUID in audit filter", code=1005) from exc
+    total = await count_audit_events(
+        pool,
+        auth.tenant_id,
+        entity_type=entity_type_filter,
+        actor_id=actor_id_filter,
+    )
+    events = await list_audit_events(
+        pool,
+        auth.tenant_id,
+        entity_type=entity_type_filter,
+        actor_id=actor_id_filter,
+        limit=limit,
+        offset=offset,
+    )
+    base_url = get_settings().base_url
     return JSONResponse(
-        content={"rows": [e.model_dump(mode="json") for e in events]},
+        content={
+            "meta": build_meta_array(
+                base_url,
+                "audit",
+                size=total,
+                limit=limit,
+                offset=offset,
+            ),
+            "rows": [e.model_dump(mode="json") for e in events],
+        },
         headers=rl_headers,
     )
 

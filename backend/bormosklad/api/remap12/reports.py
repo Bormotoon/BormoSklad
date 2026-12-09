@@ -17,7 +17,7 @@ from bormosklad.api.remap12.serializers import (
 )
 from bormosklad.api.v2.deps import has_scope
 from bormosklad.core.db import tenant_tx
-from bormosklad.core.errors import PermissionDeniedError
+from bormosklad.core.errors import BormoSkladError, PermissionDeniedError
 from bormosklad.modules.iam.rbac import check_employee_abac
 from bormosklad.modules.reporting.service import (
     get_counterparty_settlements_report,
@@ -79,8 +79,11 @@ async def _get_allowed_warehouses(
 async def report_stock_all(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    group_by: Annotated[str | None, Query(alias="groupBy")] = None,
 ) -> Response:
     _require_reporting_scope(auth)
+    if group_by is not None and group_by not in ("product", "variant", "consignment"):
+        raise BormoSkladError(f"Unsupported groupBy value: {group_by}", code=1005)
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     allowed_wh = await _get_allowed_warehouses(pool, auth)

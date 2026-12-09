@@ -371,6 +371,12 @@ async def _attach_doc_position_stocks(
             pos_dict["stock"] = stock_obj
 
 
+def _has_filter_field(filter_expr: str | None, field: str) -> bool:
+    if not filter_expr:
+        return False
+    return any(c.field == field for c in bormosklad_core.parse_remap_filter(filter_expr))
+
+
 @remap12_router.get("/entity/{entity_type}")
 async def remap_list_entities(
     entity_type: str,
@@ -381,6 +387,7 @@ async def remap_list_entities(
     order: Annotated[str | None, Query()] = None,
     expand: Annotated[str | None, Query()] = None,
     fields: Annotated[str | None, Query()] = None,
+    group_by: Annotated[str | None, Query(alias="groupBy")] = None,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> Response:
@@ -410,6 +417,28 @@ async def remap_list_entities(
             )
             if entity_type in ("product", "variant", "bundle", "service"):
                 stmt = stmt.where(assortment_table.c.kind == entity_type)
+            elif group_by is not None:
+                if group_by == "product":
+                    stmt = stmt.where(
+                        sa.or_(
+                            assortment_table.c.kind == "product",
+                            assortment_table.c.kind == "bundle",
+                            assortment_table.c.kind == "service",
+                        )
+                    )
+                elif group_by == "variant":
+                    stmt = stmt.where(
+                        sa.or_(
+                            assortment_table.c.kind == "product",
+                            assortment_table.c.kind == "variant",
+                            assortment_table.c.kind == "bundle",
+                            assortment_table.c.kind == "service",
+                        )
+                    )
+                elif group_by != "consignment":
+                    raise BormoSkladError(f"Unsupported groupBy value: {group_by}", code=1005)
+            if not _has_filter_field(filter_expr, "archived"):
+                stmt = stmt.where(assortment_table.c.archived.is_(False))
             if search:
                 stmt = stmt.where(
                     assortment_table.c.name.ilike(f"%{escape_like(search)}%", escape="\\")
@@ -473,6 +502,8 @@ async def remap_list_entities(
                 counterparties_table.c.tenant_id == auth.tenant_id,
                 *preds,
             )
+            if not _has_filter_field(filter_expr, "archived"):
+                stmt = stmt.where(counterparties_table.c.archived.is_(False))
             if search:
                 stmt = stmt.where(
                     counterparties_table.c.name.ilike(f"%{escape_like(search)}%", escape="\\")
@@ -493,6 +524,8 @@ async def remap_list_entities(
                 organizations_table.c.tenant_id == auth.tenant_id,
                 *preds,
             )
+            if not _has_filter_field(filter_expr, "archived"):
+                stmt = stmt.where(organizations_table.c.archived.is_(False))
             if search:
                 stmt = stmt.where(
                     organizations_table.c.name.ilike(f"%{escape_like(search)}%", escape="\\")
@@ -513,6 +546,8 @@ async def remap_list_entities(
                 warehouses_table.c.tenant_id == auth.tenant_id,
                 *preds,
             )
+            if not _has_filter_field(filter_expr, "archived"):
+                stmt = stmt.where(warehouses_table.c.archived.is_(False))
             if search:
                 stmt = stmt.where(
                     warehouses_table.c.name.ilike(f"%{escape_like(search)}%", escape="\\")
@@ -960,6 +995,7 @@ async def _create_single_remap_entity_in_tx(
     base_url: str,
     tz_name: str,
     can_view_cost: bool,
+    disable_webhooks: bool = False,
 ) -> dict[str, Any]:
     if entity_type in ("product", "variant", "bundle", "service"):
         p = RemapProductPayload.model_validate(item)
@@ -1082,6 +1118,7 @@ async def _create_single_remap_entity_in_tx(
                 external_code=dp.externalCode,
                 positions=lines,
             ),
+            disable_webhooks=disable_webhooks,
         )
         d_dict = created_doc.model_dump()
         return serialize_document_remap(
@@ -1115,6 +1152,22 @@ async def _check_remap_doc_create_abac(pool: Any, auth: AuthContext, item: dict[
                 employee_id=auth.actor_id,
                 warehouse_id=target_wh_id,
             )
+
+
+def _extract_upsert_id(item: dict[str, Any]) -> UUID | None:
+    raw_id = item.get("id")
+    if raw_id is not None:
+        try:
+            return UUID(str(raw_id))
+        except ValueError:
+            return None
+    meta = item.get("meta")
+    if isinstance(meta, dict):
+        try:
+            return ref_to_uuid(RemapRef.model_validate({"meta": meta}))
+        except Exception:
+            return None
+    return None
 
 
 @remap12_router.post("/entity/{entity_type}")
@@ -1155,6 +1208,33 @@ async def remap_create_entity(
         results: list[dict[str, Any]] = []
         for item in items_list:
             try:
+                upsert_id = _extract_upsert_id(item)
+                if upsert_id is not None:
+                    async with tenant_tx(pool, auth.tenant_id) as conn:
+                        upd_res = await _update_single_remap_entity_in_tx(
+                            conn,
+                            auth,
+                            entity_type,
+                            upsert_id,
+                            item,
+                            base_url=base_url,
+                            tz_name=tz_name,
+                            disable_webhooks=disable_webhooks,
+                        )
+                        if upd_res is not None:
+                            await enqueue_webhook_deliveries(
+                                conn,
+                                tenant_id=auth.tenant_id,
+                                entity_type=entity_type,
+                                entity_id=upsert_id,
+                                action="UPDATE",
+                                payload=upd_res,
+                                disable_webhooks=disable_webhooks,
+                            )
+                            results.append(
+                                mask_cost_fields(upd_res, can_view_cost=auth.can_view_cost)
+                            )
+                            continue
                 if entity_type in DOC_TYPES:
                     await _check_remap_doc_create_abac(pool, auth, item)
                 async with tenant_tx(pool, auth.tenant_id) as conn:
@@ -1166,6 +1246,7 @@ async def remap_create_entity(
                         base_url=base_url,
                         tz_name=tz_name,
                         can_view_cost=auth.can_view_cost,
+                        disable_webhooks=disable_webhooks,
                     )
                     await enqueue_webhook_deliveries(
                         conn,
@@ -1195,6 +1276,7 @@ async def remap_create_entity(
             base_url=base_url,
             tz_name=tz_name,
             can_view_cost=auth.can_view_cost,
+            disable_webhooks=disable_webhooks,
         )
         await enqueue_webhook_deliveries(
             conn,
@@ -1211,32 +1293,17 @@ async def remap_create_entity(
     )
 
 
-@remap12_router.put("/entity/{entity_type}/{entity_id}")
-async def remap_update_entity(
+async def _update_single_remap_entity_in_tx(
+    conn: Any,
+    auth: AuthContext,
     entity_type: str,
     entity_id: UUID,
-    request: Request,
-    auth: Annotated[AuthContext, Depends(get_remap_auth)],
-    x_lognex_webhook_disable: Annotated[
-        str | None, Header(alias="X-Lognex-WebHook-Disable")
-    ] = None,
-) -> Response:
-    _require_remap_scope(auth, entity_type, "write")
-    rl_headers = check_rate_limit(auth)
-    disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
-    raw_body = await request.body()
-    if len(raw_body) > MAX_BODY_BYTES:
-        return remap_error_response(
-            status.HTTP_413_CONTENT_TOO_LARGE,
-            "Request body exceeds 20 MB limit",
-            code=1070,
-            headers=rl_headers,
-        )
-    raw = orjson.loads(raw_body)
-    pool = request.app.state.db_pool
-    base_url = get_settings().base_url
-    tz_name = await _get_tenant_tz(pool, auth.tenant_id)
-
+    raw: dict[str, Any],
+    *,
+    base_url: str,
+    tz_name: str,
+    disable_webhooks: bool = False,
+) -> dict[str, Any] | None:
     if entity_type in ("product", "variant", "bundle", "service"):
         p = RemapProductPayload.model_validate(raw)
         upd_kwargs: dict[str, Any] = {}
@@ -1261,32 +1328,16 @@ async def remap_update_entity(
         if "barcodes" in p.model_fields_set:
             upd_kwargs["barcodes"] = p.barcodes
 
-        async with tenant_tx(pool, auth.tenant_id) as conn:
-            updated = await update_assortment_in_tx(
-                conn, auth.tenant_id, entity_id, AssortmentUpdate(**upd_kwargs)
-            )
-            if updated is None:
-                return remap_error_response(
-                    status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
-                )
-            out = serialize_assortment_remap(
-                updated.model_dump(),
-                base_url=base_url,
-                tz_name=tz_name,
-                can_view_cost=auth.can_view_cost,
-            )
-            await enqueue_webhook_deliveries(
-                conn,
-                tenant_id=auth.tenant_id,
-                entity_type=entity_type,
-                entity_id=entity_id,
-                action="UPDATE",
-                payload=out,
-                disable_webhooks=disable_webhooks,
-            )
-        return remap_json_response(
-            mask_cost_fields(out, can_view_cost=auth.can_view_cost),
-            headers=rl_headers,
+        updated = await update_assortment_in_tx(
+            conn, auth.tenant_id, entity_id, AssortmentUpdate(**upd_kwargs)
+        )
+        if updated is None:
+            return None
+        return serialize_assortment_remap(
+            updated.model_dump(),
+            base_url=base_url,
+            tz_name=tz_name,
+            can_view_cost=auth.can_view_cost,
         )
 
     if entity_type == "counterparty":
@@ -1309,27 +1360,14 @@ async def remap_update_entity(
         for src_f, dst_f in field_map.items():
             if src_f in cp.model_fields_set:
                 cp_kwargs[dst_f] = getattr(cp, src_f)
-        async with tenant_tx(pool, auth.tenant_id) as conn:
-            updated_cp = await update_counterparty_in_tx(
-                conn, auth.tenant_id, entity_id, CounterpartyUpdate(**cp_kwargs)
-            )
-            if updated_cp is None:
-                return remap_error_response(
-                    status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
-                )
-            out = serialize_counterparty_remap(
-                updated_cp.model_dump(), base_url=base_url, tz_name=tz_name
-            )
-            await enqueue_webhook_deliveries(
-                conn,
-                tenant_id=auth.tenant_id,
-                entity_type="counterparty",
-                entity_id=entity_id,
-                action="UPDATE",
-                payload=out,
-                disable_webhooks=disable_webhooks,
-            )
-        return remap_json_response(out, headers=rl_headers)
+        updated_cp = await update_counterparty_in_tx(
+            conn, auth.tenant_id, entity_id, CounterpartyUpdate(**cp_kwargs)
+        )
+        if updated_cp is None:
+            return None
+        return serialize_counterparty_remap(
+            updated_cp.model_dump(), base_url=base_url, tz_name=tz_name
+        )
 
     if entity_type == "store":
         st_p = RemapStorePayload.model_validate(raw)
@@ -1337,25 +1375,12 @@ async def remap_update_entity(
         for f in ("name", "code", "archived"):
             if f in st_p.model_fields_set:
                 wh_kwargs[f] = getattr(st_p, f)
-        async with tenant_tx(pool, auth.tenant_id) as conn:
-            updated_wh = await update_warehouse_in_tx(
-                conn, auth.tenant_id, entity_id, WarehouseUpdate(**wh_kwargs)
-            )
-            if updated_wh is None:
-                return remap_error_response(
-                    status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
-                )
-            out_wh = serialize_store_remap(updated_wh.model_dump(), base_url=base_url)
-            await enqueue_webhook_deliveries(
-                conn,
-                tenant_id=auth.tenant_id,
-                entity_type="store",
-                entity_id=entity_id,
-                action="UPDATE",
-                payload=out_wh,
-                disable_webhooks=disable_webhooks,
-            )
-        return remap_json_response(out_wh, headers=rl_headers)
+        updated_wh = await update_warehouse_in_tx(
+            conn, auth.tenant_id, entity_id, WarehouseUpdate(**wh_kwargs)
+        )
+        if updated_wh is None:
+            return None
+        return serialize_store_remap(updated_wh.model_dump(), base_url=base_url)
 
     if entity_type == "organization":
         org_p = RemapOrganizationPayload.model_validate(raw)
@@ -1368,38 +1393,25 @@ async def remap_update_entity(
         ):
             if r_key in org_p.model_fields_set:
                 org_kwargs[db_key] = getattr(org_p, r_key)
-        async with tenant_tx(pool, auth.tenant_id) as conn:
-            if org_kwargs:
-                org_stmt = (
-                    sa.update(organizations_table)
-                    .where(
-                        organizations_table.c.tenant_id == auth.tenant_id,
-                        organizations_table.c.id == entity_id,
-                    )
-                    .values(**org_kwargs)
-                    .returning(*organizations_table.c)
-                )
-            else:
-                org_stmt = sa.select(organizations_table).where(
+        if org_kwargs:
+            org_stmt = (
+                sa.update(organizations_table)
+                .where(
                     organizations_table.c.tenant_id == auth.tenant_id,
                     organizations_table.c.id == entity_id,
                 )
-            org_row = await fetch_one_sa(conn, org_stmt)
-            if org_row is None:
-                return remap_error_response(
-                    status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
-                )
-            out_org = serialize_organization_remap(org_row, base_url=base_url, tz_name=tz_name)
-            await enqueue_webhook_deliveries(
-                conn,
-                tenant_id=auth.tenant_id,
-                entity_type="organization",
-                entity_id=entity_id,
-                action="UPDATE",
-                payload=out_org,
-                disable_webhooks=disable_webhooks,
+                .values(**org_kwargs)
+                .returning(*organizations_table.c)
             )
-        return remap_json_response(out_org, headers=rl_headers)
+        else:
+            org_stmt = sa.select(organizations_table).where(
+                organizations_table.c.tenant_id == auth.tenant_id,
+                organizations_table.c.id == entity_id,
+            )
+        org_row = await fetch_one_sa(conn, org_stmt)
+        if org_row is None:
+            return None
+        return serialize_organization_remap(org_row, base_url=base_url, tz_name=tz_name)
 
     if entity_type in DOC_TYPES:
         dp = RemapDocumentPayload.model_validate(raw)
@@ -1438,85 +1450,142 @@ async def remap_update_entity(
                 )
             doc_kwargs["positions"] = pos_list
 
-        async with tenant_tx(pool, auth.tenant_id) as conn:
-            existing_doc = await docs_service.get_document_by_id(conn, auth.tenant_id, entity_id)
-            if existing_doc is None or existing_doc.doc_type != entity_type:
-                return remap_error_response(
-                    status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
-                )
-            if auth.actor_id is not None:
+        existing_doc = await docs_service.get_document_by_id(conn, auth.tenant_id, entity_id)
+        if existing_doc is None or existing_doc.doc_type != entity_type:
+            return None
+        if auth.actor_id is not None:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=existing_doc.warehouse_id,
+                entity_department_id=existing_doc.department_id,
+                shared=existing_doc.shared,
+            )
+            new_wh = doc_kwargs.get("warehouse_id")
+            if new_wh is not None and new_wh != existing_doc.warehouse_id:
                 await check_employee_abac(
                     conn,
                     tenant_id=auth.tenant_id,
                     employee_id=auth.actor_id,
-                    warehouse_id=existing_doc.warehouse_id,
+                    warehouse_id=new_wh,
                     entity_department_id=existing_doc.department_id,
                     shared=existing_doc.shared,
                 )
-                new_wh = doc_kwargs.get("warehouse_id")
-                if new_wh is not None and new_wh != existing_doc.warehouse_id:
-                    await check_employee_abac(
-                        conn,
-                        tenant_id=auth.tenant_id,
-                        employee_id=auth.actor_id,
-                        warehouse_id=new_wh,
-                        entity_department_id=existing_doc.department_id,
-                        shared=existing_doc.shared,
-                    )
-                if (
-                    existing_doc.target_wh_id is not None
-                    and existing_doc.target_wh_id != existing_doc.warehouse_id
-                ):
-                    await check_employee_abac(
-                        conn,
-                        tenant_id=auth.tenant_id,
-                        employee_id=auth.actor_id,
-                        warehouse_id=existing_doc.target_wh_id,
-                        entity_department_id=existing_doc.department_id,
-                        shared=existing_doc.shared,
-                    )
-                new_target_wh = doc_kwargs.get("target_wh_id")
-                if new_target_wh is not None and new_target_wh != existing_doc.target_wh_id:
-                    await check_employee_abac(
-                        conn,
-                        tenant_id=auth.tenant_id,
-                        employee_id=auth.actor_id,
-                        warehouse_id=new_target_wh,
-                        entity_department_id=existing_doc.department_id,
-                        shared=existing_doc.shared,
-                    )
-
-            updated_doc = await update_document_in_tx(
-                conn, auth.tenant_id, entity_id, DocumentUpdate(**doc_kwargs)
-            )
-            if updated_doc is None:
-                return remap_error_response(
-                    status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+            if (
+                existing_doc.target_wh_id is not None
+                and existing_doc.target_wh_id != existing_doc.warehouse_id
+            ):
+                await check_employee_abac(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    employee_id=auth.actor_id,
+                    warehouse_id=existing_doc.target_wh_id,
+                    entity_department_id=existing_doc.department_id,
+                    shared=existing_doc.shared,
                 )
-            d_dict = updated_doc.model_dump()
-            out = serialize_document_remap(
-                d_dict,
-                d_dict["positions"],
-                base_url=base_url,
-                tz_name=tz_name,
-                can_view_cost=auth.can_view_cost,
-            )
-            await enqueue_webhook_deliveries(
-                conn,
-                tenant_id=auth.tenant_id,
-                entity_type=entity_type,
-                entity_id=entity_id,
-                action="UPDATE",
-                payload=out,
-                disable_webhooks=disable_webhooks,
-            )
-        return remap_json_response(
-            mask_cost_fields(out, can_view_cost=auth.can_view_cost),
-            headers=rl_headers,
+            new_target_wh = doc_kwargs.get("target_wh_id")
+            if new_target_wh is not None and new_target_wh != existing_doc.target_wh_id:
+                await check_employee_abac(
+                    conn,
+                    tenant_id=auth.tenant_id,
+                    employee_id=auth.actor_id,
+                    warehouse_id=new_target_wh,
+                    entity_department_id=existing_doc.department_id,
+                    shared=existing_doc.shared,
+                )
+
+        updated_doc = await update_document_in_tx(
+            conn,
+            auth.tenant_id,
+            entity_id,
+            DocumentUpdate(**doc_kwargs),
+            disable_webhooks=disable_webhooks,
+        )
+        if updated_doc is None:
+            return None
+        d_dict = updated_doc.model_dump()
+        return serialize_document_remap(
+            d_dict,
+            d_dict["positions"],
+            base_url=base_url,
+            tz_name=tz_name,
+            can_view_cost=auth.can_view_cost,
         )
 
-    return remap_error_response(
-        status.HTTP_404_NOT_FOUND, f"Unknown entity type: {entity_type}", code=1001
+    raise BormoSkladError(f"Unknown entity type: {entity_type}", code=1001)
+
+
+@remap12_router.put("/entity/{entity_type}/{entity_id}")
+async def remap_update_entity(
+    entity_type: str,
+    entity_id: UUID,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+    x_lognex_webhook_disable: Annotated[
+        str | None, Header(alias="X-Lognex-WebHook-Disable")
+    ] = None,
+) -> Response:
+    _require_remap_scope(auth, entity_type, "write")
+    rl_headers = check_rate_limit(auth)
+    disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
+    raw_body = await request.body()
+    if len(raw_body) > MAX_BODY_BYTES:
+        return remap_error_response(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            "Request body exceeds 20 MB limit",
+            code=1070,
+            headers=rl_headers,
+        )
+    raw = cast("dict[str, Any]", orjson.loads(raw_body))
+    pool = request.app.state.db_pool
+    base_url = get_settings().base_url
+    tz_name = await _get_tenant_tz(pool, auth.tenant_id)
+
+    if (
+        entity_type
+        not in (
+            "product",
+            "variant",
+            "bundle",
+            "service",
+            "counterparty",
+            "store",
+            "organization",
+        )
+        and entity_type not in DOC_TYPES
+    ):
+        return remap_error_response(
+            status.HTTP_404_NOT_FOUND, f"Unknown entity type: {entity_type}", code=1001
+        )
+
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        out = await _update_single_remap_entity_in_tx(
+            conn,
+            auth,
+            entity_type,
+            entity_id,
+            raw,
+            base_url=base_url,
+            tz_name=tz_name,
+            disable_webhooks=disable_webhooks,
+        )
+        if out is None:
+            return remap_error_response(
+                status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
+            )
+        await enqueue_webhook_deliveries(
+            conn,
+            tenant_id=auth.tenant_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            action="UPDATE",
+            payload=out,
+            disable_webhooks=disable_webhooks,
+        )
+    return remap_json_response(
+        mask_cost_fields(out, can_view_cost=auth.can_view_cost),
+        headers=rl_headers,
     )
 
 
@@ -1550,7 +1619,9 @@ async def remap_delete_entity(
                     entity_department_id=existing_doc.department_id,
                     shared=existing_doc.shared,
                 )
-            ok = await delete_document_in_tx(conn, auth.tenant_id, entity_id)
+            ok = await delete_document_in_tx(
+                conn, auth.tenant_id, entity_id, disable_webhooks=disable_webhooks
+            )
             if not ok:
                 return remap_error_response(
                     status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
@@ -1683,7 +1754,9 @@ async def remap_bulk_delete_entities(
                         entity_department_id=existing_doc.department_id,
                         shared=existing_doc.shared,
                     )
-                ok = await delete_document_in_tx(conn, auth.tenant_id, eid)
+                ok = await delete_document_in_tx(
+                    conn, auth.tenant_id, eid, disable_webhooks=disable_webhooks
+                )
                 if not ok:
                     out.append({"errors": [{"error": "Not found", "code": 1021}]})
                     continue

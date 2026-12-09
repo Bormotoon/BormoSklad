@@ -74,6 +74,7 @@ async def create_document_in_tx(
     payload: DocumentCreate,
     *,
     block_reserved_shipment: bool = False,
+    disable_webhooks: bool = False,
 ) -> DocumentRead:
     """Create a document (idempotent by sync_id) and post it inside an existing `tenant_tx`."""
     await enforce_closed_period(
@@ -100,6 +101,7 @@ async def create_document_in_tx(
             tenant_id,
             doc,
             block_reserved_shipment=block_reserved_shipment,
+            disable_webhooks=disable_webhooks,
         )
         refreshed = await docs_repo.get_document_by_id(conn, tenant_id, doc.id)
         assert refreshed is not None
@@ -113,6 +115,7 @@ async def create_document(
     payload: DocumentCreate,
     *,
     block_reserved_shipment: bool = False,
+    disable_webhooks: bool = False,
 ) -> DocumentRead:
     """Create a document (idempotent by sync_id) and post it if `applicable=True`."""
     async with tenant_tx(pool, tenant_id) as conn:
@@ -121,6 +124,7 @@ async def create_document(
             tenant_id,
             payload,
             block_reserved_shipment=block_reserved_shipment,
+            disable_webhooks=disable_webhooks,
         )
 
 
@@ -131,6 +135,7 @@ async def update_document_in_tx(
     payload: DocumentUpdate,
     *,
     block_reserved_shipment: bool = False,
+    disable_webhooks: bool = False,
 ) -> DocumentRead | None:
     """Update a document inside an existing `tenant_tx` and re-post if applicable."""
     current = await docs_repo.get_document_by_id(conn, tenant_id, document_id)
@@ -147,7 +152,7 @@ async def update_document_in_tx(
     )
 
     if current.applicable:
-        await unpost_document_in_tx(conn, tenant_id, current)
+        await unpost_document_in_tx(conn, tenant_id, current, disable_webhooks=disable_webhooks)
 
     updated = await docs_repo.update_document_fields(conn, tenant_id, document_id, payload)
     if updated is None:
@@ -159,6 +164,7 @@ async def update_document_in_tx(
             tenant_id,
             updated,
             block_reserved_shipment=block_reserved_shipment,
+            disable_webhooks=disable_webhooks,
         )
 
     return await docs_repo.get_document_by_id(conn, tenant_id, document_id)
@@ -171,6 +177,7 @@ async def update_document(
     payload: DocumentUpdate,
     *,
     block_reserved_shipment: bool = False,
+    disable_webhooks: bool = False,
 ) -> DocumentRead | None:
     """Update a document honoring `model_fields_set` and re-posting if applicable."""
     async with tenant_tx(pool, tenant_id) as conn:
@@ -180,6 +187,7 @@ async def update_document(
             document_id,
             payload,
             block_reserved_shipment=block_reserved_shipment,
+            disable_webhooks=disable_webhooks,
         )
 
 
@@ -187,6 +195,8 @@ async def delete_document_in_tx(
     conn: AsyncConnection,
     tenant_id: UUID,
     document_id: UUID,
+    *,
+    disable_webhooks: bool = False,
 ) -> bool:
     """Unpost (if applicable) and soft-delete a document inside an existing `tenant_tx`."""
     current = await docs_repo.get_document_by_id(conn, tenant_id, document_id)
@@ -194,7 +204,7 @@ async def delete_document_in_tx(
         return False
     await enforce_closed_period(conn, tenant_id, current.doc_type, current.moment)
     if current.applicable:
-        await unpost_document_in_tx(conn, tenant_id, current)
+        await unpost_document_in_tx(conn, tenant_id, current, disable_webhooks=disable_webhooks)
     return await docs_repo.soft_delete_document(conn, tenant_id, document_id)
 
 
@@ -202,10 +212,14 @@ async def delete_document(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,
     document_id: UUID,
+    *,
+    disable_webhooks: bool = False,
 ) -> bool:
     """Unpost (if applicable) and soft-delete a document."""
     async with tenant_tx(pool, tenant_id) as conn:
-        return await delete_document_in_tx(conn, tenant_id, document_id)
+        return await delete_document_in_tx(
+            conn, tenant_id, document_id, disable_webhooks=disable_webhooks
+        )
 
 
 async def _get_tenant_settings(
@@ -306,6 +320,7 @@ async def post_document_in_tx(
     doc: DocumentRead,
     *,
     block_reserved_shipment: bool = False,
+    disable_webhooks: bool = False,
 ) -> None:
     """Post a document inside an active `tenant_tx`."""
     t0 = time.monotonic_ns()
@@ -470,12 +485,20 @@ async def post_document_in_tx(
     affected_items = list({item_id for _, item_id, _, _, _ in expanded})
     await bump_sync_state_in_tx(conn, tenant_id, doc.warehouse_id, affected_items)
     await enqueue_stock_webhook_deliveries(
-        conn, tenant_id=tenant_id, warehouse_id=doc.warehouse_id, assortment_ids=affected_items
+        conn,
+        tenant_id=tenant_id,
+        warehouse_id=doc.warehouse_id,
+        assortment_ids=affected_items,
+        disable_webhooks=disable_webhooks,
     )
     if doc.doc_type == "move" and doc.target_wh_id is not None:
         await bump_sync_state_in_tx(conn, tenant_id, doc.target_wh_id, affected_items)
         await enqueue_stock_webhook_deliveries(
-            conn, tenant_id=tenant_id, warehouse_id=doc.target_wh_id, assortment_ids=affected_items
+            conn,
+            tenant_id=tenant_id,
+            warehouse_id=doc.target_wh_id,
+            assortment_ids=affected_items,
+            disable_webhooks=disable_webhooks,
         )
     await run_matching_scenarios(
         conn,
@@ -1287,6 +1310,8 @@ async def unpost_document_in_tx(
     conn: AsyncConnection,
     tenant_id: UUID,
     doc: DocumentRead,
+    *,
+    disable_webhooks: bool = False,
 ) -> None:
     """Unpost a document: deactivate ledger revision, reverse commitments, enqueue replay."""
     if doc.doc_type == "customerorder":
@@ -1478,6 +1503,13 @@ async def unpost_document_in_tx(
             )
         for wh_id, item_ids in sync_by_wh.items():
             await bump_sync_state_in_tx(conn, tenant_id, wh_id, item_ids)
+            await enqueue_stock_webhook_deliveries(
+                conn,
+                tenant_id=tenant_id,
+                warehouse_id=wh_id,
+                assortment_ids=item_ids,
+                disable_webhooks=disable_webhooks,
+            )
 
     if releases:
         for rel in releases:

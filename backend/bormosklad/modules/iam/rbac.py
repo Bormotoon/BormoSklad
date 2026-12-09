@@ -440,14 +440,39 @@ async def list_audit_events(
     tenant_id: UUID,
     *,
     entity_type: str | None = None,
+    actor_id: UUID | None = None,
     limit: int = 100,
+    offset: int = 0,
 ) -> list[AuditEventRead]:
     async with tenant_tx(pool, tenant_id) as conn:
         stmt = sa.select(audit_events_table).where(audit_events_table.c.tenant_id == tenant_id)
         if entity_type is not None:
             stmt = stmt.where(audit_events_table.c.entity_type == entity_type)
-        stmt = stmt.order_by(audit_events_table.c.created_at.desc()).limit(limit)
+        if actor_id is not None:
+            stmt = stmt.where(audit_events_table.c.actor_id == actor_id)
+        stmt = stmt.order_by(audit_events_table.c.created_at.desc()).limit(limit).offset(offset)
         return [AuditEventRead.model_validate(r) for r in await fetch_all_sa(conn, stmt)]
+
+
+async def count_audit_events(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    entity_type: str | None = None,
+    actor_id: UUID | None = None,
+) -> int:
+    async with tenant_tx(pool, tenant_id) as conn:
+        stmt = (
+            sa.select(sa.func.count().label("cnt"))
+            .select_from(audit_events_table)
+            .where(audit_events_table.c.tenant_id == tenant_id)
+        )
+        if entity_type is not None:
+            stmt = stmt.where(audit_events_table.c.entity_type == entity_type)
+        if actor_id is not None:
+            stmt = stmt.where(audit_events_table.c.actor_id == actor_id)
+        row = await fetch_one_sa(conn, stmt)
+        return int(row["cnt"]) if row else 0
 
 
 async def create_async_task(
