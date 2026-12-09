@@ -504,3 +504,101 @@ async def test_tenant_tx_resets_context_after_commit_and_rollback(
 
             count_row = await (await conn.execute("SELECT COUNT(*) FROM departments")).fetchone()
             assert count_row == (0,)
+
+
+async def test_all_schema_tenant_tables_have_force_rls_and_zero_rows_without_context(
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+    app_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    """Dynamically verify FORCE RLS, NULLIF policy, and 0-row access for ALL tenant tables."""
+    async with admin_pool.connection() as conn:
+        tenant_tables = await (
+            await conn.execute(
+                """
+                SELECT
+                    c.relname,
+                    c.relrowsecurity,
+                    c.relforcerowsecurity
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN information_schema.columns col
+                  ON col.table_schema = n.nspname
+                 AND col.table_name = c.relname
+                 AND col.column_name = 'tenant_id'
+                WHERE n.nspname = 'public'
+                  AND c.relkind IN ('r', 'p')
+                  AND NOT c.relispartition
+                ORDER BY c.relname
+                """
+            )
+        ).fetchall()
+
+        assert len(tenant_tables) >= 45, (
+            f"Expected >= 45 tenant tables in public schema, found {len(tenant_tables)}"
+        )
+
+        policies = await (
+            await conn.execute(
+                """
+                SELECT tablename, policyname, roles, qual, with_check
+                FROM pg_policies
+                WHERE schemaname = 'public'
+                """
+            )
+        ).fetchall()
+
+        partitions = await (
+            await conn.execute(
+                """
+                SELECT
+                    c.relname,
+                    has_table_privilege('bormosklad_app', c.oid, 'SELECT'),
+                    has_table_privilege('bormosklad_app', c.oid, 'INSERT'),
+                    has_table_privilege('bormosklad_app', c.oid, 'UPDATE'),
+                    has_table_privilege('bormosklad_app', c.oid, 'DELETE')
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public'
+                  AND c.relispartition = TRUE
+                ORDER BY c.relname
+                """
+            )
+        ).fetchall()
+
+    policies_by_table: dict[str, list[tuple[str, list[str], str, str]]] = {}
+    for tbl, pol_name, roles, qual, with_check in policies:
+        policies_by_table.setdefault(str(tbl), []).append(
+            (str(pol_name), [str(r) for r in roles], str(qual or ""), str(with_check or ""))
+        )
+
+    table_names: list[str] = []
+    for raw_name, rls_enabled, force_rls in tenant_tables:
+        tbl_name = str(raw_name)
+        table_names.append(tbl_name)
+        assert bool(rls_enabled), f"{tbl_name} missing ENABLE ROW LEVEL SECURITY"
+        assert bool(force_rls), f"{tbl_name} missing FORCE ROW LEVEL SECURITY"
+
+        tbl_policies = policies_by_table.get(tbl_name, [])
+        assert tbl_policies, f"{tbl_name} has no RLS policy in pg_policies"
+        assert any(
+            ("bormosklad_app" in roles or "public" in roles) and "nullif" in qual.lower()
+            for _name, roles, qual, _wc in tbl_policies
+        ), f"{tbl_name} missing bormosklad_app RLS policy with NULLIF(...): {tbl_policies}"
+
+    for part_name, can_sel, can_ins, can_upd, can_del in partitions:
+        assert not can_sel, f"Partition {part_name} must not grant SELECT to bormosklad_app"
+        assert not can_ins, f"Partition {part_name} must not grant INSERT to bormosklad_app"
+        assert not can_upd, f"Partition {part_name} must not grant UPDATE to bormosklad_app"
+        assert not can_del, f"Partition {part_name} must not grant DELETE to bormosklad_app"
+
+    async with app_pool.connection() as app_conn:
+        for tbl_name in table_names:
+            row = await (
+                await app_conn.execute(
+                    sql.SQL("SELECT COUNT(*) FROM {}").format(sql.Identifier(tbl_name))
+                )
+            ).fetchone()
+            assert row is not None
+            assert row[0] == 0, (
+                f"Expected 0 rows without tenant context in {tbl_name}, got {row[0]}"
+            )
