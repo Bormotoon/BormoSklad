@@ -1,4 +1,4 @@
-.PHONY: help setup rust-dev lint format typecheck arch-check test-rust test-python test-integration test-all check db-up db-down migrate-lint migrate-status migrate-up run-api run-worker
+.PHONY: help setup rust-dev lint format typecheck arch-check test-rust test-python test-integration test-all check bench db-up db-down migrate-lint migrate-status migrate-up run-api run-worker
 
 UV ?= uv
 CARGO ?= cargo
@@ -50,6 +50,9 @@ test-all: test-rust ## Run all Rust and Python tests
 	$(UV) run pytest
 
 check: lint typecheck arch-check migrate-lint test-rust test-python ## Full local CI gate (run before finishing any task)
+
+bench: ## Run SLA & performance benchmarks (Rust 20k FIFO, PG18 EAV EXPLAIN, 20-way concurrency)
+	$(UV) run python scripts/bench_sla.py
 
 db-up: ## Start local PostgreSQL 18 dev container
 	docker compose -f docker-compose.dev.yml up -d --wait
