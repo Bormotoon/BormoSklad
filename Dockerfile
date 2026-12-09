@@ -4,7 +4,7 @@
 # =============================================================================
 
 # --- Stage 1: Build native Rust extension wheel (bormosklad-core) ---
-FROM rust:1.88.0-slim-bookworm AS rust-builder
+FROM rust:1.92.0-slim-bookworm AS rust-builder
 COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /uvx /usr/local/bin/
 WORKDIR /build
 RUN uv python install 3.13
