@@ -6,6 +6,7 @@ import { initVendorWidget } from "./sdk/vendorWidgetSdk";
 import { App } from "./App";
 import { LabelEditor } from "./components/LabelEditor";
 import { RefsScreen } from "./components/ErpModules";
+import { DocumentsScreen } from "./components/DocumentsScreen";
 
 describe("BormoSklad Frontend", () => {
   it("parses scientific notation and comma decimals without crashing", () => {
@@ -135,6 +136,76 @@ describe("BormoSklad Frontend", () => {
     } finally {
       window.sessionStorage.removeItem("bormosklad_access_token");
       window.location.hash = "";
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("supports all 13 document types and target_wh_id for move in DocumentsScreen", async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      return new Response(JSON.stringify({ id: "doc-1", doc_number: "MOV-1", doc_type: "move" }), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const onCreated = vi.fn();
+    try {
+      const api = new ApiClient("test-token");
+      render(
+        <DocumentsScreen
+          client={api}
+          documents={[]}
+          organizations={[{ id: "org-1", tenant_id: "t-1", name: "Org 1", inn: null }]}
+          warehouses={[
+            { id: "wh-1", tenant_id: "t-1", name: "Main WH", code: "WH1", address_storage: false, archived: false },
+            { id: "wh-2", tenant_id: "t-1", name: "Reserve WH", code: "WH2", address_storage: false, archived: false },
+          ]}
+          selectedWarehouseId="wh-1"
+          assortment={[
+            {
+              id: "item-1",
+              tenant_id: "t-1",
+              kind: "product",
+              name: "Coffee",
+              code: "C1",
+              article: null,
+              buy_price_minor: 0,
+              archived: false,
+            },
+          ]}
+          onCreated={onCreated}
+        />,
+      );
+      const typeSelect = screen.getByLabelText("Тип документа") as HTMLSelectElement;
+      const optionValues = Array.from(typeSelect.options).map((o) => o.value);
+      expect(optionValues).toEqual(
+        expect.arrayContaining([
+          "supply",
+          "demand",
+          "customerorder",
+          "purchaseorder",
+          "salesreturn",
+          "purchasereturn",
+          "move",
+          "enter",
+          "loss",
+          "inventory",
+          "processing",
+          "retaildemand",
+          "retailsalesreturn",
+        ]),
+      );
+
+      fireEvent.change(typeSelect, { target: { value: "move" } });
+      const targetSelect = screen.getByLabelText("Целевой склад");
+      fireEvent.change(targetSelect, { target: { value: "wh-2" } });
+      fireEvent.click(screen.getByRole("button", { name: "Провести" }));
+
+      await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+      const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? "{}"));
+      expect(body.doc_type).toBe("move");
+      expect(body.target_wh_id).toBe("wh-2");
+    } finally {
       vi.unstubAllGlobals();
     }
   });

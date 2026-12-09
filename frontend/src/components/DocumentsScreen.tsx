@@ -39,6 +39,7 @@ export function DocumentsScreen({
   const [docNumber, setDocNumber] = useState("DOC-001");
   const [orgId, setOrgId] = useState(organizations[0]?.id ?? "");
   const [cpId, setCpId] = useState("");
+  const [targetWhId, setTargetWhId] = useState("");
   const [printTemplate, setPrintTemplate] = useState("upd");
   const [searchTerm, setSearchTerm] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -132,6 +133,10 @@ export function DocumentsScreen({
           organization_id: effectiveOrgId,
           counterparty_id: cpId || undefined,
           warehouse_id: warehouseId,
+          target_wh_id:
+            (docType === "move" || docType === "processing") && targetWhId
+              ? targetWhId
+              : undefined,
           positions,
         },
         idemKey,
@@ -172,9 +177,32 @@ export function DocumentsScreen({
               <option value="supply">Приёмка (supply)</option>
               <option value="demand">Отгрузка (demand)</option>
               <option value="customerorder">Заказ покупателя</option>
+              <option value="purchaseorder">Заказ поставщику</option>
+              <option value="salesreturn">Возврат покупателя</option>
+              <option value="purchasereturn">Возврат поставщику</option>
               <option value="move">Перемещение</option>
               <option value="enter">Оприходование</option>
+              <option value="loss">Списание</option>
+              <option value="inventory">Инвентаризация</option>
+              <option value="processing">Производство</option>
+              <option value="retaildemand">Розничная продажа</option>
+              <option value="retailsalesreturn">Розничный возврат</option>
             </select>
+            {(docType === "move" || docType === "processing") && (
+              <select
+                aria-label="Целевой склад"
+                value={targetWhId}
+                onChange={(e) => setTargetWhId(e.target.value)}
+                className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+              >
+                <option value="">Целевой склад...</option>
+                {warehouses.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+            )}
             <input
               aria-label="Номер документа"
               value={docNumber}

@@ -329,6 +329,7 @@ export class ApiClient {
       organization_id: string;
       counterparty_id?: string;
       warehouse_id: string;
+      target_wh_id?: string;
       positions: DocumentLine[];
     },
     idempotencyKey?: string,
