@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ from bormosklad.api.app import create_app
 from bormosklad.api.auth import issue_scoped_token
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import PermissionDeniedError
+from bormosklad.core.money import MinorMoney, Qty
 from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.catalog.schemas import AssortmentCreate, WarehouseCreate
 from bormosklad.modules.catalog.service import create_assortment, create_warehouse
@@ -82,7 +84,9 @@ async def test_r4_02_r4_03_r4_04_rbac_abac_mcp_vendor_and_creds(
         wh1 = await create_warehouse(app_pool, tenant.id, WarehouseCreate(name="WH-1"))
         await create_warehouse(app_pool, tenant.id, WarehouseCreate(name="WH-2"))
         sku = await create_assortment(
-            app_pool, tenant.id, AssortmentCreate(name="SKU-1", buy_price_minor=100_0000)
+            app_pool,
+            tenant.id,
+            AssortmentCreate(name="SKU-1", buy_price_minor=MinorMoney(100_0000)),
         )
         async with tenant_tx(app_pool, tenant.id) as conn:
             org_id = uuid7()
@@ -143,7 +147,11 @@ async def test_r4_02_r4_03_r4_04_rbac_abac_mcp_vendor_and_creds(
                 department_id=dept_a,
                 shared=False,
                 positions=[
-                    DocumentLineCreate(assortment_id=sku.id, quantity=1, price_minor=200_0000)
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(200_0000),
+                    )
                 ],
             ),
         )

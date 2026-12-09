@@ -137,11 +137,12 @@ async def _request_with_retry_after(
     url: str,
     *,
     headers: dict[str, str],
-    json: Any,
+    json: Any = None,
+    params: dict[str, Any] | None = None,
     max_retries: int = 2,
 ) -> httpx.Response:
     for attempt in range(max_retries + 1):
-        resp = await client.request(method, url, headers=headers, json=json)
+        resp = await client.request(method, url, headers=headers, json=json, params=params)
         if resp.status_code == 429 and attempt < max_retries:
             retry_sec = _parse_retry_after(resp.headers.get("Retry-After"))
             await asyncio.sleep(retry_sec)

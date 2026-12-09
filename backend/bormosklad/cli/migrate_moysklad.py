@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import os
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import httpx
@@ -96,9 +96,10 @@ def parse_bulk_response_errors(resp_json: Any) -> tuple[int, list[dict[str, Any]
     if isinstance(resp_json, list):
         ok = 0
         errs: list[dict[str, Any]] = []
-        for idx, entry in enumerate(resp_json):
+        for idx, entry in enumerate(cast("list[Any]", resp_json)):
             if isinstance(entry, dict) and entry.get("errors"):
-                errs.append({"index": idx, "errors": entry["errors"]})
+                entry_dict = cast("dict[str, Any]", entry)
+                errs.append({"index": idx, "errors": entry_dict["errors"]})
             else:
                 ok += 1
         return ok, errs

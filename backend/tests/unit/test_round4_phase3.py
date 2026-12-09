@@ -81,7 +81,7 @@ async def test_r4_12_gis_mt_cdn_rejects_non_https() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         gis = HttpGisMtClient(base_url="https://markirovka.crpt.ru", token="t", client=client)
-        selected = await gis._get_cdn_host(client)
+        selected = await gis._get_cdn_host(client)  # pyright: ignore[reportPrivateUsage]
         assert selected == "https://cdn01.crpt.ru"
 
         # If only http:// is returned, fall back to self.base_url
@@ -92,7 +92,7 @@ async def test_r4_12_gis_mt_cdn_rejects_non_https() -> None:
             gis2 = HttpGisMtClient(
                 base_url="https://markirovka.crpt.ru", token="t", client=bad_client
             )
-            assert await gis2._get_cdn_host(bad_client) == "https://markirovka.crpt.ru"
+            assert await gis2._get_cdn_host(bad_client) == "https://markirovka.crpt.ru"  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.unit

@@ -63,7 +63,7 @@ async def test_r4_11_r4_12_api_webhooks_and_partitions(
             positions=[
                 DocumentLineCreate(
                     assortment_id=prod.id,
-                    quantity=Qty("5"),
+                    quantity=Qty(Decimal("5")),
                     price_minor=MinorMoney(10000),
                 )
             ],
@@ -107,7 +107,9 @@ async def test_r4_11_r4_12_api_webhooks_and_partitions(
         assert r_scenarios.json()["detail"][0]["loc"][0] == "body"
 
         # R4-11: DLQ replay on missing UUID returns 404
-        r_dlq = await client.post(f"/api/v2/integrations/dlq/{uuid7()}/replay", headers=headers)
+        r_dlq = await client.post(
+            f"/api/v2/integrations/webhooks/dlq/{uuid7()}/replay", headers=headers
+        )
         assert r_dlq.status_code == 404
 
         # R4-11: Remap PUT with wrong entity_type returns 404

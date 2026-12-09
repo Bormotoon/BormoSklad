@@ -139,6 +139,7 @@ async def test_marketplace_sync_reconciliation_and_webhook_dlq(
         dlq_id = await record_delivery_failure_to_dlq(
             app_pool, tenant.id, delivery_id, "HTTP 502 Bad Gateway"
         )
+        assert dlq_id is not None
         replayed_delivery = await replay_dlq_entry(app_pool, tenant.id, dlq_id)
         assert replayed_delivery == delivery_id
     finally:

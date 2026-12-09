@@ -18,6 +18,8 @@ from bormosklad.core.money import MinorMoney
 _CLICKHOUSE_TABLE_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
@@ -27,6 +29,8 @@ async def build_olap_profit_mart(
     tenant_id: UUID,
     from_dt: datetime,
     to_dt: datetime,
+    *,
+    allowed_warehouse_ids: Sequence[UUID] | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate monthly/SKU profitability mart (compatible with pg_duckdb / Polars)."""
     async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -74,10 +78,17 @@ async def build_olap_profit_mart(
               AND d.doc_type IN ('demand', 'retaildemand', 'salesreturn', 'retailsalesreturn')
               AND d.moment >= %s
               AND d.moment <= %s
+              AND (%s::uuid[] IS NULL OR d.warehouse_id = ANY(%s))
             GROUP BY date_trunc('month', d.moment), dl.assortment_id
             ORDER BY month_bucket ASC
             """,
-            (tenant_id, from_dt, to_dt),
+            (
+                tenant_id,
+                from_dt,
+                to_dt,
+                list(allowed_warehouse_ids) if allowed_warehouse_ids is not None else None,
+                list(allowed_warehouse_ids) if allowed_warehouse_ids is not None else [],
+            ),
         )
         rows = await cur.fetchall()
     return [

@@ -11,7 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from bormosklad.core.errors import BormoSkladError
-from bormosklad.modules.catalog.attributes import _parse_strict_bool
+from bormosklad.modules.catalog.attributes import _parse_strict_bool  # pyright: ignore[reportPrivateUsage]
 from bormosklad.modules.catalog.schemas import AssortmentUpdate
 from bormosklad.modules.docs.scenarios import ScenarioCreate, evaluate_safe_condition
 from bormosklad.modules.docs.schemas import DocumentUpdate

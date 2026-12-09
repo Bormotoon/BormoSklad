@@ -8,7 +8,7 @@ import hmac
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from bormosklad.core.config import get_settings
@@ -87,7 +87,7 @@ def verify_scoped_token(token: str) -> AuthContext:
         raise AuthenticationError("Bearer token expired")
 
     raw_scp = data.get("scp")
-    scopes = tuple(str(s) for s in raw_scp) if isinstance(raw_scp, list) else ()
+    scopes = tuple(str(s) for s in cast("list[Any]", raw_scp)) if isinstance(raw_scp, list) else ()
     return AuthContext(
         tenant_id=tenant_id,
         actor_id=actor_id,

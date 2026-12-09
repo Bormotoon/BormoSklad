@@ -17,7 +17,12 @@ from bormosklad.core.money import MinorMoney
 from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.catalog.schemas import AssortmentCreate, WarehouseCreate
 from bormosklad.modules.catalog.service import create_assortment, create_warehouse
-from bormosklad.modules.iam.rbac import create_async_task, get_async_task
+from bormosklad.modules.iam.rbac import (
+    EmployeeCreate,
+    create_async_task,
+    create_employee,
+    get_async_task,
+)
 from bormosklad.modules.iam.schemas import TenantCreate
 from bormosklad.modules.iam.service import create_tenant
 from bormosklad.modules.integrations.marketplaces.adapters import (
@@ -100,6 +105,28 @@ async def test_r4_18_r4_20_commerceml_orders_olap_and_async_tasks(
             headers={"Authorization": f"Bearer {nocost_tok}"},
         )
         assert r_olap.status_code == 200
+
+        # R5-01: OLAP endpoint works with employee actor_id + allowed_warehouse_ids ABAC
+        emp = await create_employee(
+            app_pool,
+            t_id,
+            EmployeeCreate(
+                login=f"olap-emp-{uuid7().hex[-6:]}",
+                name="OLAP Employee",
+                password="SecretPassword123!",
+                allowed_warehouse_ids=[wh.id],
+            ),
+        )
+        emp_tok = issue_scoped_token(
+            tenant_id=t_id,
+            actor_id=emp.id,
+            scopes=("*",),
+        )
+        r_emp_olap = await client.get(
+            "/api/v2/reporting/olap/profit",
+            headers={"Authorization": f"Bearer {emp_tok}"},
+        )
+        assert r_emp_olap.status_code == 200
 
     # R4-18: Marketplace incoming order sync idempotently creates customerorder with reserve
     ch = await create_marketplace_channel(

@@ -146,6 +146,7 @@ source_modules = ["bormosklad.api"]
 forbidden_modules = [
     "bormosklad.modules.iam.repository",
     "bormosklad.modules.catalog.repository",
+    "bormosklad.modules.catalog.entities_repo",
     "bormosklad.modules.docs.repository",
     "bormosklad.modules.inventory.repository",
     "bormosklad.modules.costing.repository",

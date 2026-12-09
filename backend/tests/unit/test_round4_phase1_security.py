@@ -20,7 +20,7 @@ from bormosklad.core.config import Settings
 from bormosklad.core.crypto import decrypt_credentials, encrypt_credentials
 from bormosklad.core.errors import AuthenticationError
 from bormosklad.core.observability import sanitize_log_record
-from bormosklad.modules.iam.rbac import _extract_role_scopes
+from bormosklad.modules.iam.rbac import _extract_role_scopes  # pyright: ignore[reportPrivateUsage]
 from bormosklad.modules.integrations.marketplaces.adapters import (
     WildberriesHttpAdapter,
     YandexMarketHttpAdapter,
