@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -15,6 +15,12 @@ from bormosklad.core.db import tenant_tx
 from bormosklad.core.money import MinorMoney, Qty
 from bormosklad.modules.docs.schemas import DocumentCreate, DocumentLineCreate
 from bormosklad.modules.iam.rbac import check_employee_abac
+from bormosklad.modules.retail.fiscal_adapter import (
+    FiscalAdapter,
+    FiscalReceiptRequest,
+    HttpFiscalApi10Adapter,
+    StubFiscalAdapter,
+)
 from bormosklad.modules.retail.marking import (
     GisMtClient,
     HttpGisMtClient,
@@ -57,6 +63,23 @@ def get_marking_clients(
             password=settings.local_module_password,
         )
     return online, local
+
+
+def get_fiscal_adapter() -> FiscalAdapter:
+    """Resolve Fiscal API 1.0 adapter (forbid StubFiscalAdapter in production)."""
+    settings = get_settings()
+    if settings.fiscal_api_url:
+        return HttpFiscalApi10Adapter(
+            base_url=settings.fiscal_api_url,
+            account_id=settings.fiscal_account_id,
+            signing_secret=settings.fiscal_rsa_private_key_pem or settings.secret_key,
+        )
+    if settings.env in ("development", "test"):
+        return StubFiscalAdapter(env=settings.env)
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Fiscal API adapter is not configured in production",
+    )
 
 
 pos10_router = APIRouter(prefix="/api/posap/1.0", tags=["pos1.0"])
@@ -203,9 +226,11 @@ async def pos_retail_demand(
     payload: PosSaleRequest,
     pool: DbPoolDep,
     auth: AuthDep,
-    marking_clients: tuple[GisMtClient | None, LocalModuleClient | None] = Depends(
-        get_marking_clients
-    ),
+    marking_clients: Annotated[
+        tuple[GisMtClient | None, LocalModuleClient | None],
+        Depends(get_marking_clients),
+    ],
+    fiscal_adapter: Annotated[FiscalAdapter, Depends(get_fiscal_adapter)],
 ) -> dict[str, Any]:
     if auth.actor_id is not None:
         async with tenant_tx(pool, auth.tenant_id) as conn:
@@ -313,6 +338,16 @@ async def pos_retail_demand(
                 positions=doc_lines,
             ),
         )
+        fisc_res = await fiscal_adapter.fiscalize(
+            FiscalReceiptRequest(
+                tenant_id=auth.tenant_id,
+                retail_shift_id=payload.retail_shift_id,
+                document_id=doc.id,
+                receipt_type="SELL",
+                total_minor=doc.sum_minor,
+                marking_checks=marking_results,
+            )
+        )
         receipt = await record_fiscal_receipt_in_tx(
             conn,
             auth.tenant_id,
@@ -320,6 +355,11 @@ async def pos_retail_demand(
             document_id=doc.id,
             receipt_type="SELL",
             total_minor=doc.sum_minor,
+            fn_number=fisc_res.fn_number,
+            kkt_reg_number=fisc_res.kkt_reg_number,
+            fiscal_doc_number=fisc_res.fiscal_doc_number,
+            fiscal_doc_sign=fisc_res.fiscal_doc_sign,
+            receipt_zip_b64=fisc_res.receipt_zip_b64,
             marking_check_result={"checks": marking_results},
         )
     doc_dict = doc.model_dump(mode="json")
@@ -339,6 +379,7 @@ async def pos_retail_return(
     payload: PosSaleRequest,
     pool: DbPoolDep,
     auth: AuthDep,
+    fiscal_adapter: Annotated[FiscalAdapter, Depends(get_fiscal_adapter)],
 ) -> dict[str, Any]:
     if auth.actor_id is not None:
         async with tenant_tx(pool, auth.tenant_id) as conn:
@@ -406,6 +447,15 @@ async def pos_retail_return(
                 positions=doc_lines,
             ),
         )
+        fisc_res = await fiscal_adapter.fiscalize(
+            FiscalReceiptRequest(
+                tenant_id=auth.tenant_id,
+                retail_shift_id=payload.retail_shift_id,
+                document_id=doc.id,
+                receipt_type="RETURN",
+                total_minor=doc.sum_minor,
+            )
+        )
         receipt = await record_fiscal_receipt_in_tx(
             conn,
             auth.tenant_id,
@@ -413,6 +463,11 @@ async def pos_retail_return(
             document_id=doc.id,
             receipt_type="RETURN",
             total_minor=doc.sum_minor,
+            fn_number=fisc_res.fn_number,
+            kkt_reg_number=fisc_res.kkt_reg_number,
+            fiscal_doc_number=fisc_res.fiscal_doc_number,
+            fiscal_doc_sign=fisc_res.fiscal_doc_sign,
+            receipt_zip_b64=fisc_res.receipt_zip_b64,
         )
     doc_dict = doc.model_dump(mode="json")
     if not auth.can_view_cost:

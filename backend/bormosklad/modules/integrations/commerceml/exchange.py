@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, cast
 
 import defusedxml.ElementTree as DefusedET
 from defusedxml.common import DefusedXmlException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from bormosklad.core.errors import BormoSkladError
 from bormosklad.core.money import MinorMoney, decimal_to_minor, minor_to_decimal
@@ -22,6 +22,9 @@ class CommerceMLProduct(BaseModel):
     name: str
     article: str | None = None
     price_minor: MinorMoney = MinorMoney(0)
+    barcodes: list[str] = Field(default_factory=list)
+    quantity: Decimal = Decimal("0")
+    vat_rate: int | None = None
 
 
 class CommerceMLOrder(BaseModel):
@@ -30,8 +33,24 @@ class CommerceMLOrder(BaseModel):
     sum_minor: MinorMoney
 
 
+def _parse_cml_decimal(raw: str | None, *, default: str = "0") -> Decimal:
+    text = (raw if raw is not None else default).strip().replace("\xa0", "").replace(" ", "")
+    if not text:
+        text = default
+    text = text.replace(",", ".")
+    try:
+        return Decimal(text)
+    except InvalidOperation as exc:
+        raise BormoSkladError(
+            f"Invalid numeric value in CommerceML XML: {raw!r}",
+            code=4010,
+        ) from exc
+
+
 def decode_xml_input(xml_input: str | bytes) -> str:
     if isinstance(xml_input, bytes):
+        if len(xml_input) > MAX_COMMERCEML_XML_BYTES:
+            raise BormoSkladError("CommerceML XML payload exceeds maximum allowed size", code=4010)
         head = xml_input[:256].decode("ascii", errors="ignore").lower()
         if "windows-1251" in head or "cp1251" in head:
             text = xml_input.decode("windows-1251")
@@ -43,6 +62,8 @@ def decode_xml_input(xml_input: str | bytes) -> str:
                 flags=re.IGNORECASE,
             )
         return xml_input.decode("utf-8")
+    if len(xml_input.encode("utf-8", errors="replace")) > MAX_COMMERCEML_XML_BYTES:
+        raise BormoSkladError("CommerceML XML payload exceeds maximum allowed size", code=4010)
     return xml_input
 
 
@@ -51,8 +72,6 @@ _decode_xml_input = decode_xml_input
 
 def _safe_parse_xml(xml_input: str | bytes) -> ET.Element:
     xml_text = _decode_xml_input(xml_input)
-    if len(xml_text.encode("utf-8", errors="replace")) > MAX_COMMERCEML_XML_BYTES:
-        raise BormoSkladError("CommerceML XML payload exceeds maximum allowed size", code=4010)
     try:
         return DefusedET.fromstring(xml_text)
     except DefusedXmlException as exc:
@@ -136,26 +155,47 @@ def parse_commerceml_catalog(
     """Parse CommerceML 2.0 `import.xml` (+ optional `offers.xml`)."""
     imp_root = _safe_parse_xml(import_xml)
     prices_by_id: dict[str, MinorMoney] = {}
+    qty_by_id: dict[str, Decimal] = {}
 
     if offers_xml:
         off_root = _safe_parse_xml(offers_xml)
         for off in off_root.findall(".//Предложение"):
             eid = off.findtext("Ид")
+            if not eid:
+                continue
             price_str = off.findtext(".//ЦенаЗаЕдиницу")
-            if eid and price_str:
-                prices_by_id[eid] = decimal_to_minor(Decimal(price_str))
+            if price_str:
+                prices_by_id[eid] = decimal_to_minor(_parse_cml_decimal(price_str))
+            qty_str = off.findtext("Количество")
+            if qty_str:
+                qty_by_id[eid] = _parse_cml_decimal(qty_str)
 
     products: list[CommerceMLProduct] = []
     for t in imp_root.findall(".//Товар"):
         eid = t.findtext("Ид") or ""
         name = t.findtext("Наименование") or "Unnamed"
         article = t.findtext("Артикул")
+        barcodes = [
+            bc.text.strip() for bc in t.findall(".//Штрихкод") if bc.text and bc.text.strip()
+        ]
+        vat_rate: int | None = None
+        for tax in t.findall(".//СтавкиНалогов/СтавкаНалога"):
+            tax_name = (tax.findtext("Наименование") or "").upper()
+            rate_raw = tax.findtext("Ставка")
+            if rate_raw and ("НДС" in tax_name or not tax_name):
+                rate_clean = rate_raw.strip().rstrip("%")
+                if rate_clean.isdigit():
+                    vat_rate = int(rate_clean)
+                    break
         products.append(
             CommerceMLProduct(
                 external_id=eid,
                 name=name,
                 article=article,
                 price_minor=prices_by_id.get(eid, MinorMoney(0)),
+                barcodes=barcodes,
+                quantity=qty_by_id.get(eid, Decimal("0")),
+                vat_rate=vat_rate,
             )
         )
     return products
@@ -182,7 +222,7 @@ def parse_commerceml_orders(orders_xml: str | bytes) -> list[CommerceMLOrder]:
             CommerceMLOrder(
                 external_id=eid,
                 doc_number=num,
-                sum_minor=decimal_to_minor(Decimal(s)),
+                sum_minor=decimal_to_minor(_parse_cml_decimal(s)),
             )
         )
     return out

@@ -100,9 +100,13 @@ class ClickHouseTier3Exporter:
         self,
         endpoint_url: str = "http://clickhouse:8123",
         *,
+        user: str = "",
+        password: str = "",
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.endpoint_url = endpoint_url.rstrip("/")
+        self.user = user
+        self.password = password
         self._client = client
         self._owns_client = client is None
 
@@ -129,10 +133,16 @@ class ClickHouseTier3Exporter:
         if not rows:
             return 0
         body = b"\n".join(orjson.dumps(r) for r in rows)
+        headers: dict[str, str] = {}
+        if self.user:
+            headers["X-ClickHouse-User"] = self.user
+        if self.password:
+            headers["X-ClickHouse-Key"] = self.password
         client = self._get_client()
         resp = await client.post(
             f"{self.endpoint_url}/?query=INSERT+INTO+{table}+FORMAT+JSONEachRow",
             content=body,
+            headers=headers,
         )
         resp.raise_for_status()
         return len(rows)

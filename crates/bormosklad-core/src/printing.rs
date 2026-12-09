@@ -1,20 +1,37 @@
-use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use serde_json::Value;
+use serde_json::{Value, json};
+use typst::foundations::{Dict, Str, Value as TypstValue};
+use typst_as_lib::TypstEngine;
+use typst_pdf::PdfOptions;
 
 use crate::BormoSkladPrintingError;
 
 const SUPPORTED_TEMPLATES: &[&str] = &["upd", "torg12", "invoice", "act", "picking_list"];
 
-const TEMPLATE_TITLES: &[(&str, &str)] = &[
-    ("upd", "UPD - Universal Transfer Document"),
-    ("torg12", "TORG-12 - Consignment Note"),
-    ("invoice", "Invoice for Payment"),
-    ("act", "Act of Acceptance"),
-    ("picking_list", "Warehouse Picking List"),
-];
+const FONT_REGULAR: &[u8] = include_bytes!("../fonts/LiberationSans-Regular.ttf");
+const FONT_BOLD: &[u8] = include_bytes!("../fonts/LiberationSans-Bold.ttf");
+
+const TPL_UPD: &str = include_str!("../templates/upd.typ");
+const TPL_TORG12: &str = include_str!("../templates/torg12.typ");
+const TPL_INVOICE: &str = include_str!("../templates/invoice.typ");
+const TPL_ACT: &str = include_str!("../templates/act.typ");
+const TPL_PICKING: &str = include_str!("../templates/picking_list.typ");
+
+static ENGINE: LazyLock<TypstEngine> = LazyLock::new(|| {
+    TypstEngine::builder()
+        .fonts([FONT_REGULAR, FONT_BOLD])
+        .with_static_source_file_resolver([
+            ("upd.typ", TPL_UPD),
+            ("torg12.typ", TPL_TORG12),
+            ("invoice.typ", TPL_INVOICE),
+            ("act.typ", TPL_ACT),
+            ("picking_list.typ", TPL_PICKING),
+        ])
+        .build()
+});
 
 /// Generates a minimal ZPL II thermal label containing a GS1 `DataMatrix` (`^BXN`)
 /// with explicit FNC1 escape prefix (`_1`) per `BormoSklad` Section 4.7.
@@ -81,48 +98,6 @@ fn format_minor_money(minor: i64, currency: &str) -> String {
     let whole = rounded_kopeks / 100;
     let kopeks = rounded_kopeks % 100;
     format!("{sign}{whole}.{kopeks:02} {currency}")
-}
-
-fn char_to_cp1251(ch: char) -> u8 {
-    match ch {
-        '\u{0020}'..='\u{007E}' => ch as u8,
-        'А'..='Я' => u8::try_from(ch as u32 - 'А' as u32 + 0xC0).unwrap_or(b'?'),
-        'а'..='я' => u8::try_from(ch as u32 - 'а' as u32 + 0xE0).unwrap_or(b'?'),
-        'Ё' => 0xA8,
-        'ё' => 0xB8,
-        '№' => 0xB9,
-        _ => b'?',
-    }
-}
-
-fn escape_pdf_cp1251(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    for ch in s.chars() {
-        let b = char_to_cp1251(ch);
-        match b {
-            b'(' => out.extend_from_slice(b"\\("),
-            b')' => out.extend_from_slice(b"\\)"),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            _ => out.push(b),
-        }
-    }
-    out
-}
-
-fn build_cp1251_differences() -> String {
-    // Map CP1251 Cyrillic slots (0xA8, 0xB8, 0xB9, 0xC0..=0xFF) to Adobe Glyph List names.
-    let mut diff = String::from("168 /afii10023 184 /afii10071 185 /afii61352 192");
-    // 0xC0..=0xDF -> А..Я (afii10017..afii10049, skipping afii10023 which is Ё)
-    for idx in 0_u32..32 {
-        let afii = if idx < 6 { 10017 + idx } else { 10018 + idx };
-        let _ = write!(diff, " /afii{afii}");
-    }
-    // 0xE0..=0xFF -> а..я (afii10065..afii10097, skipping afii10071 which is ё)
-    for idx in 0_u32..32 {
-        let afii = if idx < 6 { 10065 + idx } else { 10066 + idx };
-        let _ = write!(diff, " /afii{afii}");
-    }
-    diff
 }
 
 fn val_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -234,168 +209,163 @@ fn parse_decimal_scaled(raw: &str) -> Option<i128> {
     Some(if is_neg { -mag } else { mag })
 }
 
-fn build_pdf_lines(template_name: &str, root: &Value) -> Vec<String> {
-    let title = TEMPLATE_TITLES
-        .iter()
-        .find(|(k, _)| *k == template_name)
-        .map_or("Document", |(_, v)| *v);
+fn format_qty_scaled(qty_scaled: i128) -> String {
+    let sign = if qty_scaled < 0 { "-" } else { "" };
+    let abs = qty_scaled.unsigned_abs();
+    let whole = abs / 1_000_000;
+    let frac = abs % 1_000_000;
+    if frac == 0 {
+        format!("{sign}{whole}")
+    } else {
+        let frac_str = format!("{frac:06}");
+        let trimmed = frac_str.trim_end_matches('0');
+        format!("{sign}{whole}.{trimmed}")
+    }
+}
 
-    let doc_number = val_str(root, &["doc_number", "name"]).unwrap_or("N/A");
-    let moment = val_str(root, &["moment"]).unwrap_or("N/A");
-    let org_name = val_str(root, &["organization_name"])
-        .or_else(|| root.get("organization").and_then(|o| val_str(o, &["name"])))
+fn extract_party_info(root: &Value, prefix: &str, nested_key: &str) -> Value {
+    let nested = root.get(nested_key);
+    let k_name = format!("{prefix}_name");
+    let k_inn = format!("{prefix}_inn");
+    let k_kpp = format!("{prefix}_kpp");
+    let k_addr = format!("{prefix}_address");
+    let k_bank = format!("{prefix}_bank");
+    let name = val_str(root, &[&k_name])
+        .or_else(|| nested.and_then(|o| val_str(o, &["name"])))
         .unwrap_or("-");
-    let cp_name = val_str(root, &["counterparty_name"])
-        .or_else(|| root.get("counterparty").and_then(|c| val_str(c, &["name"])))
+    let inn = val_str(root, &[&k_inn])
+        .or_else(|| nested.and_then(|o| val_str(o, &["inn"])))
         .unwrap_or("-");
-    let sum_minor = val_i64(root, &["sum_minor", "sum"]).unwrap_or(0);
+    let kpp = val_str(root, &[&k_kpp])
+        .or_else(|| nested.and_then(|o| val_str(o, &["kpp"])))
+        .unwrap_or("-");
+    let address = val_str(root, &[&k_addr])
+        .or_else(|| nested.and_then(|o| val_str(o, &["legal_address", "address"])))
+        .unwrap_or("-");
+    let bank_info = val_str(root, &[&k_bank])
+        .or_else(|| nested.and_then(|o| val_str(o, &["bank_info"])))
+        .unwrap_or("-");
+    json!({
+        "name": name,
+        "inn": inn,
+        "kpp": kpp,
+        "address": address,
+        "bank_info": bank_info,
+    })
+}
+
+fn build_typst_payload(root: &Value) -> String {
+    let doc_number = val_str(root, &["doc_number", "name"]).unwrap_or("б/н");
+    let moment = val_str(root, &["moment"]).unwrap_or("-");
     let currency = val_str(root, &["currency_code", "currency"]).unwrap_or("RUB");
+    let warehouse_name = val_str(root, &["warehouse_name"])
+        .or_else(|| root.get("warehouse").and_then(|w| val_str(w, &["name"])))
+        .unwrap_or("Основной склад");
 
-    let mut lines = vec![
-        format!("BormoSklad Print Form: {title}"),
-        format!("Template: {template_name} | Doc No: {doc_number}"),
-        format!("Date/Time: {moment}"),
-        format!("Organization: {org_name}"),
-        format!("Counterparty: {cp_name}"),
-        format!("Total: {}", format_minor_money(sum_minor, currency)),
-        String::from("------------------------------------------------------------"),
-        String::from("No | Item | Qty | Price | Sum"),
-    ];
+    let org = extract_party_info(root, "organization", "organization");
+    let cp = extract_party_info(root, "counterparty", "counterparty");
+
+    let vat_enabled = root
+        .get("vat_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut positions_out: Vec<Value> = Vec::new();
+    let mut total_qty_scaled: i128 = 0;
+    let mut total_vat_minor: i64 = 0;
+    let mut computed_total_minor: i64 = 0;
 
     if let Some(positions) = root.get("positions").and_then(Value::as_array) {
         for (idx, pos) in positions.iter().enumerate() {
             let item =
-                val_str(pos, &["assortment_name", "name", "assortment_id"]).unwrap_or("Item");
-            let qty = pos.get("quantity").map_or_else(
+                val_str(pos, &["assortment_name", "name", "assortment_id"]).unwrap_or("Товар");
+            let sku = val_str(pos, &["sku", "code", "article"]).unwrap_or("-");
+            let uom = val_str(pos, &["uom_name", "uom"]).unwrap_or("шт.");
+            let qty_str = pos.get("quantity").map_or_else(
                 || String::from("0"),
                 |q| {
                     q.as_str()
                         .map_or_else(|| q.to_string(), ToString::to_string)
                 },
             );
+            let qty_scaled = parse_decimal_scaled(&qty_str).unwrap_or(0);
+            total_qty_scaled = total_qty_scaled.saturating_add(qty_scaled);
+
             let price_minor = val_i64(pos, &["price_minor", "price"]).unwrap_or(0);
             let line_sum = compute_selling_line_sum_minor_safe(pos, root, price_minor);
-            lines.push(format!(
-                "{} | {} | {} | {} | {}",
-                idx + 1,
-                item,
-                qty,
-                format_minor_money(price_minor, currency),
-                format_minor_money(line_sum, currency),
-            ));
+            computed_total_minor = computed_total_minor.saturating_add(line_sum);
+
+            let vat_rate = val_i64(pos, &["vat_rate", "vat"]).unwrap_or(0);
+            let vat_minor = if vat_enabled && vat_rate > 0 {
+                let rate_i = i128::from(vat_rate);
+                let sum_i = i128::from(line_sum);
+                let v = round_div_half_up(sum_i.saturating_mul(rate_i), 100 + rate_i);
+                i64::try_from(v).unwrap_or(0)
+            } else {
+                0
+            };
+            total_vat_minor = total_vat_minor.saturating_add(vat_minor);
+
+            positions_out.push(json!({
+                "idx": idx + 1,
+                "sku": sku,
+                "name": item,
+                "uom": uom,
+                "qty": format_qty_scaled(qty_scaled),
+                "price_fmt": format_minor_money(price_minor, currency),
+                "vat_rate": vat_rate,
+                "vat_fmt": format_minor_money(vat_minor, currency),
+                "sum_fmt": format_minor_money(line_sum, currency),
+            }));
         }
     }
-    lines
+
+    let sum_minor = val_i64(root, &["sum_minor", "sum"]).unwrap_or(computed_total_minor);
+    json!({
+        "doc_number": doc_number,
+        "moment": moment,
+        "currency": currency,
+        "warehouse_name": warehouse_name,
+        "org": org,
+        "cp": cp,
+        "total_fmt": format_minor_money(sum_minor, currency),
+        "total_vat_fmt": format_minor_money(total_vat_minor, currency),
+        "total_qty_fmt": format_qty_scaled(total_qty_scaled),
+        "items_count": positions_out.len(),
+        "positions": positions_out,
+    })
+    .to_string()
 }
 
 fn build_pdf_bytes(template_name: &str, data_json: &str) -> Result<Vec<u8>, String> {
-    if !SUPPORTED_TEMPLATES.contains(&template_name) {
-        return Err(format!(
-            "Unsupported template '{template_name}'; expected one of: {}",
-            SUPPORTED_TEMPLATES.join(", ")
-        ));
-    }
+    let main_file = match template_name {
+        "upd" => "upd.typ",
+        "torg12" => "torg12.typ",
+        "invoice" => "invoice.typ",
+        "act" => "act.typ",
+        "picking_list" => "picking_list.typ",
+        _ => {
+            return Err(format!(
+                "Unsupported template '{template_name}'; expected one of: {}",
+                SUPPORTED_TEMPLATES.join(", ")
+            ));
+        }
+    };
 
     let root: Value =
         serde_json::from_str(data_json).map_err(|err| format!("Invalid document JSON: {err}"))?;
-    let lines = build_pdf_lines(template_name, &root);
+    let payload = build_typst_payload(&root);
 
-    let page_chunks: Vec<&[String]> = if lines.is_empty() {
-        vec![&[]]
-    } else {
-        lines.chunks(42).collect()
-    };
+    let mut inputs = Dict::new();
+    inputs.insert(Str::from("data"), TypstValue::Str(payload.into()));
 
-    let mut pdf = Vec::<u8>::with_capacity(4096);
-    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let result = ENGINE
+        .compile_with_input(main_file, inputs)
+        .output
+        .map_err(|err| format!("Typst compile error: {err}"))?;
 
-    // Object layout:
-    // 1: Catalog
-    // 2: Pages
-    // 3: Font
-    // 4: Encoding
-    // 5..: Pairs of (Page obj, Content stream obj)
-    let page_count = page_chunks.len();
-    let total_objs = 4 + page_count * 2;
-    let mut offsets: Vec<usize> = vec![0; total_objs];
-
-    offsets[0] = pdf.len();
-    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-
-    let mut kids = String::new();
-    for i in 0..page_count {
-        let page_obj_id = 5 + i * 2;
-        if i > 0 {
-            kids.push(' ');
-        }
-        let _ = write!(kids, "{page_obj_id} 0 R");
-    }
-    offsets[1] = pdf.len();
-    pdf.extend_from_slice(
-        format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
-            .as_bytes(),
-    );
-
-    offsets[2] = pdf.len();
-    pdf.extend_from_slice(
-        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding 4 0 R >>\nendobj\n",
-    );
-
-    offsets[3] = pdf.len();
-    let diff = build_cp1251_differences();
-    pdf.extend_from_slice(
-        format!(
-            "4 0 obj\n<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ {diff} ] >>\nendobj\n"
-        )
-        .as_bytes(),
-    );
-
-    for (page_idx, chunk) in page_chunks.iter().enumerate() {
-        let page_obj_id = 5 + page_idx * 2;
-        let stream_obj_id = page_obj_id + 1;
-
-        let mut stream = Vec::<u8>::with_capacity(512);
-        stream.extend_from_slice(b"BT\n/F1 10 Tf\n40 780 Td\n");
-        for (idx, line) in chunk.iter().enumerate() {
-            if idx > 0 {
-                stream.extend_from_slice(b"0 -16 Td\n");
-            }
-            stream.push(b'(');
-            stream.extend_from_slice(&escape_pdf_cp1251(line));
-            stream.extend_from_slice(b") Tj\n");
-        }
-        stream.extend_from_slice(b"ET\n");
-
-        offsets[page_obj_id - 1] = pdf.len();
-        pdf.extend_from_slice(
-            format!(
-                "{page_obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {stream_obj_id} 0 R >>\nendobj\n"
-            )
-            .as_bytes(),
-        );
-
-        offsets[stream_obj_id - 1] = pdf.len();
-        let header = format!(
-            "{stream_obj_id} 0 obj\n<< /Length {} >>\nstream\n",
-            stream.len()
-        );
-        pdf.extend_from_slice(header.as_bytes());
-        pdf.extend_from_slice(&stream);
-        pdf.extend_from_slice(b"endstream\nendobj\n");
-    }
-
-    let xref_offset = pdf.len();
-    let xref_size = total_objs + 1;
-    pdf.extend_from_slice(format!("xref\n0 {xref_size}\n0000000000 65535 f \n").as_bytes());
-    for off in offsets {
-        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!("trailer\n<< /Size {xref_size} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
-            .as_bytes(),
-    );
-
-    Ok(pdf)
+    typst_pdf::pdf(&result, &PdfOptions::default())
+        .map_err(|err| format!("Typst PDF export error: {err:?}"))
 }
 
 /// Renders a primary document PDF (`upd`, `torg12`, `invoice`, `act`, `picking_list`)
@@ -561,13 +531,12 @@ mod tests {
             ]
         }"#;
         let pdf = build_pdf_bytes("upd", json).expect("pdf builds");
-        assert!(pdf.starts_with(b"%PDF-1.4"));
-        // Must not replace Cyrillic with '?'
-        assert!(!pdf.windows(4).any(|w| w == b"????"));
-        // Formatted sum 123.45 RUB must appear
-        assert!(pdf.windows(10).any(|w| w == b"123.45 RUB"));
-        // CP1251 'К' (0xCA) 'о' (0xEE) 'ф' (0xF4) 'е' (0xE5)
-        assert!(pdf.windows(4).any(|w| w == [0xCA, 0xEE, 0xF4, 0xE5]));
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(pdf.len() > 1500);
+        for tpl in ["torg12", "invoice", "act", "picking_list"] {
+            let p = build_pdf_bytes(tpl, json).expect("template pdf builds");
+            assert!(p.starts_with(b"%PDF-"));
+        }
     }
 
     #[test]

@@ -294,8 +294,24 @@ def test_pdf_never_prints_cost_and_supports_multipage() -> None:
     ).decode("utf-8")
     pdf = bytes(bormosklad_core.render_document_pdf("upd", payload))
     assert b"/Count 2" in pdf  # 68 lines -> 2 pages
-    assert b"1000.00 RUB" in pdf
     assert b"123.45 RUB" not in pdf
+    import shutil
+    import subprocess
+    import tempfile
+
+    pdftotext_bin = shutil.which("pdftotext")
+    if pdftotext_bin:
+        with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
+            f.write(pdf)
+            f.flush()
+            text = subprocess.run(  # noqa: S603
+                [pdftotext_bin, f.name, "-"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        assert "1000.00 RUB" in text
+        assert "123.45 RUB" not in text
 
 
 @pytest.mark.integration

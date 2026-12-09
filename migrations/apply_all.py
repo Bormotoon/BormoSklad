@@ -121,6 +121,7 @@ def apply_all(db_url: str) -> None:
                     GRANT USAGE ON SCHEMA public TO bormosklad_app;
                     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO bormosklad_app;
                     GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO bormosklad_app;
+                    REVOKE INSERT, UPDATE, DELETE ON TABLE tenants FROM bormosklad_app;
                     FOR part_rec IN
                         SELECT c.relname
                         FROM pg_inherits i

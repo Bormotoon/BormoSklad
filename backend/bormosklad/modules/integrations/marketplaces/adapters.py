@@ -6,6 +6,7 @@ import asyncio
 import threading
 import time
 from datetime import UTC, datetime
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote
@@ -15,6 +16,7 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 from bormosklad.core.db import tenant_tx
+from bormosklad.core.money import MinorMoney, decimal_to_minor
 from bormosklad.modules.integrations.marketplaces.state_table import (
     DirtySyncItem,
     claim_dirty_sync_batch,
@@ -33,6 +35,19 @@ if TYPE_CHECKING:
 class SyncBatchResult(BaseModel):
     succeeded: list[DirtySyncItem] = Field(default_factory=list)
     failed: list[tuple[DirtySyncItem, str]] = Field(default_factory=list)
+
+
+class MarketplaceOrderLine(BaseModel):
+    external_sku: str
+    quantity: Decimal
+    price_minor: MinorMoney = MinorMoney(0)
+
+
+class MarketplaceOrder(BaseModel):
+    external_order_id: str
+    doc_number: str
+    moment: datetime
+    lines: list[MarketplaceOrderLine] = Field(default_factory=list)
 
 
 class TokenBucket:
@@ -66,6 +81,8 @@ class MarketplaceAdapter(Protocol):
 
     async def fetch_stocks(self, external_skus: Sequence[str]) -> dict[str, int]: ...
 
+    async def fetch_new_orders(self, since: datetime | None = None) -> list[MarketplaceOrder]: ...
+
 
 class InMemoryStubAdapter:
     """Deterministic stub/mock adapter for Ozon, Wildberries, and Yandex Market."""
@@ -74,6 +91,7 @@ class InMemoryStubAdapter:
         self.provider = provider
         self.storefront: dict[str, int] = {}
         self.push_calls: int = 0
+        self.orders: list[MarketplaceOrder] = []
 
     async def push_stocks(self, items: Sequence[DirtySyncItem]) -> SyncBatchResult:
         self.push_calls += 1
@@ -85,6 +103,11 @@ class InMemoryStubAdapter:
 
     async def fetch_stocks(self, external_skus: Sequence[str]) -> dict[str, int]:
         return {sku: self.storefront.get(sku, 0) for sku in external_skus}
+
+    async def fetch_new_orders(self, since: datetime | None = None) -> list[MarketplaceOrder]:
+        if since is None:
+            return list(self.orders)
+        return [o for o in self.orders if o.moment >= since]
 
 
 def parse_retry_after(raw: str | None) -> float:
@@ -229,6 +252,48 @@ class OzonHttpAdapter:
                 await http.aclose()
         return out
 
+    async def fetch_new_orders(self, since: datetime | None = None) -> list[MarketplaceOrder]:
+        headers = {"Client-Id": self.client_id, "Api-Key": self.api_key}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=15.0)
+        flt: dict[str, Any] = {"status": "awaiting_packaging"}
+        if since is not None:
+            flt["since"] = since.astimezone(UTC).isoformat()
+        try:
+            resp = await _request_with_retry_after(
+                http,
+                "POST",
+                f"{self.base_url}/v3/posting/fbs/list",
+                headers=headers,
+                json={"dir": "ASC", "filter": flt, "limit": 100},
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Ozon fetch_new_orders failed with HTTP {resp.status_code}")
+            data: dict[str, Any] = resp.json()
+            postings = data.get("result", {}).get("postings", [])
+            orders: list[MarketplaceOrder] = []
+            for p in postings:
+                lines = [
+                    MarketplaceOrderLine(
+                        external_sku=str(pr.get("offer_id") or pr.get("sku", "")),
+                        quantity=Decimal(str(pr.get("quantity", 1))),
+                        price_minor=decimal_to_minor(Decimal(str(pr.get("price", "0")))),
+                    )
+                    for pr in p.get("products", [])
+                ]
+                orders.append(
+                    MarketplaceOrder(
+                        external_order_id=str(p["posting_number"]),
+                        doc_number=f"OZ-{p['posting_number']}",
+                        moment=datetime.now(UTC),
+                        lines=lines,
+                    )
+                )
+            return orders
+        finally:
+            if own:
+                await http.aclose()
+
 
 class WildberriesHttpAdapter:
     """Wildberries Marketplace API adapter (`PUT /api/v3/stocks/{warehouseId}`, max 1000/req)."""
@@ -316,6 +381,48 @@ class WildberriesHttpAdapter:
             if own:
                 await http.aclose()
         return out
+
+    async def fetch_new_orders(self, since: datetime | None = None) -> list[MarketplaceOrder]:
+        headers = {"Authorization": self.api_token}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=15.0)
+        params: dict[str, Any] = {"limit": 100, "next": 0}
+        if since is not None:
+            params["dateFrom"] = int(since.timestamp())
+        try:
+            resp = await _request_with_retry_after(
+                http,
+                "GET",
+                f"{self.base_url}/api/v3/orders/new",
+                headers=headers,
+                params=params,
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Wildberries fetch_new_orders failed with HTTP {resp.status_code}"
+                )
+            data: dict[str, Any] = resp.json()
+            orders: list[MarketplaceOrder] = []
+            for o in data.get("orders", []):
+                price_kopeks = int(o.get("convertedPrice", o.get("price", 0)))
+                orders.append(
+                    MarketplaceOrder(
+                        external_order_id=str(o["id"]),
+                        doc_number=f"WB-{o['id']}",
+                        moment=datetime.now(UTC),
+                        lines=[
+                            MarketplaceOrderLine(
+                                external_sku=str(o.get("article") or o.get("nmId", "")),
+                                quantity=Decimal("1"),
+                                price_minor=MinorMoney(price_kopeks * 100),
+                            )
+                        ],
+                    )
+                )
+            return orders
+        finally:
+            if own:
+                await http.aclose()
 
 
 class YandexMarketHttpAdapter:
@@ -415,6 +522,50 @@ class YandexMarketHttpAdapter:
             if own:
                 await http.aclose()
         return out
+
+    async def fetch_new_orders(self, since: datetime | None = None) -> list[MarketplaceOrder]:
+        headers = {"Authorization": f"Bearer {self.oauth_token}"}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=15.0)
+        cid_q = quote(str(self.campaign_id), safe="")
+        params: dict[str, Any] = {"status": "PROCESSING"}
+        if since is not None:
+            params["fromDate"] = since.astimezone(UTC).strftime("%d-%m-%Y")
+        try:
+            resp = await _request_with_retry_after(
+                http,
+                "GET",
+                f"{self.base_url}/campaigns/{cid_q}/orders",
+                headers=headers,
+                params=params,
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"YandexMarket fetch_new_orders failed with HTTP {resp.status_code}"
+                )
+            data: dict[str, Any] = resp.json()
+            orders: list[MarketplaceOrder] = []
+            for o in data.get("orders", []):
+                lines = [
+                    MarketplaceOrderLine(
+                        external_sku=str(it.get("offerId", "")),
+                        quantity=Decimal(str(it.get("count", 1))),
+                        price_minor=decimal_to_minor(Decimal(str(it.get("price", "0")))),
+                    )
+                    for it in o.get("items", [])
+                ]
+                orders.append(
+                    MarketplaceOrder(
+                        external_order_id=str(o["id"]),
+                        doc_number=f"YM-{o['id']}",
+                        moment=datetime.now(UTC),
+                        lines=lines,
+                    )
+                )
+            return orders
+        finally:
+            if own:
+                await http.aclose()
 
 
 async def sync_channel_batch(

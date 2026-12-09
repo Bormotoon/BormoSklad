@@ -233,6 +233,8 @@ async def record_fiscal_receipt_in_tx(
     fn_number: str = "9999078900001234",
     kkt_reg_number: str = "0000000001000001",
     fiscal_doc_number: int | None = None,
+    fiscal_doc_sign: str | None = None,
+    receipt_zip_b64: str | None = None,
     marking_check_result: dict[str, Any] | None = None,
 ) -> FiscalReceiptRead:
     """Record a fiscal receipt inside an existing `tenant_tx`."""
@@ -272,8 +274,11 @@ async def record_fiscal_receipt_in_tx(
         else:
             eff_fd = fiscal_doc_number
 
-        sign = hashlib.sha256(f"{fn_number}:{eff_fd}:{total_minor}".encode()).hexdigest()[:10]
-        zip_b64 = encode_receipt_zip_b64(
+        sign = (
+            fiscal_doc_sign
+            or hashlib.sha256(f"{fn_number}:{eff_fd}:{total_minor}".encode()).hexdigest()[:10]
+        )
+        zip_b64 = receipt_zip_b64 or encode_receipt_zip_b64(
             f"BormoSklad Fiscal Receipt\nType: {receipt_type}\n"
             f"Total minor: {total_minor}\nFD: {eff_fd}\nFP: {sign}\n"
         )
@@ -318,6 +323,8 @@ async def record_fiscal_receipt(
     fn_number: str = "9999078900001234",
     kkt_reg_number: str = "0000000001000001",
     fiscal_doc_number: int | None = None,
+    fiscal_doc_sign: str | None = None,
+    receipt_zip_b64: str | None = None,
     marking_check_result: dict[str, Any] | None = None,
 ) -> FiscalReceiptRead:
     async with tenant_tx(pool, tenant_id) as conn:
@@ -331,5 +338,7 @@ async def record_fiscal_receipt(
             fn_number=fn_number,
             kkt_reg_number=kkt_reg_number,
             fiscal_doc_number=fiscal_doc_number,
+            fiscal_doc_sign=fiscal_doc_sign,
+            receipt_zip_b64=receipt_zip_b64,
             marking_check_result=marking_check_result,
         )

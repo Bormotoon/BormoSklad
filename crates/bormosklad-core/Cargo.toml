@@ -17,6 +17,9 @@ extension-module = ["pyo3/extension-module"]
 pyo3 = "0.24"
 serde_json = "1"
 thiserror = "2.0"
+typst = "0.15"
+typst-as-lib = "0.18"
+typst-pdf = "0.15"
 
 [dev-dependencies]
 proptest = "1.6"

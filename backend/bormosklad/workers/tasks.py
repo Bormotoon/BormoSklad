@@ -10,7 +10,7 @@ import logging
 import time
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import httpx
 from psycopg import sql
@@ -19,10 +19,12 @@ from psycopg.rows import dict_row
 from bormosklad.core.config import get_settings
 from bormosklad.core.crypto import decrypt_credentials
 from bormosklad.core.db import create_db_pool, tenant_tx
+from bormosklad.core.money import Qty
 from bormosklad.core.observability import metrics_registry
 from bormosklad.core.outbox import enqueue_task
 from bormosklad.modules.costing.checkpoints import generate_monthly_checkpoint, month_start_utc
 from bormosklad.modules.costing.replay import replay_sku_from_checkpoint
+from bormosklad.modules.docs.schemas import DocumentCreate, DocumentLineCreate
 from bormosklad.modules.integrations.marketplaces.adapters import (
     MarketplaceAdapter,
     OzonHttpAdapter,
@@ -38,6 +40,8 @@ from bormosklad.modules.integrations.webhooks import (
     resolve_webhook_target,
 )
 from bormosklad.modules.inventory.repository import lock_stock_balances
+from bormosklad.modules.reporting.olap import ClickHouseTier3Exporter, build_olap_profit_mart
+from bormosklad.services.posting import create_document_in_tx
 from bormosklad.workers.app import worker_app
 
 if TYPE_CHECKING:
@@ -473,3 +477,182 @@ async def ensure_future_partitions_task(
                 )
                 created += 1
     return created
+
+
+async def sync_marketplace_orders_with_adapter(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    channel_id: UUID,
+    adapter: MarketplaceAdapter,
+    *,
+    organization_id: UUID,
+    warehouse_id: UUID,
+) -> int:
+    """Fetch new marketplace orders and idempotently create reserved customerorder docs."""
+    orders = await adapter.fetch_new_orders()
+    if not orders:
+        return 0
+    ext_skus = list({ln.external_sku for o in orders for ln in o.lines if ln.external_sku})
+    created = 0
+    async with tenant_tx(pool, tenant_id) as conn:
+        sku_map: dict[str, UUID] = {}
+        if ext_skus:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT external_sku, assortment_id
+                    FROM stock_sync_state
+                    WHERE tenant_id = %s AND channel_id = %s AND external_sku = ANY(%s)
+                    """,
+                    (tenant_id, channel_id, ext_skus),
+                )
+                sku_map = {str(r["external_sku"]): r["assortment_id"] for r in await cur.fetchall()}
+        for o in orders:
+            lines = [
+                DocumentLineCreate(
+                    assortment_id=sku_map[ln.external_sku],
+                    quantity=Qty(ln.quantity),
+                    price_minor=ln.price_minor,
+                    reserve_qty=Qty(ln.quantity),
+                )
+                for ln in o.lines
+                if ln.external_sku in sku_map
+            ]
+            if not lines:
+                continue
+            s_id = uuid5(NAMESPACE_URL, f"mp-order:{channel_id}:{o.external_order_id}")
+            await create_document_in_tx(
+                conn,
+                tenant_id,
+                DocumentCreate(
+                    doc_type="customerorder",
+                    doc_number=o.doc_number,
+                    applicable=True,
+                    organization_id=organization_id,
+                    warehouse_id=warehouse_id,
+                    sync_id=s_id,
+                    positions=lines,
+                ),
+            )
+            created += 1
+    return created
+
+
+@worker_app.task(name="integrations.sync_marketplace_orders", queue="marketplaces")
+async def sync_marketplace_orders_task(
+    tenant_id: str,
+    channel_id: str,
+    organization_id: str,
+    warehouse_id: str,
+) -> int:
+    """Procrastinate task to pull new orders from a marketplace channel."""
+    t_id = UUID(tenant_id)
+    c_id = UUID(channel_id)
+    pool = await get_worker_pool()
+    async with tenant_tx(pool, t_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT provider, credentials_json, external_warehouse_id, enabled
+            FROM marketplace_channels
+            WHERE tenant_id = %s AND id = %s
+            """,
+            (t_id, c_id),
+        )
+        row = await cur.fetchone()
+    if row is None or not bool(row["enabled"]):
+        return 0
+    adapter = _build_adapter_for_channel(row)
+    return await sync_marketplace_orders_with_adapter(
+        pool,
+        t_id,
+        c_id,
+        adapter,
+        organization_id=UUID(organization_id),
+        warehouse_id=UUID(warehouse_id),
+    )
+
+
+@worker_app.periodic(cron="30 2 * * *")
+@worker_app.task(name="reporting.export_olap_profit_tier3", queue="default")
+async def export_olap_profit_tier3_task(
+    timestamp: int = 0,  # noqa: ARG001
+    pool: AsyncConnectionPool[AsyncConnection] | None = None,
+) -> int:
+    """Periodic ClickHouse Tier 3 OLAP profit mart export when CLICKHOUSE_URL is configured."""
+    settings = get_settings()
+    if not settings.clickhouse_url:
+        return 0
+    active_pool = pool if pool is not None else await get_worker_pool()
+    async with active_pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT id FROM tenants")
+        t_ids = [r[0] for r in await cur.fetchall()]
+    end = datetime.now(UTC)
+    start = end - timedelta(days=31)
+    exported = 0
+    async with ClickHouseTier3Exporter(
+        settings.clickhouse_url,
+        user=settings.clickhouse_user,
+        password=settings.clickhouse_password,
+    ) as exporter:
+        for t_id in t_ids:
+            try:
+                rows = await build_olap_profit_mart(active_pool, t_id, start, end)
+                if rows:
+                    payload = [{"tenant_id": str(t_id), **r} for r in rows]
+                    exported += await exporter.export_rows("olap_profit_mart", payload)
+            except Exception:
+                logger.exception("Failed OLAP Tier 3 export for tenant %s", t_id)
+    return exported
+
+
+@worker_app.task(name="iam.execute_async_task", queue="default")
+async def execute_async_task(
+    tenant_id: str,
+    task_id: str,
+    pool: AsyncConnectionPool[AsyncConnection] | None = None,
+) -> str:
+    """Execute an async_tasks job, transitioning PENDING -> RUNNING -> DONE/ERROR."""
+    t_id = UUID(tenant_id)
+    a_id = UUID(task_id)
+    active_pool = pool if pool is not None else await get_worker_pool()
+    async with tenant_tx(active_pool, t_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            UPDATE async_tasks
+            SET status = 'RUNNING', updated_at = NOW()
+            WHERE tenant_id = %s AND id = %s AND status = 'PENDING'
+            RETURNING id, task_type
+            """,
+            (t_id, a_id),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        return "SKIPPED"
+
+    try:
+        task_type = str(row["task_type"])
+        if task_type == "olap_profit":
+            end = datetime.now(UTC)
+            await build_olap_profit_mart(active_pool, t_id, end - timedelta(days=30), end)
+        result_url = f"/api/v2/reporting/olap/profit?task_id={a_id}"
+        async with tenant_tx(active_pool, t_id) as conn:
+            await conn.execute(
+                """
+                UPDATE async_tasks
+                SET status = 'DONE', result_url = %s, updated_at = NOW()
+                WHERE tenant_id = %s AND id = %s
+                """,
+                (result_url, t_id, a_id),
+            )
+        return "DONE"
+    except Exception as exc:
+        async with tenant_tx(active_pool, t_id) as conn:
+            await conn.execute(
+                """
+                UPDATE async_tasks
+                SET status = 'ERROR', error_message = %s, updated_at = NOW()
+                WHERE tenant_id = %s AND id = %s
+                """,
+                (str(exc), t_id, a_id),
+            )
+        return "ERROR"

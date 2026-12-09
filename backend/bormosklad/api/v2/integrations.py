@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+import base64
+from decimal import Decimal
 from typing import Any, Literal
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from bormosklad.api.v2.deps import AuthDep, DbPoolDep, require_scope
+from bormosklad.core.config import get_settings
+from bormosklad.core.db import tenant_tx
+from bormosklad.core.money import Qty
+from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.catalog.service import list_assortment
+from bormosklad.modules.docs.schemas import DocumentCreate, DocumentLineCreate
+from bormosklad.modules.docs.service import list_documents
 from bormosklad.modules.integrations.commerceml.exchange import (
+    CommerceMLOrder,
     export_commerceml_catalog,
+    export_commerceml_orders,
     parse_commerceml_catalog,
+    parse_commerceml_orders,
 )
 from bormosklad.modules.integrations.marketplaces.state_table import (
     MarketplaceProvider,
@@ -27,7 +40,9 @@ from bormosklad.modules.integrations.webhooks import (
     list_webhooks,
     replay_dlq_entry,
 )
+from bormosklad.modules.printing.gotenberg import GotenbergOfficeAdapter
 from bormosklad.modules.printing.print_agent import generate_thermal_label
+from bormosklad.services.posting import create_document_in_tx
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
 
@@ -61,8 +76,19 @@ class ThermalLabelRequest(BaseModel):
 
 
 class CommerceMLImportRequest(BaseModel):
-    import_xml: str
+    import_xml: str | None = None
     offers_xml: str | None = None
+    import_xml_b64: str | None = None
+    offers_xml_b64: str | None = None
+    warehouse_id: UUID | None = None
+    organization_id: UUID | None = None
+
+
+class CommerceMLOrdersImportRequest(BaseModel):
+    orders_xml: str | None = None
+    orders_xml_b64: str | None = None
+    organization_id: UUID | None = None
+    warehouse_id: UUID | None = None
 
 
 @router.post(
@@ -165,10 +191,185 @@ async def api_export_commerceml(pool: DbPoolDep, auth: AuthDep) -> dict[str, str
 )
 async def api_import_commerceml(
     payload: CommerceMLImportRequest,
-    _auth: AuthDep,
+    pool: DbPoolDep,
+    auth: AuthDep,
 ) -> dict[str, Any]:
-    products = parse_commerceml_catalog(payload.import_xml, payload.offers_xml)
-    return {"parsed_count": len(products), "items": [p.model_dump(mode="json") for p in products]}
+    imp_raw: str | bytes | None = (
+        base64.b64decode(payload.import_xml_b64)
+        if payload.import_xml_b64 is not None
+        else payload.import_xml
+    )
+    if imp_raw is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="import_xml or import_xml_b64 is required",
+        )
+    off_raw: str | bytes | None = (
+        base64.b64decode(payload.offers_xml_b64)
+        if payload.offers_xml_b64 is not None
+        else payload.offers_xml
+    )
+    products = parse_commerceml_catalog(imp_raw, off_raw)
+    created = 0
+    updated = 0
+    enter_lines: list[DocumentLineCreate] = []
+    async with tenant_tx(pool, auth.tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        for prod in products:
+            ext_id = prod.external_id.strip() or prod.name
+            s_id = uuid5(NAMESPACE_URL, f"cml:{auth.tenant_id}:{ext_id}")
+            barcodes_json = [{"value": bc} for bc in prod.barcodes]
+            sale_prices_json = [{"priceType": "retail", "value": int(prod.price_minor) // 100}]
+            await cur.execute(
+                """
+                SELECT id FROM assortment
+                WHERE tenant_id = %s AND (external_code = %s OR sync_id = %s)
+                LIMIT 1
+                """,
+                (auth.tenant_id, ext_id, s_id),
+            )
+            existing = await cur.fetchone()
+            if existing is not None:
+                item_id = existing["id"]
+                await cur.execute(
+                    """
+                    UPDATE assortment
+                    SET name = %s,
+                        article = COALESCE(%s, article),
+                        sale_prices = %s::jsonb,
+                        barcodes = CASE
+                            WHEN %s::jsonb = '[]'::jsonb THEN barcodes
+                            ELSE %s::jsonb
+                        END,
+                        updated_at = NOW()
+                    WHERE tenant_id = %s AND id = %s
+                    """,
+                    (
+                        prod.name,
+                        prod.article,
+                        Jsonb(sale_prices_json),
+                        Jsonb(barcodes_json),
+                        Jsonb(barcodes_json),
+                        auth.tenant_id,
+                        item_id,
+                    ),
+                )
+                updated += 1
+            else:
+                item_id = uuid7()
+                await cur.execute(
+                    """
+                    INSERT INTO assortment (
+                        id, tenant_id, kind, name, article, external_code, sync_id,
+                        sale_prices, barcodes
+                    ) VALUES (%s, %s, 'product', %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        item_id,
+                        auth.tenant_id,
+                        prod.name,
+                        prod.article,
+                        ext_id,
+                        s_id,
+                        Jsonb(sale_prices_json),
+                        Jsonb(barcodes_json),
+                    ),
+                )
+                created += 1
+            if prod.quantity > Decimal("0"):
+                enter_lines.append(
+                    DocumentLineCreate(
+                        assortment_id=item_id,
+                        quantity=Qty(prod.quantity),
+                        price_minor=prod.price_minor,
+                    )
+                )
+
+        enter_doc_id: UUID | None = None
+        if enter_lines and payload.warehouse_id is not None and payload.organization_id is not None:
+            enter_doc = await create_document_in_tx(
+                conn,
+                auth.tenant_id,
+                DocumentCreate(
+                    doc_type="enter",
+                    doc_number=f"CML-{uuid7().hex[:8]}",
+                    applicable=True,
+                    organization_id=payload.organization_id,
+                    warehouse_id=payload.warehouse_id,
+                    positions=enter_lines,
+                ),
+            )
+            enter_doc_id = enter_doc.id
+
+    return {
+        "parsed_count": len(products),
+        "created": created,
+        "updated": updated,
+        "enter_document_id": str(enter_doc_id) if enter_doc_id else None,
+        "items": [p.model_dump(mode="json") for p in products],
+    }
+
+
+@router.get(
+    "/commerceml/orders/export",
+    dependencies=[Depends(require_scope("integrations:read"))],
+)
+async def api_export_commerceml_orders(pool: DbPoolDep, auth: AuthDep) -> dict[str, str]:
+    docs = await list_documents(pool, auth.tenant_id, doc_type="customerorder", limit=500)
+    orders = [
+        CommerceMLOrder(
+            external_id=str(d.id),
+            doc_number=d.doc_number,
+            sum_minor=d.sum_minor,
+        )
+        for d in docs
+    ]
+    return {"orders_xml": export_commerceml_orders(orders)}
+
+
+@router.post(
+    "/commerceml/orders/import",
+    dependencies=[Depends(require_scope("integrations:write"))],
+)
+async def api_import_commerceml_orders(
+    payload: CommerceMLOrdersImportRequest,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> dict[str, Any]:
+    raw: str | bytes | None = (
+        base64.b64decode(payload.orders_xml_b64)
+        if payload.orders_xml_b64 is not None
+        else payload.orders_xml
+    )
+    if raw is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="orders_xml or orders_xml_b64 is required",
+        )
+    orders = parse_commerceml_orders(raw)
+    created_ids: list[str] = []
+    if orders and payload.organization_id is not None and payload.warehouse_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            for o in orders:
+                s_id = uuid5(NAMESPACE_URL, f"cml-order:{auth.tenant_id}:{o.external_id}")
+                doc = await create_document_in_tx(
+                    conn,
+                    auth.tenant_id,
+                    DocumentCreate(
+                        doc_type="customerorder",
+                        doc_number=o.doc_number or f"CML-{uuid7().hex[:6]}",
+                        applicable=False,
+                        organization_id=payload.organization_id,
+                        warehouse_id=payload.warehouse_id,
+                        sync_id=s_id,
+                        positions=[],
+                    ),
+                )
+                created_ids.append(str(doc.id))
+    return {
+        "parsed_count": len(orders),
+        "created_ids": created_ids,
+        "orders": [o.model_dump(mode="json") for o in orders],
+    }
 
 
 @router.post(
@@ -190,3 +391,34 @@ async def api_generate_thermal_label(
         height_mm=payload.height_mm,
     )
     return Response(content=cmd, media_type="text/plain; charset=utf-8")
+
+
+class CustomOfficePrintRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    content_b64: str = Field(min_length=1)
+
+
+@router.post(
+    "/printing/custom",
+    dependencies=[Depends(require_scope("docs:read"))],
+)
+async def api_print_custom_office(
+    payload: CustomOfficePrintRequest,
+    _auth: AuthDep,
+) -> Response:
+    settings = get_settings()
+    if not settings.gotenberg_url:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gotenberg office printing is not configured (GOTENBERG_URL)",
+        )
+    try:
+        raw = base64.b64decode(payload.content_b64, validate=True)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid base64 payload",
+        ) from exc
+    async with GotenbergOfficeAdapter(settings.gotenberg_url) as adapter:
+        pdf_bytes = await adapter.convert_office_to_pdf(payload.filename, raw)
+    return Response(content=pdf_bytes, media_type="application/pdf")

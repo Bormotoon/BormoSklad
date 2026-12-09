@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import JSONResponse
@@ -27,8 +27,11 @@ from bormosklad.modules.finance.service import (
     list_counterparty_balances,
 )
 from bormosklad.modules.finance.tables import payment_articles_table
+from bormosklad.modules.iam.rbac import check_employee_abac
+from bormosklad.modules.reporting.olap import build_olap_profit_mart
 
 router = APIRouter(prefix="/finance", tags=["finance"])
+reporting_router = APIRouter(prefix="/reporting", tags=["reporting"])
 
 
 @router.post(
@@ -127,3 +130,38 @@ async def api_pnl_report(
             content={"revenue_minor": rep.revenue_minor, "expenses_minor": rep.expenses_minor},
         )
     return mask_v2_payload(rep, can_view_cost=True)
+
+
+@reporting_router.get(
+    "/olap/profit",
+    dependencies=[Depends(require_scope("finance:read"))],
+)
+async def api_olap_profit(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    from_dt: Annotated[datetime | None, Query()] = None,
+    to_dt: Annotated[datetime | None, Query()] = None,
+) -> list[dict[str, Any]]:
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            await check_employee_abac(
+                conn,
+                auth.tenant_id,
+                auth.actor_id,
+                entity_type="report_profit",
+                action="view",
+            )
+    end = to_dt or datetime.now(UTC)
+    start = from_dt or (end - timedelta(days=30))
+    rows = await build_olap_profit_mart(pool, auth.tenant_id, start, end)
+    if not auth.can_view_cost:
+        return [
+            {
+                "month": r["month"],
+                "assortment_id": r["assortment_id"],
+                "total_qty": r["total_qty"],
+                "revenue_minor": r["revenue_minor"],
+            }
+            for r in rows
+        ]
+    return rows

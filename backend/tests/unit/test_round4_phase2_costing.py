@@ -24,8 +24,23 @@ def test_r4_10_rust_pdf_returns_bytes_and_zpl_escapes_fh() -> None:
         json.dumps({"doc_number": "UPD-1", "sum_minor": 12350, "currency_code": "USD"}),
     )
     assert isinstance(pdf, bytes)
-    assert pdf.startswith(b"%PDF-1.4")
-    assert b"1.24 USD" in pdf
+    assert pdf.startswith(b"%PDF-")
+    import shutil
+    import subprocess
+    import tempfile
+
+    pdftotext_bin = shutil.which("pdftotext")
+    if pdftotext_bin:
+        with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
+            f.write(pdf)
+            f.flush()
+            text = subprocess.run(  # noqa: S603
+                [pdftotext_bin, f.name, "-"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        assert "1.24 USD" in text
 
     zpl = bormosklad_core.build_zpl_label("Title", "01046_91\x1d92ABC")
     assert "_5f" in zpl

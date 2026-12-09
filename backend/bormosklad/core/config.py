@@ -69,6 +69,19 @@ class Settings(BaseSettings):
         alias="MARKING_ALLOW_OFFLINE_STRUCTURAL_FALLBACK",
     )
 
+    # Gotenberg Office-to-PDF rendering
+    gotenberg_url: str = Field(default="", alias="GOTENBERG_URL")
+
+    # Fiscal API 1.0 / KKT / OFD
+    fiscal_api_url: str = Field(default="", alias="FISCAL_API_URL")
+    fiscal_account_id: str = Field(default="", alias="FISCAL_ACCOUNT_ID")
+    fiscal_rsa_private_key_pem: str = Field(default="", alias="FISCAL_RSA_PRIVATE_KEY_PEM")
+
+    # ClickHouse Tier 3 OLAP
+    clickhouse_url: str = Field(default="", alias="CLICKHOUSE_URL")
+    clickhouse_user: str = Field(default="", alias="CLICKHOUSE_USER")
+    clickhouse_password: str = Field(default="", alias="CLICKHOUSE_PASSWORD")
+
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> Settings:
         if self.env not in ("development", "test"):
