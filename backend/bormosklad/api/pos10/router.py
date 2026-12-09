@@ -34,6 +34,8 @@ from bormosklad.modules.retail.service import (
     RetailStoreRead,
     close_retail_shift,
     create_retail_store,
+    list_retail_shifts,
+    list_retail_stores,
     open_retail_shift,
     record_fiscal_receipt,
     record_fiscal_receipt_in_tx,
@@ -519,4 +521,47 @@ async def pos_cash_out(
         document_id=None,
         receipt_type="CASH_OUT",
         total_minor=payload.amount_minor,
+    )
+
+
+@pos10_router.get(
+    "/entity/retailstore",
+    response_model=list[RetailStoreRead],
+    dependencies=[Depends(require_scope("retail:read"))],
+)
+async def pos_list_retail_stores(pool: DbPoolDep, auth: AuthDep) -> list[RetailStoreRead]:
+    allowed_wh: list[UUID] | None = None
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            emp = await check_employee_abac(
+                conn, tenant_id=auth.tenant_id, employee_id=auth.actor_id
+            )
+            if emp.allowed_warehouse_ids:
+                allowed_wh = emp.allowed_warehouse_ids
+    return await list_retail_stores(pool, auth.tenant_id, allowed_warehouse_ids=allowed_wh)
+
+
+@pos10_router.get(
+    "/entity/retailshift",
+    response_model=list[RetailShiftRead],
+    dependencies=[Depends(require_scope("retail:read"))],
+)
+async def pos_list_retail_shifts(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    retail_store_id: UUID | None = None,
+) -> list[RetailShiftRead]:
+    allowed_wh: list[UUID] | None = None
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            emp = await check_employee_abac(
+                conn, tenant_id=auth.tenant_id, employee_id=auth.actor_id
+            )
+            if emp.allowed_warehouse_ids:
+                allowed_wh = emp.allowed_warehouse_ids
+    return await list_retail_shifts(
+        pool,
+        auth.tenant_id,
+        retail_store_id=retail_store_id,
+        allowed_warehouse_ids=allowed_wh,
     )

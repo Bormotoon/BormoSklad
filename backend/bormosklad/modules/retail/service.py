@@ -21,6 +21,8 @@ from bormosklad.core.money import MinorMoney
 from bormosklad.core.uuid7 import uuid7
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
@@ -91,6 +93,66 @@ def encode_receipt_zip_b64(receipt_text: str) -> str:
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("receipt.txt", receipt_text.encode("utf-8"))
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+async def list_retail_stores(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    allowed_warehouse_ids: Sequence[UUID] | None = None,
+) -> list[RetailStoreRead]:
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        if allowed_warehouse_ids is not None:
+            await cur.execute(
+                """
+                SELECT * FROM retail_stores
+                WHERE tenant_id = %s AND archived = FALSE AND warehouse_id = ANY(%s)
+                ORDER BY name ASC
+                """,
+                (tenant_id, list(allowed_warehouse_ids)),
+            )
+        else:
+            await cur.execute(
+                """
+                SELECT * FROM retail_stores
+                WHERE tenant_id = %s AND archived = FALSE
+                ORDER BY name ASC
+                """,
+                (tenant_id,),
+            )
+        rows = await cur.fetchall()
+    return [RetailStoreRead.model_validate(r) for r in rows]
+
+
+async def list_retail_shifts(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    retail_store_id: UUID | None = None,
+    allowed_warehouse_ids: Sequence[UUID] | None = None,
+) -> list[RetailShiftRead]:
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT rs.*
+            FROM retail_shifts AS rs
+            JOIN retail_stores AS st
+              ON st.tenant_id = rs.tenant_id AND st.id = rs.retail_store_id
+            WHERE rs.tenant_id = %s
+              AND (%s::uuid IS NULL OR rs.retail_store_id = %s)
+              AND (%s::uuid[] IS NULL OR st.warehouse_id = ANY(%s))
+            ORDER BY rs.opened_at DESC
+            """,
+            (
+                tenant_id,
+                retail_store_id,
+                retail_store_id,
+                list(allowed_warehouse_ids) if allowed_warehouse_ids is not None else None,
+                list(allowed_warehouse_ids) if allowed_warehouse_ids is not None else [],
+            ),
+        )
+        rows = await cur.fetchall()
+    return [RetailShiftRead.model_validate(r) for r in rows]
 
 
 async def create_retail_store(

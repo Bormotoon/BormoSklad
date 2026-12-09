@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import JSONResponse
@@ -25,6 +26,7 @@ from bormosklad.modules.finance.service import (
     get_cashflow_report,
     get_pnl_report,
     list_counterparty_balances,
+    list_payments,
 )
 from bormosklad.modules.finance.tables import payment_articles_table
 from bormosklad.modules.iam.rbac import check_employee_abac
@@ -66,6 +68,20 @@ async def api_list_payment_articles(
             .order_by(payment_articles_table.c.name)
         )
         return [PaymentArticleRead.model_validate(r) for r in await fetch_all_sa(conn, stmt)]
+
+
+@router.get(
+    "/payments",
+    response_model=list[PaymentRead],
+    dependencies=[Depends(require_scope("finance:read"))],
+)
+async def api_list_payments(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[PaymentRead]:
+    return await list_payments(pool, auth.tenant_id, limit=limit, offset=offset)
 
 
 @router.post(
@@ -142,18 +158,25 @@ async def api_olap_profit(
     from_dt: Annotated[datetime | None, Query()] = None,
     to_dt: Annotated[datetime | None, Query()] = None,
 ) -> list[dict[str, Any]]:
+    allowed_wh: list[UUID] | None = None
     if auth.actor_id is not None:
         async with tenant_tx(pool, auth.tenant_id) as conn:
-            await check_employee_abac(
+            emp = await check_employee_abac(
                 conn,
-                auth.tenant_id,
-                auth.actor_id,
-                entity_type="report_profit",
-                action="view",
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
             )
+            if emp.allowed_warehouse_ids:
+                allowed_wh = emp.allowed_warehouse_ids
     end = to_dt or datetime.now(UTC)
     start = from_dt or (end - timedelta(days=30))
-    rows = await build_olap_profit_mart(pool, auth.tenant_id, start, end)
+    rows = await build_olap_profit_mart(
+        pool,
+        auth.tenant_id,
+        start,
+        end,
+        allowed_warehouse_ids=allowed_wh,
+    )
     if not auth.can_view_cost:
         return [
             {

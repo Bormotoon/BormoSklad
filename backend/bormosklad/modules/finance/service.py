@@ -35,6 +35,28 @@ if TYPE_CHECKING:
     from psycopg_pool import AsyncConnectionPool
 
 
+async def list_payments(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[PaymentRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        stmt = (
+            sa.select(finance_ledger_table)
+            .where(
+                finance_ledger_table.c.tenant_id == tenant_id,
+                finance_ledger_table.c.is_active.is_(True),
+            )
+            .order_by(finance_ledger_table.c.moment.desc(), finance_ledger_table.c.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = await fetch_all_sa(conn, stmt)
+        return [PaymentRead.model_validate(r) for r in rows]
+
+
 async def create_payment_article(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,

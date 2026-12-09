@@ -30,6 +30,8 @@ from bormosklad.modules.iam.rbac import (
     create_employee,
     create_role,
     list_audit_events,
+    list_employees,
+    list_roles,
     set_closed_period,
 )
 from bormosklad.modules.iam.schemas import (
@@ -214,6 +216,15 @@ class ClosedPeriodRequest(BaseModel):
     closed_until: datetime
 
 
+@router.get(
+    "/roles",
+    response_model=list[RoleRead],
+    dependencies=[Depends(require_scope("iam:read"))],
+)
+async def api_list_roles(pool: DbPoolDep, auth: AuthDep) -> list[RoleRead]:
+    return await list_roles(pool, auth.tenant_id)
+
+
 @router.post(
     "/roles",
     response_model=RoleRead,
@@ -222,6 +233,15 @@ class ClosedPeriodRequest(BaseModel):
 )
 async def api_create_role(payload: RoleCreate, pool: DbPoolDep, auth: AuthDep) -> RoleRead:
     return await create_role(pool, auth.tenant_id, payload)
+
+
+@router.get(
+    "/employees",
+    response_model=list[EmployeeRead],
+    dependencies=[Depends(require_scope("iam:read"))],
+)
+async def api_list_employees(pool: DbPoolDep, auth: AuthDep) -> list[EmployeeRead]:
+    return await list_employees(pool, auth.tenant_id)
 
 
 @router.post(

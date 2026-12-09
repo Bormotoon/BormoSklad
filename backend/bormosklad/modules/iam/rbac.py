@@ -147,6 +147,37 @@ class AsyncTaskRead(BaseModel):
     updated_at: datetime
 
 
+async def list_roles(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+) -> list[RoleRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        stmt = (
+            sa.select(roles_table)
+            .where(roles_table.c.tenant_id == tenant_id)
+            .order_by(roles_table.c.name.asc())
+        )
+        rows = await fetch_all_sa(conn, stmt)
+        return [RoleRead.model_validate(r) for r in rows]
+
+
+async def list_employees(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+) -> list[EmployeeRead]:
+    async with tenant_tx(pool, tenant_id) as conn:
+        stmt = (
+            sa.select(employees_table)
+            .where(
+                employees_table.c.tenant_id == tenant_id,
+                employees_table.c.archived.is_(False),
+            )
+            .order_by(employees_table.c.name.asc())
+        )
+        rows = await fetch_all_sa(conn, stmt)
+        return [EmployeeRead.model_validate(r) for r in rows]
+
+
 async def create_role(
     pool: AsyncConnectionPool[AsyncConnection],
     tenant_id: UUID,

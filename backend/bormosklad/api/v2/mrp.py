@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from bormosklad.api.v2.deps import AuthDep, DbPoolDep, mask_v2_payload, require_scope
+from bormosklad.api.v2.deps import AuthDep, DbPoolDep, mask_v2_list, mask_v2_payload, require_scope
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.money import MinorMoney
 from bormosklad.modules.iam.rbac import check_employee_abac
@@ -21,6 +21,8 @@ from bormosklad.modules.mrp.service import (
     add_processing_stage,
     create_processing_plan,
     create_production_task,
+    list_processing_plans,
+    list_production_tasks,
 )
 from bormosklad.services.posting import execute_production_task
 
@@ -43,6 +45,24 @@ class ProductionTaskCreateRequest(BaseModel):
 
 class ExecuteTaskRequest(BaseModel):
     mode: Literal["weighted", "remap_equal"] = "weighted"
+
+
+@router.get(
+    "/plans",
+    response_model=list[ProcessingPlanRead],
+    dependencies=[Depends(require_scope("mrp:read"))],
+)
+@router.get(
+    "/boms",
+    response_model=list[ProcessingPlanRead],
+    dependencies=[Depends(require_scope("mrp:read"))],
+)
+async def api_list_processing_plans(
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[ProcessingPlanRead] | JSONResponse:
+    plans = await list_processing_plans(pool, auth.tenant_id)
+    return mask_v2_list(plans, can_view_cost=auth.can_view_cost)
 
 
 @router.post(
@@ -82,6 +102,32 @@ async def api_add_processing_stage(
         labor_cost_minor=payload.labor_cost_minor,
     )
     return {"id": str(sid)}
+
+
+@router.get(
+    "/tasks",
+    response_model=list[ProductionTaskRead],
+    dependencies=[Depends(require_scope("mrp:read"))],
+)
+@router.get(
+    "/production-orders",
+    response_model=list[ProductionTaskRead],
+    dependencies=[Depends(require_scope("mrp:read"))],
+)
+async def api_list_production_tasks(
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[ProductionTaskRead] | JSONResponse:
+    allowed_wh: list[UUID] | None = None
+    if auth.actor_id is not None:
+        async with tenant_tx(pool, auth.tenant_id) as conn:
+            emp = await check_employee_abac(
+                conn, tenant_id=auth.tenant_id, employee_id=auth.actor_id
+            )
+            if emp.allowed_warehouse_ids:
+                allowed_wh = emp.allowed_warehouse_ids
+    tasks = await list_production_tasks(pool, auth.tenant_id, allowed_warehouse_ids=allowed_wh)
+    return mask_v2_list(tasks, can_view_cost=auth.can_view_cost)
 
 
 @router.post(

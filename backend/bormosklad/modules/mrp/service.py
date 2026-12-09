@@ -17,6 +17,8 @@ from bormosklad.core.money import MinorMoney, Qty, qty_to_scaled_int
 from bormosklad.core.uuid7 import uuid7
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
@@ -95,6 +97,47 @@ def allocate_processing_output_costs(
 
     allocated = bormosklad_core.allocate_overhead_largest_remainder(total_cost, weights)
     return [MinorMoney(v) for v in allocated]
+
+
+async def list_processing_plans(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+) -> list[ProcessingPlanRead]:
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT * FROM processing_plans
+            WHERE tenant_id = %s AND archived = FALSE
+            ORDER BY name ASC
+            """,
+            (tenant_id,),
+        )
+        rows = await cur.fetchall()
+    return [ProcessingPlanRead.model_validate(r) for r in rows]
+
+
+async def list_production_tasks(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    allowed_warehouse_ids: Sequence[UUID] | None = None,
+) -> list[ProductionTaskRead]:
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT * FROM production_tasks
+            WHERE tenant_id = %s
+              AND (%s::uuid[] IS NULL OR warehouse_id = ANY(%s))
+            ORDER BY created_at DESC
+            """,
+            (
+                tenant_id,
+                list(allowed_warehouse_ids) if allowed_warehouse_ids is not None else None,
+                list(allowed_warehouse_ids) if allowed_warehouse_ids is not None else [],
+            ),
+        )
+        rows = await cur.fetchall()
+    return [ProductionTaskRead.model_validate(r) for r in rows]
 
 
 async def create_processing_plan(

@@ -143,8 +143,70 @@ async def test_api_v2_full_flow_with_cursor_pagination_and_idempotency(
             assert led_r.status_code == 200
             assert len(led_r.json()["items"]) == 1
 
+            # R5-05: Finance, MRP, IAM, Retail GET endpoints + cost masking
+            pay_r = await client.get("/api/v2/finance/payments", headers=headers)
+            assert pay_r.status_code == 200
+            assert isinstance(pay_r.json(), list)
+
+            plan_create = await client.post(
+                "/api/v2/mrp/plans",
+                json={
+                    "name": "Plan V2",
+                    "materials": [],
+                    "products": [],
+                    "processing_overhead_minor": 50000,
+                },
+                headers=headers,
+            )
+            assert plan_create.status_code == 201
+            plans_r = await client.get("/api/v2/mrp/plans", headers=headers)
+            assert plans_r.status_code == 200
+            assert len(plans_r.json()) == 1
+            boms_r = await client.get("/api/v2/mrp/boms", headers=headers)
+            assert boms_r.status_code == 200
+
+            nocost_tok_r = await client.post(
+                "/api/v2/iam/tokens",
+                json={"tenant_id": tenant_id, "can_view_cost": False},
+                headers=admin_headers,
+            )
+            assert nocost_tok_r.status_code == 200
+            nocost_headers = {"Authorization": f"Bearer {nocost_tok_r.json()['access_token']}"}
+            plans_nocost = await client.get("/api/v2/mrp/plans", headers=nocost_headers)
+            assert plans_nocost.status_code == 200
+            assert "processing_overhead_minor" not in plans_nocost.json()[0]
+
+            tasks_r = await client.get("/api/v2/mrp/tasks", headers=headers)
+            assert tasks_r.status_code == 200
+            po_r = await client.get("/api/v2/mrp/production-orders", headers=headers)
+            assert po_r.status_code == 200
+
+            emps_r = await client.get("/api/v2/iam/employees", headers=headers)
+            assert emps_r.status_code == 200
+            roles_r = await client.get("/api/v2/iam/roles", headers=headers)
+            assert roles_r.status_code == 200
+
+            store_create = await client.post(
+                "/api/v2/retail/stores",
+                json={"name": "POS V2", "warehouse_id": wh_id, "organization_id": org_id},
+                headers=headers,
+            )
+            assert store_create.status_code == 201
+            stores_r = await client.get("/api/v2/retail/stores", headers=headers)
+            assert stores_r.status_code == 200
+            assert len(stores_r.json()) == 1
+            shifts_r = await client.get("/api/v2/retail/shifts", headers=headers)
+            assert shifts_r.status_code == 200
+
+            pos_stores_r = await client.get("/api/posap/1.0/entity/retailstore", headers=headers)
+            assert pos_stores_r.status_code == 200
+            pos_shifts_r = await client.get("/api/posap/1.0/entity/retailshift", headers=headers)
+            assert pos_shifts_r.status_code == 200
+
     if tenant_id is not None:
         async with admin_pool.connection() as conn, conn.transaction():
+            await conn.execute("DELETE FROM retail_stores WHERE tenant_id = %s", (tenant_id,))
+            await conn.execute("DELETE FROM processing_plans WHERE tenant_id = %s", (tenant_id,))
             await conn.execute("DELETE FROM fifo_cost_layers WHERE tenant_id = %s", (tenant_id,))
             await conn.execute("DELETE FROM stock_ledger WHERE tenant_id = %s", (tenant_id,))
             await conn.execute("DELETE FROM stock_balances WHERE tenant_id = %s", (tenant_id,))
