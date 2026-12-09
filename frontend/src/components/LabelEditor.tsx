@@ -165,33 +165,70 @@ export function LabelEditor({ client }: { client: ApiClient }) {
         </label>
       </div>
 
-      <div className="rounded-xl border border-slate-200 bg-slate-950 p-4 text-slate-100 shadow-sm">
-        <div className="mb-2 flex items-center justify-between">
-          <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Команды принтера ({lang.toUpperCase()})
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCopy()}
-              className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-xs hover:bg-slate-800"
+      <div className="space-y-4">
+        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="mb-2 flex items-center justify-between text-xs text-slate-500">
+            <span className="font-semibold uppercase tracking-wider">
+              Превью этикетки ({widthMm} × {heightMm} мм)
+            </span>
+            <span>{dpi} DPI</span>
+          </div>
+          <div className="flex items-center justify-center overflow-auto rounded-lg border border-dashed border-slate-300 bg-slate-50 p-4">
+            <div
+              data-testid="label-preview-canvas"
+              style={{
+                width: `${Math.min(340, widthMm * 4)}px`,
+                height: `${Math.min(260, heightMm * 4)}px`,
+                backgroundImage:
+                  "linear-gradient(to right, rgba(148,163,184,0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.22) 1px, transparent 1px)",
+                backgroundSize: "16px 16px",
+              }}
+              className="flex flex-col justify-between rounded border border-slate-400 bg-white p-3 text-slate-900 shadow-inner"
             >
-              <Copy className="h-3.5 w-3.5" />
-              {copied ? "Скопировано" : "Копировать"}
-            </button>
-            <button
-              type="button"
-              onClick={handleDownload}
-              className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-xs hover:bg-slate-800"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Скачать
-            </button>
+              <div className="truncate text-xs font-bold">{title || "Без названия"}</div>
+              <div className="flex items-center justify-between gap-2">
+                {barcodeType !== "price_tag" ? (
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center border border-slate-800 bg-slate-900 text-[9px] font-mono text-white">
+                    {barcodeType === "datamatrix" ? "DM" : barcodeType.toUpperCase()}
+                  </div>
+                ) : (
+                  <div className="text-[10px] text-slate-400">ЦЕННИК</div>
+                )}
+                <div className="text-right font-mono text-sm font-bold">{price || "0.00 ₽"}</div>
+              </div>
+              <div className="truncate font-mono text-[10px] text-slate-600">{barcode}</div>
+            </div>
           </div>
         </div>
-        <pre className="max-h-80 overflow-auto whitespace-pre-wrap font-mono text-xs text-emerald-300">
-          {commands}
-        </pre>
+
+        <div className="rounded-xl border border-slate-200 bg-slate-950 p-4 text-slate-100 shadow-sm">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Команды принтера ({lang.toUpperCase()})
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopy()}
+                className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-xs hover:bg-slate-800"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                {copied ? "Скопировано" : "Копировать"}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownload}
+                className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-xs hover:bg-slate-800"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Скачать
+              </button>
+            </div>
+          </div>
+          <pre className="max-h-80 overflow-auto whitespace-pre-wrap font-mono text-xs text-emerald-300">
+            {commands}
+          </pre>
+        </div>
       </div>
     </div>
   );

@@ -46,6 +46,24 @@ type RoutePath =
 
 const TOKEN_STORAGE_KEY = "bormosklad_access_token";
 
+const VALID_TABS: readonly RoutePath[] = [
+  "catalog",
+  "docs",
+  "labels",
+  "refs",
+  "finance",
+  "mrp",
+  "retail",
+  "integrations",
+  "iam",
+];
+
+function readTabFromHash(): RoutePath {
+  if (typeof window === "undefined") return "catalog";
+  const raw = window.location.hash.replace(/^#\/?/, "");
+  return (VALID_TABS as readonly string[]).includes(raw) ? (raw as RoutePath) : "catalog";
+}
+
 export function App() {
   const [tenantId, setTenantId] = useState("");
   const [login, setLogin] = useState("admin");
@@ -54,7 +72,7 @@ export function App() {
   const [token, setToken] = useState<string | null>(() =>
     typeof window !== "undefined" ? window.sessionStorage.getItem(TOKEN_STORAGE_KEY) : null,
   );
-  const [tab, setTab] = useState<RoutePath>("catalog");
+  const [tab, setTab] = useState<RoutePath>(() => readTabFromHash());
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [selectedWh, setSelectedWh] = useState<string>("");
   const [organizations, setOrganizations] = useState<Organization[]>([]);
@@ -74,13 +92,29 @@ export function App() {
     [token, handleLogout],
   );
 
+  const navigateTab = useCallback((next: RoutePath) => {
+    setTab(next);
+    if (typeof window !== "undefined") {
+      const targetHash = `#/${next}`;
+      if (window.location.hash !== targetHash) {
+        window.location.hash = targetHash;
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const onHashChange = () => setTab(readTabFromHash());
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
   const refreshStatic = useCallback(async () => {
     if (!client) return;
     try {
       const [whs, orgs, cps, items, docs] = await Promise.all([
         client.listWarehouses(),
         client.listOrganizations(),
-        client.listCounterparties().catch(() => []),
+        client.listCounterparties(),
         client.listAssortment(),
         client.listDocuments(),
       ]);
@@ -111,7 +145,7 @@ export function App() {
     void Promise.all([
       client.listWarehouses(),
       client.listOrganizations(),
-      client.listCounterparties().catch(() => []),
+      client.listCounterparties(),
       client.listAssortment(),
       client.listDocuments(),
     ])
@@ -228,7 +262,7 @@ export function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setTab(item.id)}
+                  onClick={() => navigateTab(item.id)}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium ${
                     tab === item.id
                       ? "bg-slate-900 text-white"
@@ -301,14 +335,34 @@ export function App() {
         {tab === "labels" && <LabelEditor client={client} />}
         {tab === "refs" && (
           <RefsScreen
+            client={client}
             warehouses={warehouses}
+            organizations={organizations}
+            counterparties={counterparties}
+            onCreated={() => void refreshStatic()}
+          />
+        )}
+        {tab === "finance" && (
+          <FinanceScreen
+            client={client}
             organizations={organizations}
             counterparties={counterparties}
           />
         )}
-        {tab === "finance" && <FinanceScreen client={client} />}
-        {tab === "mrp" && <MrpScreen client={client} />}
-        {tab === "retail" && <RetailScreen client={client} />}
+        {tab === "mrp" && (
+          <MrpScreen
+            client={client}
+            warehouses={warehouses}
+            organizations={organizations}
+          />
+        )}
+        {tab === "retail" && (
+          <RetailScreen
+            client={client}
+            warehouses={warehouses}
+            organizations={organizations}
+          />
+        )}
         {tab === "integrations" && <IntegrationsScreen client={client} />}
         {tab === "iam" && <IamScreen client={client} />}
       </main>

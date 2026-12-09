@@ -68,26 +68,37 @@ export interface DocumentRecord {
 
 export interface PaymentRecord {
   id: string;
-  payment_type: string;
+  doc_type: "paymentin" | "paymentout" | "cashin" | "cashout";
+  doc_number: string;
   direction: number;
   amount_minor: number;
   moment: string;
   counterparty_id: string | null;
+  purpose: string | null;
+}
+
+export interface PaymentArticleRecord {
+  id: string;
+  name: string;
+  kind: "INCOME" | "EXPENSE" | "BOTH";
 }
 
 export interface BomRecord {
   id: string;
   name: string;
-  output_assortment_id: string;
-  output_quantity: string;
+  code: string | null;
+  processing_overhead_minor?: number;
 }
 
 export interface ProductionOrderRecord {
   id: string;
-  doc_number: string;
-  bom_id: string;
-  quantity: string;
+  plan_id: string;
+  warehouse_id: string;
+  target_wh_id: string;
+  organization_id: string;
   status: string;
+  volume: string;
+  created_at: string;
 }
 
 export interface RetailStoreRecord {
@@ -95,6 +106,29 @@ export interface RetailStoreRecord {
   name: string;
   warehouse_id: string;
   organization_id: string;
+}
+
+export interface RetailShiftRecord {
+  id: string;
+  retail_store_id: string;
+  status: "OPEN" | "CLOSED";
+  opened_at: string;
+  closed_at: string | null;
+  opening_cash_minor: number;
+  closing_cash_minor: number | null;
+}
+
+export interface WarehouseSlotRecord {
+  id: string;
+  warehouse_id: string;
+  code: string;
+  zone: string | null;
+}
+
+export interface RoleRecord {
+  id: string;
+  name: string;
+  can_view_cost: boolean;
 }
 
 export interface WebhookRecord {
@@ -240,7 +274,7 @@ export class ApiClient {
     let cursor: string | null = null;
     for (let i = 0; i < 50; i++) {
       const params = new URLSearchParams({ limit: String(limit) });
-      if (cursor) params.set("cursor", cursor);
+      if (cursor) params.set("after_id", cursor);
       const page = await this.request<{ items: AssortmentItem[]; next_cursor?: string | null }>(
         `/catalog/assortment?${params.toString()}`,
       );
@@ -276,7 +310,7 @@ export class ApiClient {
     for (let i = 0; i < 50; i++) {
       const params = new URLSearchParams({ limit: "200" });
       if (docType) params.set("doc_type", docType);
-      if (cursor) params.set("cursor", cursor);
+      if (cursor) params.set("after_id", cursor);
       const page = await this.request<{ items: DocumentRecord[]; next_cursor?: string | null }>(
         `/documents?${params.toString()}`,
       );
@@ -308,6 +342,24 @@ export class ApiClient {
 
   trashDocument(documentId: string): Promise<void> {
     return this.request(`/documents/${encodeURIComponent(documentId)}/trash`, { method: "POST" });
+  }
+
+  updateDocumentApplicable(documentId: string, applicable: boolean): Promise<DocumentRecord> {
+    return this.request(`/documents/${encodeURIComponent(documentId)}`, {
+      method: "PUT",
+      body: JSON.stringify({ applicable }),
+    });
+  }
+
+  createInventorySlot(payload: {
+    warehouse_id: string;
+    code: string;
+    zone?: string;
+  }): Promise<WarehouseSlotRecord> {
+    return this.request("/inventory/slots", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   async openPrintPdf(documentId: string, template = "upd"): Promise<void> {
@@ -357,6 +409,36 @@ export class ApiClient {
     return this.request("/finance/payments");
   }
 
+  createPayment(payload: {
+    doc_type: "paymentin" | "paymentout" | "cashin" | "cashout";
+    doc_number: string;
+    organization_id: string;
+    counterparty_id?: string;
+    article_id?: string;
+    amount_minor: number;
+    purpose?: string;
+    applicable?: boolean;
+  }): Promise<PaymentRecord> {
+    return this.request("/finance/payments", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listPaymentArticles(): Promise<PaymentArticleRecord[]> {
+    return this.request("/finance/articles");
+  }
+
+  createPaymentArticle(payload: {
+    name: string;
+    kind: "INCOME" | "EXPENSE" | "BOTH";
+  }): Promise<PaymentArticleRecord> {
+    return this.request("/finance/articles", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
   getPnlReport(): Promise<Record<string, number>> {
     return this.request("/finance/pnl");
   }
@@ -366,24 +448,112 @@ export class ApiClient {
   }
 
   listBoms(): Promise<BomRecord[]> {
-    return this.request("/mrp/boms");
+    return this.request("/mrp/plans");
+  }
+
+  createProcessingPlan(payload: {
+    name: string;
+    code?: string;
+    processing_overhead_minor?: number;
+  }): Promise<BomRecord> {
+    return this.request("/mrp/plans", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   listProductionOrders(): Promise<ProductionOrderRecord[]> {
-    return this.request("/mrp/production-orders");
+    return this.request("/mrp/tasks");
+  }
+
+  createProductionTask(payload: {
+    plan_id: string;
+    warehouse_id: string;
+    target_wh_id: string;
+    organization_id: string;
+    volume: string;
+  }): Promise<ProductionOrderRecord> {
+    return this.request("/mrp/tasks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  executeProductionTask(taskId: string): Promise<ProductionOrderRecord> {
+    return this.request(`/mrp/tasks/${encodeURIComponent(taskId)}/execute`, {
+      method: "POST",
+    });
   }
 
   listRetailStores(): Promise<RetailStoreRecord[]> {
     return this.request("/retail/stores");
   }
 
+  createRetailStore(payload: {
+    name: string;
+    warehouse_id: string;
+    organization_id: string;
+  }): Promise<RetailStoreRecord> {
+    return this.request("/retail/stores", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listRetailShifts(): Promise<RetailShiftRecord[]> {
+    return this.request("/retail/shifts");
+  }
+
+  openRetailShift(payload: {
+    retail_store_id: string;
+    opening_cash_minor: number;
+  }): Promise<RetailShiftRecord> {
+    return this.request("/retail/shifts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  closeRetailShift(shiftId: string, closingCashMinor: number): Promise<RetailShiftRecord> {
+    return this.request(`/retail/shifts/${encodeURIComponent(shiftId)}/close`, {
+      method: "POST",
+      body: JSON.stringify({ closing_cash_minor: closingCashMinor }),
+    });
+  }
+
   listWebhooks(): Promise<WebhookRecord[]> {
     return this.request("/integrations/webhooks");
   }
 
-  replayDlq(dlqId: string): Promise<{ delivery_id: string }> {
-    return this.request(`/integrations/dlq/${encodeURIComponent(dlqId)}/replay`, {
+  createWebhook(payload: {
+    entity_type: string;
+    action: "CREATE" | "UPDATE" | "DELETE";
+    url: string;
+  }): Promise<WebhookRecord> {
+    return this.request("/integrations/webhooks", {
       method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  exportCommerceMl(): Promise<{ import_xml: string; offers_xml: string }> {
+    return this.request("/integrations/commerceml/export");
+  }
+
+  replayDlq(dlqId: string): Promise<{ delivery_id: string }> {
+    return this.request(`/integrations/webhooks/dlq/${encodeURIComponent(dlqId)}/replay`, {
+      method: "POST",
+    });
+  }
+
+  listRoles(): Promise<RoleRecord[]> {
+    return this.request("/iam/roles");
+  }
+
+  createRole(payload: { name: string; can_view_cost: boolean }): Promise<RoleRecord> {
+    return this.request("/iam/roles", {
+      method: "POST",
+      body: JSON.stringify(payload),
     });
   }
 
@@ -391,7 +561,27 @@ export class ApiClient {
     return this.request("/iam/employees");
   }
 
+  createEmployee(payload: {
+    name: string;
+    login: string;
+    password?: string;
+    role_id?: string;
+    can_view_cost?: boolean;
+  }): Promise<EmployeeRecord> {
+    return this.request("/iam/employees", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  setClosedPeriod(payload: { doc_type: string; closed_until: string }): Promise<void> {
+    return this.request("/iam/closed-periods", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
   listAuditEvents(): Promise<AuditEventRecord[]> {
-    return this.request("/iam/audit-events");
+    return this.request("/iam/audit");
   }
 }

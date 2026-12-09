@@ -343,6 +343,24 @@ export function DocumentsScreen({
                 <span className="font-mono text-slate-800">{formatMinorMoney(d.sum_minor)}</span>
                 <button
                   type="button"
+                  onClick={() =>
+                    void client
+                      .updateDocumentApplicable(d.id, !d.applicable)
+                      .then(onCreated)
+                      .catch((err: unknown) =>
+                        setError(err instanceof Error ? err.message : String(err)),
+                      )
+                  }
+                  className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                    d.applicable
+                      ? "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                      : "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                  }`}
+                >
+                  {d.applicable ? "Распровести" : "Провести"}
+                </button>
+                <button
+                  type="button"
                   onClick={() => void client.openPrintPdf(d.id, printTemplate)}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >

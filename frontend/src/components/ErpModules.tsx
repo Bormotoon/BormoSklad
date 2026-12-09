@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   ApiClient,
   AuditEventRecord,
@@ -6,33 +6,142 @@ import type {
   Counterparty,
   EmployeeRecord,
   Organization,
+  PaymentArticleRecord,
   PaymentRecord,
   ProductionOrderRecord,
+  RetailShiftRecord,
   RetailStoreRecord,
+  RoleRecord,
   Warehouse,
   WebhookRecord,
 } from "../api/client";
 import { formatMinorMoney } from "../api/client";
 
-export function FinanceScreen({ client }: { client: ApiClient }) {
+function ErrorAlert({ message }: { message: string | null }) {
+  if (!message) return null;
+  return (
+    <div
+      role="alert"
+      className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+    >
+      {message}
+    </div>
+  );
+}
+
+export function FinanceScreen({
+  client,
+  organizations,
+  counterparties,
+}: {
+  client: ApiClient;
+  organizations: Organization[];
+  counterparties: Counterparty[];
+}) {
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
+  const [articles, setArticles] = useState<PaymentArticleRecord[]>([]);
   const [pnl, setPnl] = useState<Record<string, number> | null>(null);
   const [cashflow, setCashflow] = useState<Record<string, number> | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    void Promise.all([
-      client.listPayments().catch(() => []),
-      client.getPnlReport().catch(() => null),
-      client.getCashflowReport().catch(() => null),
-    ]).then(([p, pl, cf]) => {
+  const [artName, setArtName] = useState("");
+  const [artKind, setArtKind] = useState<"INCOME" | "EXPENSE" | "BOTH">("EXPENSE");
+
+  const [docType, setDocType] = useState<"paymentin" | "paymentout" | "cashin" | "cashout">(
+    "paymentin",
+  );
+  const [docNumber, setDocNumber] = useState("PAY-001");
+  const [orgId, setOrgId] = useState(organizations[0]?.id ?? "");
+  const [cpId, setCpId] = useState("");
+  const [articleId, setArticleId] = useState("");
+  const [amountRub, setAmountRub] = useState("1000.00");
+
+  const effectiveOrgId = orgId || organizations[0]?.id || "";
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [p, a, pl, cf] = await Promise.all([
+        client.listPayments(),
+        client.listPaymentArticles(),
+        client.getPnlReport(),
+        client.getCashflowReport(),
+      ]);
       setPayments(p);
+      setArticles(a);
       setPnl(pl);
       setCashflow(cf);
-    });
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   }, [client]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([
+      client.listPayments(),
+      client.listPaymentArticles(),
+      client.getPnlReport(),
+      client.getCashflowReport(),
+    ])
+      .then(([p, a, pl, cf]) => {
+        if (cancelled) return;
+        setPayments(p);
+        setArticles(a);
+        setPnl(pl);
+        setCashflow(cf);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
+
+  const handleCreateArticle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!artName.trim()) return;
+    try {
+      await client.createPaymentArticle({ name: artName.trim(), kind: artKind });
+      setArtName("");
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCreatePayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectiveOrgId) {
+      setError("Сначала создайте организацию.");
+      return;
+    }
+    const rub = Number(amountRub.replace(",", "."));
+    if (!Number.isFinite(rub) || rub <= 0) {
+      setError("Введите корректную сумму платежа > 0.");
+      return;
+    }
+    try {
+      await client.createPayment({
+        doc_type: docType,
+        doc_number: docNumber.trim() || "PAY-001",
+        organization_id: effectiveOrgId,
+        counterparty_id: cpId || undefined,
+        article_id: articleId || undefined,
+        amount_minor: Math.round(rub * 10_000),
+        applicable: true,
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   return (
     <div className="space-y-4">
+      <ErrorAlert message={error} />
       <div className="grid gap-4 md:grid-cols-2">
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <h3 className="text-sm font-semibold text-slate-700">ОПиУ (P&amp;L)</h3>
@@ -50,12 +159,133 @@ export function FinanceScreen({ client }: { client: ApiClient }) {
           <p className="text-sm">Расход: {formatMinorMoney(cashflow?.outflow_minor)}</p>
         </div>
       </div>
+
+      <div className="grid gap-4 md:grid-cols-2">
+        <form
+          onSubmit={(e) => void handleCreateArticle(e)}
+          className="space-y-2 rounded-xl border border-slate-200 bg-white p-4"
+        >
+          <h3 className="text-sm font-semibold text-slate-700">
+            Создать статью ДДС ({articles.length})
+          </h3>
+          <div className="flex flex-wrap gap-2">
+            <input
+              aria-label="Название статьи ДДС"
+              value={artName}
+              onChange={(e) => setArtName(e.target.value)}
+              placeholder="Аренда / Выручка"
+              className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+            />
+            <select
+              aria-label="Тип статьи ДДС"
+              value={artKind}
+              onChange={(e) => setArtKind(e.target.value as "INCOME" | "EXPENSE" | "BOTH")}
+              className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+            >
+              <option value="EXPENSE">Расход</option>
+              <option value="INCOME">Доход</option>
+              <option value="BOTH">Оба</option>
+            </select>
+            <button
+              type="submit"
+              className="rounded-lg bg-slate-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800"
+            >
+              Создать статью
+            </button>
+          </div>
+        </form>
+
+        <form
+          onSubmit={(e) => void handleCreatePayment(e)}
+          className="space-y-2 rounded-xl border border-slate-200 bg-white p-4"
+        >
+          <h3 className="text-sm font-semibold text-slate-700">Новый платёж</h3>
+          <div className="grid grid-cols-2 gap-2 text-sm">
+            <select
+              aria-label="Тип платежа"
+              value={docType}
+              onChange={(e) =>
+                setDocType(
+                  e.target.value as "paymentin" | "paymentout" | "cashin" | "cashout",
+                )
+              }
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              <option value="paymentin">Входящий платёж</option>
+              <option value="paymentout">Исходящий платёж</option>
+              <option value="cashin">Приходный ордер</option>
+              <option value="cashout">Расходный ордер</option>
+            </select>
+            <input
+              aria-label="Номер платежа"
+              value={docNumber}
+              onChange={(e) => setDocNumber(e.target.value)}
+              placeholder="Номер"
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            />
+            <select
+              aria-label="Организация платежа"
+              value={effectiveOrgId}
+              onChange={(e) => setOrgId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              {organizations.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.name}
+                </option>
+              ))}
+            </select>
+            <input
+              aria-label="Сумма в рублях"
+              value={amountRub}
+              onChange={(e) => setAmountRub(e.target.value)}
+              placeholder="Сумма (руб.)"
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            />
+            <select
+              aria-label="Контрагент платежа"
+              value={cpId}
+              onChange={(e) => setCpId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              <option value="">Без контрагента</option>
+              {counterparties.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Статья платежа"
+              value={articleId}
+              onChange={(e) => setArticleId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              <option value="">Без статьи</option>
+              {articles.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <button
+            type="submit"
+            className="rounded-lg bg-slate-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800"
+          >
+            Провести платёж
+          </button>
+        </form>
+      </div>
+
       <div className="rounded-xl border border-slate-200 bg-white p-4">
         <h3 className="mb-2 text-sm font-semibold text-slate-700">Платежи ({payments.length})</h3>
         <div className="divide-y divide-slate-100 text-sm">
           {payments.map((p) => (
             <div key={p.id} className="flex justify-between py-2">
-              <span>{p.payment_type}</span>
+              <span>
+                {p.doc_number} ({p.doc_type})
+              </span>
               <span className="font-mono">{formatMinorMoney(p.amount_minor)}</span>
             </div>
           ))}
@@ -65,168 +295,979 @@ export function FinanceScreen({ client }: { client: ApiClient }) {
   );
 }
 
-export function MrpScreen({ client }: { client: ApiClient }) {
+export function MrpScreen({
+  client,
+  warehouses,
+  organizations,
+}: {
+  client: ApiClient;
+  warehouses: Warehouse[];
+  organizations: Organization[];
+}) {
   const [boms, setBoms] = useState<BomRecord[]>([]);
   const [orders, setOrders] = useState<ProductionOrderRecord[]>([]);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    void Promise.all([
-      client.listBoms().catch(() => []),
-      client.listProductionOrders().catch(() => []),
-    ]).then(([b, o]) => {
+  const [planName, setPlanName] = useState("");
+  const [planCode, setPlanCode] = useState("");
+
+  const [selectedPlanId, setSelectedPlanId] = useState("");
+  const [whId, setWhId] = useState(warehouses[0]?.id ?? "");
+  const [orgId, setOrgId] = useState(organizations[0]?.id ?? "");
+  const [volume, setVolume] = useState("1");
+
+  const effectivePlanId = selectedPlanId || boms[0]?.id || "";
+  const effectiveWhId = whId || warehouses[0]?.id || "";
+  const effectiveOrgId = orgId || organizations[0]?.id || "";
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [b, o] = await Promise.all([client.listBoms(), client.listProductionOrders()]);
       setBoms(b);
       setOrders(o);
-    });
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   }, [client]);
 
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([client.listBoms(), client.listProductionOrders()])
+      .then(([b, o]) => {
+        if (cancelled) return;
+        setBoms(b);
+        setOrders(o);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
+
+  const handleCreatePlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!planName.trim()) return;
+    try {
+      await client.createProcessingPlan({
+        name: planName.trim(),
+        code: planCode.trim() || undefined,
+      });
+      setPlanName("");
+      setPlanCode("");
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCreateTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectivePlanId || !effectiveWhId || !effectiveOrgId) {
+      setError("Выберите техкарту, склад и организацию.");
+      return;
+    }
+    try {
+      await client.createProductionTask({
+        plan_id: effectivePlanId,
+        warehouse_id: effectiveWhId,
+        target_wh_id: effectiveWhId,
+        organization_id: effectiveOrgId,
+        volume: volume.trim() || "1",
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleExecuteTask = async (taskId: string) => {
+    try {
+      await client.executeProductionTask(taskId);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   return (
-    <div className="grid gap-4 md:grid-cols-2">
-      <div className="rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="mb-2 text-sm font-semibold text-slate-700">Техкарты ({boms.length})</h3>
-        {boms.map((b) => (
-          <div key={b.id} className="border-t border-slate-100 py-2 text-sm">
-            {b.name} — выпуск {b.output_quantity}
+    <div className="space-y-4">
+      <ErrorAlert message={error} />
+      <div className="grid gap-4 md:grid-cols-2">
+        <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="text-sm font-semibold text-slate-700">Техкарты ({boms.length})</h3>
+          <form onSubmit={(e) => void handleCreatePlan(e)} className="flex flex-wrap gap-2">
+            <input
+              aria-label="Название техкарты"
+              value={planName}
+              onChange={(e) => setPlanName(e.target.value)}
+              placeholder="Название техкарты"
+              className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+            />
+            <input
+              aria-label="Код техкарты"
+              value={planCode}
+              onChange={(e) => setPlanCode(e.target.value)}
+              placeholder="Код"
+              className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-slate-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800"
+            >
+              Создать техкарту
+            </button>
+          </form>
+          <div>
+            {boms.map((b) => (
+              <div key={b.id} className="border-t border-slate-100 py-2 text-sm">
+                {b.name} {b.code ? `(${b.code})` : ""}
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
-      <div className="rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="mb-2 text-sm font-semibold text-slate-700">
-          Производственные задания ({orders.length})
-        </h3>
-        {orders.map((o) => (
-          <div key={o.id} className="flex justify-between border-t border-slate-100 py-2 text-sm">
-            <span>{o.doc_number}</span>
-            <span className="rounded bg-slate-100 px-2 py-0.5 text-xs">{o.status}</span>
+        </div>
+
+        <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="text-sm font-semibold text-slate-700">
+            Производственные задания ({orders.length})
+          </h3>
+          <form onSubmit={(e) => void handleCreateTask(e)} className="grid grid-cols-2 gap-2 text-sm">
+            <select
+              aria-label="Техкарта задания"
+              value={effectivePlanId}
+              onChange={(e) => setSelectedPlanId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              {boms.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+            <input
+              aria-label="Объём выпуска"
+              value={volume}
+              onChange={(e) => setVolume(e.target.value)}
+              placeholder="Объём"
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            />
+            <select
+              aria-label="Склад задания"
+              value={effectiveWhId}
+              onChange={(e) => setWhId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              {warehouses.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Организация задания"
+              value={effectiveOrgId}
+              onChange={(e) => setOrgId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              {organizations.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="submit"
+              className="col-span-2 rounded-lg bg-slate-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800"
+            >
+              Создать задание
+            </button>
+          </form>
+          <div>
+            {orders.map((o) => (
+              <div
+                key={o.id}
+                className="flex items-center justify-between border-t border-slate-100 py-2 text-sm"
+              >
+                <span>
+                  Объём: {o.volume}
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="rounded bg-slate-100 px-2 py-0.5 text-xs">{o.status}</span>
+                  {o.status === "PLANNED" && (
+                    <button
+                      type="button"
+                      onClick={() => void handleExecuteTask(o.id)}
+                      className="rounded-lg border border-slate-300 px-2 py-0.5 text-xs font-medium hover:bg-slate-50"
+                    >
+                      Выполнить
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
           </div>
-        ))}
+        </div>
       </div>
     </div>
   );
 }
 
-export function RetailScreen({ client }: { client: ApiClient }) {
+export function RetailScreen({
+  client,
+  warehouses,
+  organizations,
+}: {
+  client: ApiClient;
+  warehouses: Warehouse[];
+  organizations: Organization[];
+}) {
   const [stores, setStores] = useState<RetailStoreRecord[]>([]);
-  useEffect(() => {
-    void client.listRetailStores().then(setStores).catch(() => setStores([]));
+  const [shifts, setShifts] = useState<RetailShiftRecord[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  const [storeName, setStoreName] = useState("");
+  const [whId, setWhId] = useState(warehouses[0]?.id ?? "");
+  const [orgId, setOrgId] = useState(organizations[0]?.id ?? "");
+  const [shiftStoreId, setShiftStoreId] = useState("");
+
+  const effectiveWhId = whId || warehouses[0]?.id || "";
+  const effectiveOrgId = orgId || organizations[0]?.id || "";
+  const effectiveShiftStoreId = shiftStoreId || stores[0]?.id || "";
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [st, sh] = await Promise.all([client.listRetailStores(), client.listRetailShifts()]);
+      setStores(st);
+      setShifts(sh);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   }, [client]);
 
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([client.listRetailStores(), client.listRetailShifts()])
+      .then(([st, sh]) => {
+        if (cancelled) return;
+        setStores(st);
+        setShifts(sh);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
+
+  const handleCreateStore = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!storeName.trim() || !effectiveWhId || !effectiveOrgId) return;
+    try {
+      await client.createRetailStore({
+        name: storeName.trim(),
+        warehouse_id: effectiveWhId,
+        organization_id: effectiveOrgId,
+      });
+      setStoreName("");
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleOpenShift = async () => {
+    if (!effectiveShiftStoreId) {
+      setError("Сначала создайте точку продаж.");
+      return;
+    }
+    try {
+      await client.openRetailShift({
+        retail_store_id: effectiveShiftStoreId,
+        opening_cash_minor: 0,
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCloseShift = async (shiftId: string) => {
+    try {
+      await client.closeRetailShift(shiftId, 0);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-4">
-      <h3 className="mb-2 text-sm font-semibold text-slate-700">
-        Точки продаж ({stores.length})
-      </h3>
-      {stores.map((s) => (
-        <div key={s.id} className="border-t border-slate-100 py-2 text-sm">
-          {s.name}
+    <div className="space-y-4">
+      <ErrorAlert message={error} />
+      <div className="grid gap-4 md:grid-cols-2">
+        <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="text-sm font-semibold text-slate-700">
+            Точки продаж ({stores.length})
+          </h3>
+          <form onSubmit={(e) => void handleCreateStore(e)} className="grid grid-cols-2 gap-2 text-sm">
+            <input
+              aria-label="Название точки продаж"
+              value={storeName}
+              onChange={(e) => setStoreName(e.target.value)}
+              placeholder="Касса №1"
+              className="col-span-2 rounded-lg border border-slate-300 px-2.5 py-1.5"
+            />
+            <select
+              aria-label="Склад точки продаж"
+              value={effectiveWhId}
+              onChange={(e) => setWhId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              {warehouses.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Организация точки продаж"
+              value={effectiveOrgId}
+              onChange={(e) => setOrgId(e.target.value)}
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              {organizations.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="submit"
+              className="col-span-2 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+            >
+              Создать точку продаж
+            </button>
+          </form>
+          <div>
+            {stores.map((s) => (
+              <div key={s.id} className="border-t border-slate-100 py-2 text-sm">
+                {s.name}
+              </div>
+            ))}
+          </div>
         </div>
-      ))}
+
+        <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="text-sm font-semibold text-slate-700">
+            Кассовые смены ({shifts.length})
+          </h3>
+          <div className="flex gap-2 text-sm">
+            <select
+              aria-label="Точка продаж для смены"
+              value={effectiveShiftStoreId}
+              onChange={(e) => setShiftStoreId(e.target.value)}
+              className="flex-1 rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              {stores.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => void handleOpenShift()}
+              className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+            >
+              Открыть смену
+            </button>
+          </div>
+          <div>
+            {shifts.map((sh) => (
+              <div
+                key={sh.id}
+                className="flex items-center justify-between border-t border-slate-100 py-2 text-sm"
+              >
+                <span>
+                  {sh.status} — {new Date(sh.opened_at).toLocaleString("ru-RU")}
+                </span>
+                {sh.status === "OPEN" && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCloseShift(sh.id)}
+                    className="rounded-lg border border-slate-300 px-2 py-0.5 text-xs hover:bg-slate-50"
+                  >
+                    Закрыть смену
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
 
 export function IntegrationsScreen({ client }: { client: ApiClient }) {
   const [webhooks, setWebhooks] = useState<WebhookRecord[]>([]);
-  useEffect(() => {
-    void client.listWebhooks().then(setWebhooks).catch(() => setWebhooks([]));
+  const [error, setError] = useState<string | null>(null);
+  const [cmlPreview, setCmlPreview] = useState<string | null>(null);
+
+  const [entityType, setEntityType] = useState("demand");
+  const [action, setAction] = useState<"CREATE" | "UPDATE" | "DELETE">("CREATE");
+  const [url, setUrl] = useState("");
+  const [dlqId, setDlqId] = useState("");
+  const [dlqStatus, setDlqStatus] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const list = await client.listWebhooks();
+      setWebhooks(list);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   }, [client]);
 
+  useEffect(() => {
+    let cancelled = false;
+    void client
+      .listWebhooks()
+      .then((list) => {
+        if (cancelled) return;
+        setWebhooks(list);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
+
+  const handleCreateWebhook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!url.trim()) return;
+    try {
+      await client.createWebhook({ entity_type: entityType, action, url: url.trim() });
+      setUrl("");
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleReplayDlq = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dlqId.trim()) return;
+    setDlqStatus(null);
+    try {
+      const res = await client.replayDlq(dlqId.trim());
+      setDlqStatus(`Переотправлено: ${res.delivery_id}`);
+      setDlqId("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleExportCml = async () => {
+    try {
+      const res = await client.exportCommerceMl();
+      setCmlPreview(res.import_xml);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-4">
-      <h3 className="mb-2 text-sm font-semibold text-slate-700">
-        Вебхуки ({webhooks.length})
-      </h3>
-      {webhooks.map((w) => (
-        <div key={w.id} className="flex justify-between border-t border-slate-100 py-2 text-sm">
-          <span>
-            {w.entity_type}:{w.action}
-          </span>
-          <span className="font-mono text-xs text-slate-500">{w.url}</span>
+    <div className="space-y-4">
+      <ErrorAlert message={error} />
+      <div className="grid gap-4 md:grid-cols-2">
+        <form
+          onSubmit={(e) => void handleCreateWebhook(e)}
+          className="space-y-2 rounded-xl border border-slate-200 bg-white p-4"
+        >
+          <h3 className="text-sm font-semibold text-slate-700">Зарегистрировать вебхук</h3>
+          <div className="flex flex-wrap gap-2 text-sm">
+            <input
+              aria-label="Сущность вебхука"
+              value={entityType}
+              onChange={(e) => setEntityType(e.target.value)}
+              className="w-28 rounded-lg border border-slate-300 px-2 py-1.5"
+            />
+            <select
+              aria-label="Событие вебхука"
+              value={action}
+              onChange={(e) => setAction(e.target.value as "CREATE" | "UPDATE" | "DELETE")}
+              className="rounded-lg border border-slate-300 px-2 py-1.5"
+            >
+              <option value="CREATE">CREATE</option>
+              <option value="UPDATE">UPDATE</option>
+              <option value="DELETE">DELETE</option>
+            </select>
+            <input
+              aria-label="URL вебхука"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder="https://example.com/hook"
+              className="flex-1 rounded-lg border border-slate-300 px-2 py-1.5"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+            >
+              Добавить
+            </button>
+          </div>
+        </form>
+
+        <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="text-sm font-semibold text-slate-700">DLQ и CommerceML</h3>
+          <form onSubmit={(e) => void handleReplayDlq(e)} className="flex gap-2 text-sm">
+            <input
+              aria-label="UUID записи DLQ"
+              value={dlqId}
+              onChange={(e) => setDlqId(e.target.value)}
+              placeholder="DLQ UUID"
+              className="flex-1 rounded-lg border border-slate-300 px-2 py-1.5"
+            />
+            <button
+              type="submit"
+              className="rounded-lg border border-slate-300 px-3 py-1.5 font-medium hover:bg-slate-50"
+            >
+              Повторить DLQ
+            </button>
+          </form>
+          {dlqStatus && <p className="text-xs text-emerald-700">{dlqStatus}</p>}
+          <button
+            type="button"
+            onClick={() => void handleExportCml()}
+            className="rounded-lg bg-slate-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800"
+          >
+            Экспорт CommerceML
+          </button>
         </div>
-      ))}
+      </div>
+
+      {cmlPreview && (
+        <pre className="max-h-48 overflow-auto rounded-xl border border-slate-200 bg-slate-950 p-3 text-xs text-slate-100">
+          {cmlPreview}
+        </pre>
+      )}
+
+      <div className="rounded-xl border border-slate-200 bg-white p-4">
+        <h3 className="mb-2 text-sm font-semibold text-slate-700">
+          Вебхуки ({webhooks.length})
+        </h3>
+        {webhooks.map((w) => (
+          <div key={w.id} className="flex justify-between border-t border-slate-100 py-2 text-sm">
+            <span>
+              {w.entity_type}:{w.action}
+            </span>
+            <span className="font-mono text-xs text-slate-500">{w.url}</span>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
 
 export function IamScreen({ client }: { client: ApiClient }) {
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
+  const [roles, setRoles] = useState<RoleRecord[]>([]);
   const [events, setEvents] = useState<AuditEventRecord[]>([]);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    void Promise.all([
-      client.listEmployees().catch(() => []),
-      client.listAuditEvents().catch(() => []),
-    ]).then(([e, a]) => {
+  const [roleName, setRoleName] = useState("");
+  const [roleCost, setRoleCost] = useState(false);
+
+  const [empName, setEmpName] = useState("");
+  const [empLogin, setEmpLogin] = useState("");
+  const [empPassword, setEmpPassword] = useState("");
+
+  const [closedDocType, setClosedDocType] = useState("*");
+  const [closedUntil, setClosedUntil] = useState("2026-01-01T00:00:00Z");
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [e, r, a] = await Promise.all([
+        client.listEmployees(),
+        client.listRoles(),
+        client.listAuditEvents(),
+      ]);
       setEmployees(e);
+      setRoles(r);
       setEvents(a);
-    });
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   }, [client]);
 
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([client.listEmployees(), client.listRoles(), client.listAuditEvents()])
+      .then(([e, r, a]) => {
+        if (cancelled) return;
+        setEmployees(e);
+        setRoles(r);
+        setEvents(a);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
+
+  const handleCreateRole = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!roleName.trim()) return;
+    try {
+      await client.createRole({ name: roleName.trim(), can_view_cost: roleCost });
+      setRoleName("");
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCreateEmployee = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!empName.trim() || !empLogin.trim()) return;
+    try {
+      await client.createEmployee({
+        name: empName.trim(),
+        login: empLogin.trim(),
+        password: empPassword || undefined,
+      });
+      setEmpName("");
+      setEmpLogin("");
+      setEmpPassword("");
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClosedPeriod = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await client.setClosedPeriod({ doc_type: closedDocType, closed_until: closedUntil });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   return (
-    <div className="grid gap-4 md:grid-cols-2">
-      <div className="rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="mb-2 text-sm font-semibold text-slate-700">
-          Сотрудники ({employees.length})
-        </h3>
-        {employees.map((emp) => (
-          <div key={emp.id} className="border-t border-slate-100 py-2 text-sm">
-            {emp.name} ({emp.login ?? "без логина"})
-          </div>
-        ))}
+    <div className="space-y-4">
+      <ErrorAlert message={error} />
+      <div className="grid gap-4 md:grid-cols-3">
+        <form
+          onSubmit={(e) => void handleCreateRole(e)}
+          className="space-y-2 rounded-xl border border-slate-200 bg-white p-4 text-sm"
+        >
+          <h3 className="font-semibold text-slate-700">Роли ({roles.length})</h3>
+          <input
+            aria-label="Название роли"
+            value={roleName}
+            onChange={(e) => setRoleName(e.target.value)}
+            placeholder="Менеджер"
+            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+          />
+          <label className="flex items-center gap-2 text-xs text-slate-600">
+            <input
+              type="checkbox"
+              checked={roleCost}
+              onChange={(e) => setRoleCost(e.target.checked)}
+            />
+            Доступ к себестоимости
+          </label>
+          <button
+            type="submit"
+            className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+          >
+            Создать роль
+          </button>
+        </form>
+
+        <form
+          onSubmit={(e) => void handleCreateEmployee(e)}
+          className="space-y-2 rounded-xl border border-slate-200 bg-white p-4 text-sm"
+        >
+          <h3 className="font-semibold text-slate-700">Новый сотрудник</h3>
+          <input
+            aria-label="ФИО сотрудника"
+            value={empName}
+            onChange={(e) => setEmpName(e.target.value)}
+            placeholder="ФИО"
+            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+          />
+          <input
+            aria-label="Логин нового сотрудника"
+            value={empLogin}
+            onChange={(e) => setEmpLogin(e.target.value)}
+            placeholder="Логин"
+            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+          />
+          <input
+            aria-label="Пароль нового сотрудника"
+            type="password"
+            value={empPassword}
+            onChange={(e) => setEmpPassword(e.target.value)}
+            placeholder="Пароль"
+            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+          />
+          <button
+            type="submit"
+            className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+          >
+            Создать сотрудника
+          </button>
+        </form>
+
+        <form
+          onSubmit={(e) => void handleClosedPeriod(e)}
+          className="space-y-2 rounded-xl border border-slate-200 bg-white p-4 text-sm"
+        >
+          <h3 className="font-semibold text-slate-700">Дата запрета редактирования</h3>
+          <input
+            aria-label="Тип документа для запрета"
+            value={closedDocType}
+            onChange={(e) => setClosedDocType(e.target.value)}
+            placeholder="*"
+            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+          />
+          <input
+            aria-label="Дата запрета ISO"
+            value={closedUntil}
+            onChange={(e) => setClosedUntil(e.target.value)}
+            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+          />
+          <button
+            type="submit"
+            className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+          >
+            Установить дату запрета
+          </button>
+        </form>
       </div>
-      <div className="rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="mb-2 text-sm font-semibold text-slate-700">
-          Журнал аудита ({events.length})
-        </h3>
-        {events.slice(0, 20).map((ev) => (
-          <div key={ev.id} className="border-t border-slate-100 py-1.5 text-xs">
-            <span className="font-semibold">{ev.action}</span> {ev.entity_type}
-          </div>
-        ))}
+
+      <div className="grid gap-4 md:grid-cols-2">
+        <div className="rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="mb-2 text-sm font-semibold text-slate-700">
+            Сотрудники ({employees.length})
+          </h3>
+          {employees.map((emp) => (
+            <div key={emp.id} className="border-t border-slate-100 py-2 text-sm">
+              {emp.name} ({emp.login ?? "без логина"})
+            </div>
+          ))}
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="mb-2 text-sm font-semibold text-slate-700">
+            Журнал аудита ({events.length})
+          </h3>
+          {events.slice(0, 20).map((ev) => (
+            <div key={ev.id} className="border-t border-slate-100 py-1.5 text-xs">
+              <span className="font-semibold">{ev.action}</span> {ev.entity_type}
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   );
 }
 
 export function RefsScreen({
+  client,
   warehouses,
   organizations,
   counterparties,
+  onCreated,
 }: {
+  client: ApiClient;
   warehouses: Warehouse[];
   organizations: Organization[];
   counterparties: Counterparty[];
+  onCreated: () => void;
 }) {
+  const [orgName, setOrgName] = useState("");
+  const [whName, setWhName] = useState("");
+  const [cpName, setCpName] = useState("");
+  const [slotWhId, setSlotWhId] = useState(warehouses[0]?.id ?? "");
+  const [slotCode, setSlotCode] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const effectiveSlotWh = slotWhId || warehouses[0]?.id || "";
+
+  const handleOrg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!orgName.trim()) return;
+    try {
+      await client.createOrganization({ name: orgName.trim() });
+      setOrgName("");
+      onCreated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleWh = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!whName.trim()) return;
+    try {
+      await client.createWarehouse({ name: whName.trim() });
+      setWhName("");
+      onCreated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cpName.trim()) return;
+    try {
+      await client.createCounterparty({ name: cpName.trim() });
+      setCpName("");
+      onCreated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSlot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectiveSlotWh || !slotCode.trim()) return;
+    try {
+      await client.createInventorySlot({
+        warehouse_id: effectiveSlotWh,
+        code: slotCode.trim(),
+      });
+      setSlotCode("");
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   return (
-    <div className="grid gap-4 md:grid-cols-3">
-      <div className="rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="mb-2 text-sm font-semibold text-slate-700">
-          Организации ({organizations.length})
-        </h3>
-        {organizations.map((o) => (
-          <div key={o.id} className="border-t border-slate-100 py-1.5 text-sm">
-            {o.name}
-          </div>
-        ))}
-      </div>
-      <div className="rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="mb-2 text-sm font-semibold text-slate-700">
-          Склады ({warehouses.length})
-        </h3>
-        {warehouses.map((w) => (
-          <div key={w.id} className="border-t border-slate-100 py-1.5 text-sm">
-            {w.name}
-          </div>
-        ))}
-      </div>
-      <div className="rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="mb-2 text-sm font-semibold text-slate-700">
-          Контрагенты ({counterparties.length})
-        </h3>
-        {counterparties.map((c) => (
-          <div key={c.id} className="border-t border-slate-100 py-1.5 text-sm">
-            {c.name}
-          </div>
-        ))}
+    <div className="space-y-4">
+      <ErrorAlert message={error} />
+      <div className="grid gap-4 md:grid-cols-3">
+        <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="text-sm font-semibold text-slate-700">
+            Организации ({organizations.length})
+          </h3>
+          <form onSubmit={(e) => void handleOrg(e)} className="flex gap-2">
+            <input
+              aria-label="Название организации"
+              value={orgName}
+              onChange={(e) => setOrgName(e.target.value)}
+              placeholder="ООО Ромашка"
+              className="flex-1 rounded-lg border border-slate-300 px-2 py-1 text-sm"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-slate-900 px-2.5 py-1 text-xs font-medium text-white"
+            >
+              +
+            </button>
+          </form>
+          {organizations.map((o) => (
+            <div key={o.id} className="border-t border-slate-100 py-1.5 text-sm">
+              {o.name}
+            </div>
+          ))}
+        </div>
+
+        <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="text-sm font-semibold text-slate-700">Склады ({warehouses.length})</h3>
+          <form onSubmit={(e) => void handleWh(e)} className="flex gap-2">
+            <input
+              aria-label="Название склада"
+              value={whName}
+              onChange={(e) => setWhName(e.target.value)}
+              placeholder="Основной склад"
+              className="flex-1 rounded-lg border border-slate-300 px-2 py-1 text-sm"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-slate-900 px-2.5 py-1 text-xs font-medium text-white"
+            >
+              +
+            </button>
+          </form>
+          {warehouses.map((w) => (
+            <div key={w.id} className="border-t border-slate-100 py-1.5 text-sm">
+              {w.name}
+            </div>
+          ))}
+          <form onSubmit={(e) => void handleSlot(e)} className="flex gap-1 pt-2 border-t border-slate-100">
+            <select
+              aria-label="Склад для ячейки"
+              value={effectiveSlotWh}
+              onChange={(e) => setSlotWhId(e.target.value)}
+              className="w-28 rounded border border-slate-300 px-1.5 py-1 text-xs"
+            >
+              {warehouses.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name}
+                </option>
+              ))}
+            </select>
+            <input
+              aria-label="Код адресной ячейки"
+              value={slotCode}
+              onChange={(e) => setSlotCode(e.target.value)}
+              placeholder="A-01-01"
+              className="flex-1 rounded border border-slate-300 px-2 py-1 text-xs"
+            />
+            <button
+              type="submit"
+              className="rounded border border-slate-300 px-2 py-1 text-xs hover:bg-slate-50"
+            >
+              Ячейка
+            </button>
+          </form>
+        </div>
+
+        <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-4">
+          <h3 className="text-sm font-semibold text-slate-700">
+            Контрагенты ({counterparties.length})
+          </h3>
+          <form onSubmit={(e) => void handleCp(e)} className="flex gap-2">
+            <input
+              aria-label="Название контрагента"
+              value={cpName}
+              onChange={(e) => setCpName(e.target.value)}
+              placeholder="ИП Поставщик"
+              className="flex-1 rounded-lg border border-slate-300 px-2 py-1 text-sm"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-slate-900 px-2.5 py-1 text-xs font-medium text-white"
+            >
+              +
+            </button>
+          </form>
+          {counterparties.map((c) => (
+            <div key={c.id} className="border-t border-slate-100 py-1.5 text-sm">
+              {c.name}
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   );
