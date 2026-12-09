@@ -91,7 +91,7 @@ indent-style = "space"
 [tool.basedpyright]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"
-include = ["backend/bormosklad", "backend/tests"]
+include = ["backend/bormosklad", "backend/tests", "crates/bormosklad-core/python"]
 extraPaths = ["backend", "crates/bormosklad-core/python"]
 reportMissingTypeStubs = false
 reportUnknownMemberType = "warning"
@@ -118,22 +118,37 @@ markers = [
 root_packages = ["bormosklad"]
 
 [[tool.importlinter.contracts]]
-name = "Core must not depend on business modules, API, or workers"
+name = "Core must not depend on business modules, API, workers, or CLI"
 type = "forbidden"
 source_modules = ["bormosklad.core"]
 forbidden_modules = [
     "bormosklad.modules",
     "bormosklad.api",
     "bormosklad.workers",
+    "bormosklad.cli",
 ]
 
 [[tool.importlinter.contracts]]
-name = "Domain modules must not depend on API or workers"
+name = "Domain modules must not depend on API, workers, or CLI"
 type = "forbidden"
 source_modules = ["bormosklad.modules"]
 forbidden_modules = [
     "bormosklad.api",
     "bormosklad.workers",
+    "bormosklad.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "API must not import module repositories directly"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = ["bormosklad.api"]
+forbidden_modules = [
+    "bormosklad.modules.iam.repository",
+    "bormosklad.modules.catalog.repository",
+    "bormosklad.modules.docs.repository",
+    "bormosklad.modules.inventory.repository",
+    "bormosklad.modules.costing.repository",
 ]
 
 [[tool.importlinter.contracts]]

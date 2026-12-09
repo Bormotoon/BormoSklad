@@ -251,9 +251,9 @@ async def pos_retail_demand(
 
     async with tenant_tx(pool, auth.tenant_id) as conn:
         if payload.sync_id is not None:
-            from bormosklad.modules.docs import repository as docs_repo
+            from bormosklad.modules.docs import service as docs_service
 
-            existing_doc = await docs_repo.get_document_by_sync_id(
+            existing_doc = await docs_service.get_document_by_sync_id(
                 conn, auth.tenant_id, "retaildemand", payload.sync_id
             )
             if existing_doc is not None:
@@ -368,9 +368,9 @@ async def pos_retail_return(
     ]
     async with tenant_tx(pool, auth.tenant_id) as conn:
         if payload.sync_id is not None:
-            from bormosklad.modules.docs import repository as docs_repo
+            from bormosklad.modules.docs import service as docs_service
 
-            existing_doc = await docs_repo.get_document_by_sync_id(
+            existing_doc = await docs_service.get_document_by_sync_id(
                 conn, auth.tenant_id, "retailsalesreturn", payload.sync_id
             )
             if existing_doc is not None:

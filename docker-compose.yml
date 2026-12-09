@@ -5,7 +5,7 @@ services:
     environment:
       POSTGRES_DB: bormosklad
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     command:
       - "postgres"
       - "-c"
@@ -15,10 +15,9 @@ services:
       - "-c"
       - "shared_buffers=256MB"
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./migrations/sql:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d bormosklad"]
       interval: 5s
@@ -30,16 +29,13 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: "no"
-    command:
-      - "sh"
-      - "-c"
-      - "procrastinate --app=bormosklad.workers.app.worker_app schema --apply || true"
+    command: ["python", "/app/migrations/apply_all.py"]
     env_file:
       - path: .env
         required: false
     environment:
       PROCRASTINATE_APP: bormosklad.workers.app.worker_app
-      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-}@postgres:5432/bormosklad
+      DATABASE_ADMIN_URL: postgresql://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/bormosklad
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,17 +49,20 @@ services:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: postgresql://bormosklad_app@postgres:5432/bormosklad
+      DATABASE_URL: postgresql://bormosklad_app:${BORMOSKLAD_APP_PASSWORD:-}@postgres:5432/bormosklad
+      BORMOSKLAD_SECRET_KEY: ${BORMOSKLAD_SECRET_KEY:?BORMOSKLAD_SECRET_KEY must be set}
+      BORMOSKLAD_ADMIN_API_KEY: ${BORMOSKLAD_ADMIN_API_KEY:?BORMOSKLAD_ADMIN_API_KEY must be set}
+      VENDOR_JWT_SECRET: ${VENDOR_JWT_SECRET:?VENDOR_JWT_SECRET must be set}
       MALLOC_ARENA_MAX: "2"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -78,21 +77,34 @@ services:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: postgresql://bormosklad_app@postgres:5432/bormosklad
+      DATABASE_URL: postgresql://bormosklad_app:${BORMOSKLAD_APP_PASSWORD:-}@postgres:5432/bormosklad
+      BORMOSKLAD_SECRET_KEY: ${BORMOSKLAD_SECRET_KEY:?BORMOSKLAD_SECRET_KEY must be set}
+      BORMOSKLAD_ADMIN_API_KEY: ${BORMOSKLAD_ADMIN_API_KEY:?BORMOSKLAD_ADMIN_API_KEY must be set}
+      VENDOR_JWT_SECRET: ${VENDOR_JWT_SECRET:?VENDOR_JWT_SECRET must be set}
       MALLOC_ARENA_MAX: "2"
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, psycopg; psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=2).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
-  # Optional profile for legacy .xlsx/.docx customtemplate rendering (Phase 3)
+  # Optional profile for legacy .xlsx/.docx customtemplate rendering
   gotenberg:
     image: gotenberg/gotenberg:8
     profiles: ["office-print"]
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
 
 volumes:
   pgdata:

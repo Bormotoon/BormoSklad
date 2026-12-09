@@ -1,46 +1,73 @@
+{{- $fullname := include "bormosklad.fullname" . -}}
+{{- $secretName := include "bormosklad.secretName" . -}}
+{{- if not .Values.secrets.existingSecret }}
 apiVersion: v1
 kind: Secret
 metadata:
-  name: bormosklad-secrets
+  name: {{ $secretName }}
+  labels:
+    {{- include "bormosklad.labels" . | nindent 4 }}
 type: Opaque
 stringData:
-  POSTGRES_PASSWORD: "{{ .Values.secrets.postgresPassword }}"
-  DATABASE_URL: "{{ .Values.secrets.databaseUrl }}"
-  BORMOSKLAD_SECRET_KEY: "{{ .Values.secrets.appSecretKey }}"
-  BORMOSKLAD_ADMIN_API_KEY: "{{ .Values.secrets.adminApiKey }}"
+  POSTGRES_PASSWORD: {{ .Values.secrets.postgresPassword | quote }}
+  APP_DB_USER: {{ .Values.secrets.appDbUser | quote }}
+  APP_DB_PASSWORD: {{ .Values.secrets.appDbPassword | quote }}
+  DATABASE_URL: {{ .Values.secrets.databaseUrl | quote }}
+  DATABASE_ADMIN_URL: {{ .Values.secrets.databaseAdminUrl | quote }}
+  BORMOSKLAD_SECRET_KEY: {{ .Values.secrets.appSecretKey | quote }}
+  BORMOSKLAD_ADMIN_API_KEY: {{ .Values.secrets.adminApiKey | quote }}
+  VENDOR_JWT_SECRET: {{ .Values.secrets.vendorJwtSecret | quote }}
 ---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: bormosklad-api
+  name: {{ $fullname }}-api
+  labels:
+    {{- include "bormosklad.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
 spec:
   selector:
-    app: bormosklad-api
+    app.kubernetes.io/name: {{ include "bormosklad.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: api
   ports:
     - name: http
       port: 80
       targetPort: {{ .Values.api.port }}
 ---
+{{- if .Values.pgbouncer.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: bormosklad-pgbouncer
+  name: {{ $fullname }}-pgbouncer
+  labels:
+    {{- include "bormosklad.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pgbouncer
 spec:
   selector:
-    app: bormosklad-pgbouncer
+    app.kubernetes.io/name: {{ include "bormosklad.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: pgbouncer
   ports:
     - name: postgres
       port: 5432
       targetPort: 5432
 ---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: bormosklad-postgres
+  name: {{ $fullname }}-postgres
+  labels:
+    {{- include "bormosklad.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
 spec:
   clusterIP: None
   selector:
-    app: bormosklad-postgres
+    app.kubernetes.io/name: {{ include "bormosklad.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: postgres
   ports:
     - name: postgres
       port: 5432
@@ -49,17 +76,27 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: bormosklad-api
+  name: {{ $fullname }}-api
+  labels:
+    {{- include "bormosklad.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
 spec:
   replicas: {{ .Values.replicaCount.api }}
   selector:
     matchLabels:
-      app: bormosklad-api
+      app.kubernetes.io/name: {{ include "bormosklad.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: api
   template:
     metadata:
       labels:
-        app: bormosklad-api
+        {{- include "bormosklad.labels" . | nindent 8 }}
+        app.kubernetes.io/component: api
     spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: api
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -70,34 +107,66 @@ spec:
           env:
             - name: MALLOC_ARENA_MAX
               value: "2"
+            - name: BORMOSKLAD_ENV
+              value: "production"
           envFrom:
             - secretRef:
-                name: bormosklad-secrets
+                name: {{ $secretName }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: {{ .Values.api.port }}
+            failureThreshold: 30
+            periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /health/live
               port: {{ .Values.api.port }}
+            periodSeconds: 15
           readinessProbe:
             httpGet:
               path: /health/ready
               port: {{ .Values.api.port }}
+            periodSeconds: 10
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: bormosklad-worker
+  name: {{ $fullname }}-worker
+  labels:
+    {{- include "bormosklad.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
 spec:
   replicas: {{ .Values.replicaCount.worker }}
   selector:
     matchLabels:
-      app: bormosklad-worker
+      app.kubernetes.io/name: {{ include "bormosklad.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: worker
   template:
     metadata:
       labels:
-        app: bormosklad-worker
+        {{- include "bormosklad.labels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
     spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: worker
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -106,61 +175,125 @@ spec:
           env:
             - name: MALLOC_ARENA_MAX
               value: "2"
+            - name: BORMOSKLAD_ENV
+              value: "production"
           envFrom:
             - secretRef:
-                name: bormosklad-secrets
+                name: {{ $secretName }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
+          livenessProbe:
+            exec:
+              command: ["python", "-c", "import os, psycopg; psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=2).close()"]
+            periodSeconds: 30
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
+{{- if .Values.pgbouncer.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: bormosklad-pgbouncer
+  name: {{ $fullname }}-pgbouncer
+  labels:
+    {{- include "bormosklad.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pgbouncer
 spec:
-  replicas: 1
+  replicas: {{ .Values.pgbouncer.replicas }}
   selector:
     matchLabels:
-      app: bormosklad-pgbouncer
+      app.kubernetes.io/name: {{ include "bormosklad.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: pgbouncer
   template:
     metadata:
       labels:
-        app: bormosklad-pgbouncer
+        {{- include "bormosklad.labels" . | nindent 8 }}
+        app.kubernetes.io/component: pgbouncer
     spec:
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: pgbouncer
-          image: edoburu/pgbouncer:1.23.1
+          image: {{ .Values.pgbouncer.image | quote }}
           ports:
             - containerPort: 5432
           env:
             - name: POOL_MODE
-              value: "{{ .Values.pgbouncer.poolMode }}"
+              value: {{ .Values.pgbouncer.poolMode | quote }}
             - name: MAX_CLIENT_CONN
-              value: "{{ .Values.pgbouncer.maxClientConn }}"
+              value: {{ .Values.pgbouncer.maxClientConn | quote }}
             - name: DEFAULT_POOL_SIZE
-              value: "{{ .Values.pgbouncer.defaultPoolSize }}"
+              value: {{ .Values.pgbouncer.defaultPoolSize | quote }}
+            - name: AUTH_TYPE
+              value: {{ .Values.pgbouncer.authType | quote }}
             - name: DB_HOST
-              value: bormosklad-postgres
+              value: {{ $fullname }}-postgres
             - name: DB_NAME
               value: bormosklad
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: APP_DB_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: APP_DB_PASSWORD
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.pgbouncer.resources | nindent 12 }}
+          readinessProbe:
+            tcpSocket:
+              port: 5432
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 5432
+            periodSeconds: 15
 ---
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: bormosklad-postgres
+  name: {{ $fullname }}-postgres
+  labels:
+    {{- include "bormosklad.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
 spec:
-  serviceName: bormosklad-postgres
+  serviceName: {{ $fullname }}-postgres
   replicas: 1
   selector:
     matchLabels:
-      app: bormosklad-postgres
+      app.kubernetes.io/name: {{ include "bormosklad.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: postgres
   template:
     metadata:
       labels:
-        app: bormosklad-postgres
+        {{- include "bormosklad.labels" . | nindent 8 }}
+        app.kubernetes.io/component: postgres
     spec:
       containers:
         - name: postgres
           image: "{{ .Values.postgres.image }}"
+          args:
+            - "-c"
+            - "jit=off"
           ports:
             - containerPort: 5432
           env:
@@ -171,8 +304,18 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: bormosklad-secrets
+                  name: {{ $secretName }}
                   key: POSTGRES_PASSWORD
+          resources:
+            {{- toYaml .Values.postgres.resources | nindent 12 }}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "bormosklad"]
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "bormosklad"]
+            periodSeconds: 15
           volumeMounts:
             - name: pgdata
               mountPath: /var/lib/postgresql/data

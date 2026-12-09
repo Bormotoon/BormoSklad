@@ -3,6 +3,12 @@
 UV ?= uv
 CARGO ?= cargo
 export PYO3_PYTHON ?= $(CURDIR)/.venv/bin/python
+PGHOST ?= localhost
+PGPORT ?= 5432
+PGUSER ?= postgres
+PGPASSWORD ?= 
+PGDATABASE ?= bormosklad
+DATABASE_ADMIN_URL ?= postgresql://$(PGUSER):$(PGPASSWORD)@$(PGHOST):$(PGPORT)/$(PGDATABASE)
 
 help: ## Show available commands
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -14,9 +20,10 @@ setup: ## Sync Python dependencies and compile Rust bormosklad-core extension
 rust-dev: ## Rebuild Rust PyO3 extension (bormosklad-core) into active .venv
 	$(UV) run maturin develop -m crates/bormosklad-core/Cargo.toml
 
-lint: ## Run Ruff lint/format check and Cargo clippy (-D warnings)
+lint: ## Run Ruff lint/format check, rustfmt check, and Cargo clippy (-D warnings)
 	$(UV) run ruff check backend crates/bormosklad-core/python
 	$(UV) run ruff format --check backend crates/bormosklad-core/python
+	$(CARGO) fmt --all -- --check
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
 format: ## Auto-format Python (Ruff) and Rust (rustfmt)
@@ -42,7 +49,7 @@ test-integration: ## Run PostgreSQL 18 integration tests (requires `make db-up`)
 test-all: test-rust ## Run all Rust and Python tests
 	$(UV) run pytest
 
-check: lint typecheck arch-check test-rust test-python ## Full local CI gate (run before finishing any task)
+check: lint typecheck arch-check migrate-lint test-rust test-python ## Full local CI gate (run before finishing any task)
 
 db-up: ## Start local PostgreSQL 18 dev container
 	docker compose -f docker-compose.dev.yml up -d --wait
@@ -57,19 +64,16 @@ migrate-lint: ## Lint SQL migrations via Squawk (if installed) and offline safet
 	$(UV) run python migrations/lint_sql.py
 
 migrate-status: ## Show PostgreSQL 18 schema & pgroll migration status
-	@PGPASSWORD= psql -h localhost -U postgres -d bormosklad -c "\dt"
+	@PGPASSWORD=$(PGPASSWORD) psql -h $(PGHOST) -p $(PGPORT) -U $(PGUSER) -d $(PGDATABASE) -c "\dt"
 	@if command -v pgroll >/dev/null 2>&1; then \
-		pgroll status --postgres-url "postgres://postgres:@localhost:5432/bormosklad?sslmode=disable"; \
+		pgroll status --postgres-url "postgres://$(PGUSER):$(PGPASSWORD)@$(PGHOST):$(PGPORT)/$(PGDATABASE)?sslmode=disable"; \
 	fi
 
-migrate-up: ## Apply SQL bootstrap/incremental migrations and Procrastinate schema
-	@for f in migrations/sql/*.sql; do \
-		echo "Applying $$f..."; \
-		PGPASSWORD= psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -f "$$f"; \
-	done
+migrate-up: ## Apply SQL migrations, Procrastinate schema, and bormosklad_app grants
+	DATABASE_ADMIN_URL="$(DATABASE_ADMIN_URL)" $(UV) run python migrations/apply_all.py
 	@if command -v pgroll >/dev/null 2>&1; then \
-		pgroll init --postgres-url "postgres://postgres:@localhost:5432/bormosklad?sslmode=disable" || true; \
-		pgroll migrate migrations/pgroll --complete --postgres-url "postgres://postgres:@localhost:5432/bormosklad?sslmode=disable"; \
+		pgroll init --postgres-url "postgres://$(PGUSER):$(PGPASSWORD)@$(PGHOST):$(PGPORT)/$(PGDATABASE)?sslmode=disable" || true; \
+		pgroll migrate migrations/pgroll --complete --postgres-url "postgres://$(PGUSER):$(PGPASSWORD)@$(PGHOST):$(PGPORT)/$(PGDATABASE)?sslmode=disable"; \
 	fi
 
 run-api: ## Run BormoSklad API locally via Granian

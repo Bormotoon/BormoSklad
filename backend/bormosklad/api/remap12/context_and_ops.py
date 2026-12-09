@@ -19,8 +19,8 @@ from bormosklad.api.remap12.router import (
 from bormosklad.api.v2.deps import has_scope
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import BormoSkladError, PermissionDeniedError
-from bormosklad.modules.docs import repository as docs_repo
-from bormosklad.modules.iam import repository as iam_repo
+from bormosklad.modules.docs import service as docs_service
+from bormosklad.modules.iam import service as iam_service
 from bormosklad.modules.iam.rbac import (
     check_employee_abac,
     get_async_task,
@@ -46,10 +46,10 @@ async def remap_trash_entity(
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     async with tenant_tx(pool, auth.tenant_id) as conn:
-        tenant = await iam_repo.get_tenant_by_id(conn, auth.tenant_id)
+        tenant = await iam_service.get_tenant_by_id(conn, auth.tenant_id)
         if tenant is not None and not tenant.trash_enabled:
             raise BormoSkladError("Trash is disabled for this tenant", code=1051)
-        existing = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
+        existing = await docs_service.get_document_by_id(conn, auth.tenant_id, entity_id)
         if existing is None or existing.doc_type != entity_type:
             return remap_error_response(
                 status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
@@ -205,7 +205,7 @@ async def remap_context_company_settings(
     rl_headers = check_rate_limit(auth)
     pool = request.app.state.db_pool
     async with pool.connection() as conn, conn.transaction():
-        tenant = await iam_repo.get_tenant_by_id(conn, auth.tenant_id)
+        tenant = await iam_service.get_tenant_by_id(conn, auth.tenant_id)
     if tenant is None:
         return JSONResponse(content={}, headers=rl_headers)
     return JSONResponse(

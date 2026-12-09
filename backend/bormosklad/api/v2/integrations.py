@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel, Field
 
 from bormosklad.api.v2.deps import AuthDep, DbPoolDep, require_scope
-from bormosklad.core.db import tenant_tx
+from bormosklad.modules.catalog.service import list_assortment
 from bormosklad.modules.integrations.commerceml.exchange import (
     export_commerceml_catalog,
     parse_commerceml_catalog,
@@ -154,10 +154,7 @@ async def api_replay_webhook_dlq(
     dependencies=[Depends(require_scope("integrations:read"))],
 )
 async def api_export_commerceml(pool: DbPoolDep, auth: AuthDep) -> dict[str, str]:
-    async with tenant_tx(pool, auth.tenant_id) as conn:
-        from bormosklad.modules.catalog import repository as catalog_repo
-
-        items = await catalog_repo.list_assortment(conn, auth.tenant_id, limit=1000)
+    items = await list_assortment(pool, auth.tenant_id, limit=1000)
     imp_xml, off_xml = export_commerceml_catalog([it.model_dump() for it in items])
     return {"import_xml": imp_xml, "offers_xml": off_xml}
 

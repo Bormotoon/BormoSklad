@@ -1,3 +1,4 @@
+# pyright: reportUnknownVariableType=false
 from bormosklad_core._native import (
     BormoSkladCostingError,
     BormoSkladPrintingError,

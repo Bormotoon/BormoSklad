@@ -78,7 +78,7 @@ from bormosklad.modules.catalog.tables import (
     organizations_table,
     warehouses_table,
 )
-from bormosklad.modules.docs import repository as docs_repo
+from bormosklad.modules.docs import service as docs_service
 from bormosklad.modules.docs.schemas import (
     DocType,
     DocumentCreate,
@@ -87,7 +87,7 @@ from bormosklad.modules.docs.schemas import (
 )
 from bormosklad.modules.docs.service import get_document
 from bormosklad.modules.docs.tables import documents_table
-from bormosklad.modules.iam import repository as iam_repo
+from bormosklad.modules.iam import service as iam_service
 from bormosklad.modules.iam.rbac import authenticate_employee_by_login, check_employee_abac
 from bormosklad.modules.integrations.webhooks import enqueue_webhook_deliveries
 from bormosklad.modules.printing.service import (
@@ -155,7 +155,7 @@ async def _resolve_basic_auth(
 
     pool = request.app.state.db_pool
     async with pool.connection() as conn, conn.transaction():
-        tenant = await iam_repo.get_tenant_by_slug(conn, slug)
+        tenant = await iam_service.get_tenant_by_slug(conn, slug)
     if tenant is None:
         raise AuthenticationError("Invalid login or password")
 
@@ -276,7 +276,7 @@ async def remap_security_token(
 
 async def get_tenant_tz(pool: Any, tenant_id: UUID) -> str:
     async with pool.connection() as conn, conn.transaction():
-        t = await iam_repo.get_tenant_by_id(conn, tenant_id)
+        t = await iam_service.get_tenant_by_id(conn, tenant_id)
         return t.timezone if t is not None else "Europe/Moscow"
 
 
@@ -1353,7 +1353,7 @@ async def remap_update_entity(
             doc_kwargs["positions"] = pos_list
 
         async with tenant_tx(pool, auth.tenant_id) as conn:
-            existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
+            existing_doc = await docs_service.get_document_by_id(conn, auth.tenant_id, entity_id)
             if existing_doc is None or existing_doc.doc_type != entity_type:
                 return remap_error_response(
                     status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
@@ -1450,7 +1450,7 @@ async def remap_delete_entity(
     pool = request.app.state.db_pool
     if entity_type in DOC_TYPES:
         async with tenant_tx(pool, auth.tenant_id) as conn:
-            existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, entity_id)
+            existing_doc = await docs_service.get_document_by_id(conn, auth.tenant_id, entity_id)
             if existing_doc is None or existing_doc.doc_type != entity_type:
                 return remap_error_response(
                     status.HTTP_404_NOT_FOUND, "Not found", code=1021, headers=rl_headers
@@ -1584,7 +1584,7 @@ async def remap_bulk_delete_entities(
             if eid is None:
                 raise BormoSkladError("Missing meta.href UUID", code=1033)
             async with tenant_tx(pool, auth.tenant_id) as conn:
-                existing_doc = await docs_repo.get_document_by_id(conn, auth.tenant_id, eid)
+                existing_doc = await docs_service.get_document_by_id(conn, auth.tenant_id, eid)
                 if existing_doc is None or existing_doc.doc_type != entity_type:
                     out.append({"errors": [{"error": "Not found", "code": 1021}]})
                     continue

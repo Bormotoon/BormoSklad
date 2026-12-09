@@ -78,3 +78,22 @@ async def list_document_states(
 ) -> list[DocumentStateRead]:
     async with tenant_tx(pool, tenant_id) as conn:
         return await repository.list_document_states(conn, tenant_id, doc_type=doc_type)
+
+
+async def get_document_by_id(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    document_id: UUID,
+) -> DocumentRead | None:
+    """Fetch a document inside an active tenant-scoped transaction."""
+    return await repository.get_document_by_id(conn, tenant_id, document_id)
+
+
+async def get_document_by_sync_id(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    doc_type: str,
+    sync_id: UUID,
+) -> DocumentRead | None:
+    """Fetch a document by sync_id inside an active tenant-scoped transaction."""
+    return await repository.get_document_by_sync_id(conn, tenant_id, doc_type, sync_id)

@@ -1,0 +1,1 @@
+"""BormoSklad CLI commands."""

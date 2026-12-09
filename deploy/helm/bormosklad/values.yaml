@@ -28,16 +28,66 @@ worker:
 
 pgbouncer:
   enabled: true
+  replicas: 2
+  image: edoburu/pgbouncer:1.23.1
   poolMode: transaction
   maxClientConn: 1000
   defaultPoolSize: 40
+  authType: scram-sha-256
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
 
 postgres:
   image: postgres:18-alpine
   storageSize: 100Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 4000m
+      memory: 4Gi
 
 secrets:
-  postgresPassword: "change-me-in-production"
-  databaseUrl: "postgresql://bormosklad_app@bormosklad-pgbouncer:5432/bormosklad"
-  appSecretKey: "change-me-in-production"
-  adminApiKey: "change-me-in-production"
+  existingSecret: ""
+  postgresPassword: ""
+  appDbUser: "bormosklad_app"
+  appDbPassword: ""
+  databaseUrl: ""
+  databaseAdminUrl: ""
+  appSecretKey: ""
+  adminApiKey: ""
+  vendorJwtSecret: ""
+
+hpa:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 75
+
+pdb:
+  enabled: false
+  minAvailable: 1
+
+networkPolicy:
+  enabled: false
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: bormosklad.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+serviceMonitor:
+  enabled: false
+  interval: 30s

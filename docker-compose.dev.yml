@@ -11,7 +11,7 @@ services:
       - "-c"
       - "jit=off"
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - ./migrations/sql:/docker-entrypoint-initdb.d:ro
     healthcheck:
@@ -24,4 +24,9 @@ services:
     image: gotenberg/gotenberg:8
     profiles: ["office-print"]
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5

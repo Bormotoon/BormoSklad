@@ -72,3 +72,19 @@ async def list_departments(
             tenant_id,
             include_archived=include_archived,
         )
+
+
+async def get_tenant_by_id(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+) -> TenantRead | None:
+    """Retrieve a tenant by ID inside an active connection."""
+    return await repository.get_tenant_by_id(conn, tenant_id)
+
+
+async def get_tenant_by_slug(
+    conn: AsyncConnection,
+    slug: str,
+) -> TenantRead | None:
+    """Retrieve a tenant by slug inside an active connection."""
+    return await repository.get_tenant_by_slug(conn, slug)

@@ -20,7 +20,7 @@ from bormosklad.api.v2.deps import (
 )
 from bormosklad.core.db import fetch_all_sa, tenant_tx
 from bormosklad.core.errors import BormoSkladError
-from bormosklad.modules.docs import repository as docs_repo
+from bormosklad.modules.docs import service as docs_service
 from bormosklad.modules.docs.scenarios import ScenarioCreate, ScenarioRead, create_scenario
 from bormosklad.modules.docs.schemas import (
     DocumentCreate,
@@ -35,7 +35,7 @@ from bormosklad.modules.docs.service import (
     list_document_states,
 )
 from bormosklad.modules.docs.tables import documents_table
-from bormosklad.modules.iam import repository as iam_repo
+from bormosklad.modules.iam import service as iam_service
 from bormosklad.modules.iam.rbac import check_employee_abac, enforce_closed_period
 from bormosklad.modules.printing.service import (
     enrich_document_for_print,
@@ -362,10 +362,10 @@ async def api_trash_document(
     auth: AuthDep,
 ) -> None:
     async with tenant_tx(pool, auth.tenant_id) as conn:
-        tenant = await iam_repo.get_tenant_by_id(conn, auth.tenant_id)
+        tenant = await iam_service.get_tenant_by_id(conn, auth.tenant_id)
         if tenant is not None and not tenant.trash_enabled:
             raise BormoSkladError("Trash is disabled for this tenant", code=1051)
-        existing = await docs_repo.get_document_by_id(conn, auth.tenant_id, document_id)
+        existing = await docs_service.get_document_by_id(conn, auth.tenant_id, document_id)
         if existing is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
         if auth.actor_id is not None:
