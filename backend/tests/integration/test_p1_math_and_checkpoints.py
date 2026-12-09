@@ -638,7 +638,7 @@ async def test_f2_02_checkpoint_cutoff_invalidation(
                 tenant_id=tenant.id,
                 warehouse_id=wh.id,
                 assortment_id=sku.id,
-                checkpoint_month=date(2026, 3, 1),
+                checkpoint_month=date(2026, 4, 1),
             )
 
         await create_document(
@@ -668,7 +668,7 @@ async def test_f2_02_checkpoint_cutoff_invalidation(
                     WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
                       AND checkpoint_month = %s
                     """,
-                    (tenant.id, wh.id, sku.id, date(2026, 3, 1)),
+                    (tenant.id, wh.id, sku.id, date(2026, 4, 1)),
                 )
             ).fetchone()
             assert row is not None

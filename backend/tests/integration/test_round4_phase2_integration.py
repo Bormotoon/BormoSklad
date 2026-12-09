@@ -107,6 +107,26 @@ async def test_r4_06_r4_07_r4_08_r4_09_accounting_integrity(
             assert bal_row is not None
             assert int(bal_row[0]) == 3 * 333_333 + 100
 
+            # R5-02: replay_sku_from_checkpoint preserves exact 1_000_099 total_cost_minor & layers
+            from bormosklad.modules.costing.replay import replay_sku_from_checkpoint
+
+            await conn.execute(
+                "SELECT stock_qty FROM stock_balances "
+                "WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s FOR UPDATE",
+                (tenant.id, wh1.id, sku1.id),
+            )
+            await replay_sku_from_checkpoint(
+                conn, tenant_id=tenant.id, warehouse_id=wh1.id, assortment_id=sku1.id
+            )
+            cur_after = await conn.execute(
+                "SELECT total_cost_minor FROM stock_balances "
+                "WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s",
+                (tenant.id, wh1.id, sku1.id),
+            )
+            bal_after = await cur_after.fetchone()
+            assert bal_after is not None
+            assert int(bal_after[0]) == 1_000_099
+
         # Supply sku2 and sku3 for bundle move test
         await create_document(
             app_pool,
@@ -160,9 +180,11 @@ async def test_r4_06_r4_07_r4_08_r4_09_accounting_integrity(
                 "WHERE tenant_id = %s AND warehouse_id = %s",
                 (tenant.id, wh2.id),
             )
-            wh2_sum = (await cur_wh2.fetchone())[0]
+            wh2_row = await cur_wh2.fetchone()
+            assert wh2_row is not None
+            wh2_sum = int(wh2_row[0])
             # sku1(1/3 of 999999+100 = 333366) + sku2(1000000) + sku3(1000000) + overhead(300)
-            assert int(wh2_sum) == 333_366 + 1_000_000 + 1_000_000 + 300
+            assert wh2_sum == 333_366 + 1_000_000 + 1_000_000 + 300
 
             # R4-07: Bundle composition is locked after demand/move of bundle
             with pytest.raises(BormoSkladError, match="locked"):

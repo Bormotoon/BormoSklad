@@ -26,6 +26,7 @@ class LedgerMoveInput:
     inward_unit_cost_minor: int | None
     is_sales_return: bool
     expiry_date_days: int | None
+    inward_total_cost_minor: int | None
 
     def __init__(
         self,
@@ -36,6 +37,7 @@ class LedgerMoveInput:
         inward_unit_cost_minor: int | None = None,
         is_sales_return: bool = False,
         expiry_date_days: int | None = None,
+        inward_total_cost_minor: int | None = None,
     ) -> None: ...
 
 class ReplayResult:

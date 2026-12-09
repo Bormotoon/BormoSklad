@@ -42,6 +42,7 @@ proptest! {
                 inward_unit_cost_minor: if is_in { Some(unit_cost) } else { None },
                 is_sales_return: false,
                 expiry_date_days: None,
+                inward_total_cost_minor: None,
             });
         }
 
@@ -89,6 +90,7 @@ proptest! {
                 inward_unit_cost_minor: if is_in { Some(unit_cost) } else { None },
                 is_sales_return: false,
                 expiry_date_days: if is_in { Some(exp_days) } else { None },
+                inward_total_cost_minor: None,
             });
         }
 
@@ -129,6 +131,7 @@ proptest! {
                 inward_unit_cost_minor: if is_in { Some(unit_cost) } else { None },
                 is_sales_return: false,
                 expiry_date_days: None,
+                inward_total_cost_minor: None,
             });
         }
 
@@ -180,6 +183,7 @@ proptest! {
                 inward_unit_cost_minor: if is_in { Some(unit_cost) } else { None },
                 is_sales_return: false,
                 expiry_date_days: if is_in { Some(exp_days) } else { None },
+                inward_total_cost_minor: None,
             });
         }
 
@@ -216,9 +220,9 @@ proptest! {
         let sell = out_qty.min(in_qty);
         let ret = ret_qty.min(sell);
         let moves = vec![
-            LedgerMoveInput::new(1, 100, 1, in_qty * q_scale, Some(unit_cost), false, None),
-            LedgerMoveInput::new(2, 200, -1, sell * q_scale, None, false, None),
-            LedgerMoveInput::new(3, 300, 1, ret * q_scale, None, true, None),
+            LedgerMoveInput::new(1, 100, 1, in_qty * q_scale, Some(unit_cost), false, None, None),
+            LedgerMoveInput::new(2, 200, -1, sell * q_scale, None, false, None, None),
+            LedgerMoveInput::new(3, 300, 1, ret * q_scale, None, true, None, None),
         ];
         let full = run_deterministic_fifo(Vec::new(), moves.clone()).expect("full");
         let prefix = run_deterministic_fifo_with_state(Vec::new(), moves[..2].to_vec(), 0, 0)
@@ -252,15 +256,37 @@ proptest! {
 }
 
 #[test]
+fn fifo_inward_total_cost_minor_preserves_exact_value() {
+    let q = i64::try_from(QTY_SCALE).expect("fits i64");
+    let moves = vec![
+        LedgerMoveInput::new(
+            1,
+            100,
+            1,
+            3 * q,
+            Some(333_366),
+            false,
+            None,
+            Some(1_000_099),
+        ),
+        LedgerMoveInput::new(2, 200, -1, 3 * q, None, false, None, None),
+    ];
+    let res = run_deterministic_fifo(Vec::new(), moves).expect("fifo exact total");
+    assert_eq!(res.line_costs[0], (1, 1_000_099, false));
+    assert_eq!(res.line_costs[1], (2, 1_000_099, false));
+    assert_eq!(res.final_cost_minor, 0);
+}
+
+#[test]
 fn fifo_sales_return_restores_cost_and_uses_return_timestamp() {
     let q = i64::try_from(QTY_SCALE).expect("fits i64");
     let moves = vec![
-        LedgerMoveInput::new(1, 100, 1, q, Some(10_000), false, None),
-        LedgerMoveInput::new(2, 200, 1, q, Some(20_000), false, None),
-        LedgerMoveInput::new(3, 300, -1, q, None, false, None), // sells 10_000
-        LedgerMoveInput::new(4, 400, 1, q, None, true, None),   // return restores 10_000 at ts=400
-        LedgerMoveInput::new(5, 500, -1, q, None, false, None), // consumes 20_000 (ts=200 < ts=400)
-        LedgerMoveInput::new(6, 600, -1, q, None, false, None), // consumes 10_000 (return layer)
+        LedgerMoveInput::new(1, 100, 1, q, Some(10_000), false, None, None),
+        LedgerMoveInput::new(2, 200, 1, q, Some(20_000), false, None, None),
+        LedgerMoveInput::new(3, 300, -1, q, None, false, None, None), // sells 10_000
+        LedgerMoveInput::new(4, 400, 1, q, None, true, None, None), // return restores 10_000 at ts=400
+        LedgerMoveInput::new(5, 500, -1, q, None, false, None, None), // consumes 20_000 (ts=200 < ts=400)
+        LedgerMoveInput::new(6, 600, -1, q, None, false, None, None), // consumes 10_000 (return layer)
     ];
     let res = run_deterministic_fifo(Vec::new(), moves).expect("fifo sales return");
     assert_eq!(res.line_costs[2], (3, 10_000, false));
@@ -282,6 +308,7 @@ fn replay_20k_moves_under_1s() {
             q,
             if dir == 1 { Some(10_000) } else { None },
             false,
+            None,
             None,
         ));
     }

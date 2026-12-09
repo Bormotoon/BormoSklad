@@ -87,6 +87,7 @@ async def replay_sku_from_checkpoint(
                 sl.direction,
                 sl.qty_delta,
                 sl.inward_unit_cost_minor,
+                sl.inward_total_cost_minor,
                 sl.computed_cost_minor AS prev_computed_cost_minor,
                 sl.lot_id,
                 lot.expiry_date
@@ -103,6 +104,33 @@ async def replay_sku_from_checkpoint(
             (tenant_id, warehouse_id, assortment_id, cutoff_moment, cutoff_seq_id),
         )
         ledger_rows = await cur.fetchall()
+
+        init_last_outward_unit_cost_minor = 0
+        if checkpoint is not None:
+            await cur.execute(
+                """
+                SELECT computed_cost_minor, qty_delta
+                FROM stock_ledger
+                WHERE tenant_id = %s
+                  AND warehouse_id = %s
+                  AND assortment_id = %s
+                  AND is_active = TRUE
+                  AND direction = -1
+                  AND has_negative_cost = FALSE
+                  AND qty_delta > 0
+                  AND (moment, seq_id) <= (%s, %s)
+                ORDER BY moment DESC, seq_id DESC
+                LIMIT 1
+                """,
+                (tenant_id, warehouse_id, assortment_id, cutoff_moment, cutoff_seq_id),
+            )
+            last_out_row = await cur.fetchone()
+            if last_out_row is not None:
+                out_qty_scaled = qty_to_scaled_int(Decimal(last_out_row["qty_delta"]))
+                if out_qty_scaled > 0:
+                    init_last_outward_unit_cost_minor = (
+                        int(last_out_row["computed_cost_minor"]) * QTY_SCALE
+                    ) // out_qty_scaled
 
     lot_by_seq: dict[int, UUID | None] = {}
     init_qty_by_seq: dict[int, Decimal] = {}
@@ -255,6 +283,11 @@ async def replay_sku_from_checkpoint(
                 ),
                 is_sales_return=(r["doc_type"] in ("salesreturn", "retailsalesreturn")),
                 expiry_date_days=exp_days,
+                inward_total_cost_minor=(
+                    int(r["inward_total_cost_minor"])
+                    if r["inward_total_cost_minor"] is not None
+                    else None
+                ),
             )
         )
 
@@ -265,11 +298,26 @@ async def replay_sku_from_checkpoint(
     if costing_method == "AVCO":
         init_qty = qty_to_scaled_int(checkpoint.balance_qty) if checkpoint is not None else 0
         init_cost = int(checkpoint.balance_cost_minor) if checkpoint is not None else 0
-        replay = bormosklad_core.replay_avco_batch(init_qty, init_cost, moves)
+        replay = bormosklad_core.replay_avco_batch(
+            init_qty,
+            init_cost,
+            moves,
+            init_last_outward_unit_cost_minor,
+        )
     elif tracking_type == "LOT":
-        replay = bormosklad_core.replay_fefo_batch(initial_layers, moves, init_deficit)
+        replay = bormosklad_core.replay_fefo_batch(
+            initial_layers,
+            moves,
+            init_deficit,
+            init_last_outward_unit_cost_minor,
+        )
     else:
-        replay = bormosklad_core.replay_fifo_batch(initial_layers, moves, init_deficit)
+        replay = bormosklad_core.replay_fifo_batch(
+            initial_layers,
+            moves,
+            init_deficit,
+            init_last_outward_unit_cost_minor,
+        )
 
     seq_ids = [seq for seq, _, _ in replay.line_costs]
     costs = [cost for _, cost, _ in replay.line_costs]

@@ -55,13 +55,16 @@ pub struct LedgerMoveInput {
     /// Sales return: restores previous unit cost, but enters FIFO queue with the return timestamp
     pub is_sales_return: bool,
     pub expiry_date_days: Option<i32>,
+    /// Optional exact total inward cost (used when total is not evenly divisible by qty)
+    pub inward_total_cost_minor: Option<i64>,
 }
 
 #[pymethods]
 impl LedgerMoveInput {
     #[new]
-    #[pyo3(signature = (seq_id, moment_micros, direction, qty_scaled, inward_unit_cost_minor=None, is_sales_return=false, expiry_date_days=None))]
+    #[pyo3(signature = (seq_id, moment_micros, direction, qty_scaled, inward_unit_cost_minor=None, is_sales_return=false, expiry_date_days=None, inward_total_cost_minor=None))]
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub const fn new(
         seq_id: i64,
         moment_micros: i64,
@@ -70,6 +73,7 @@ impl LedgerMoveInput {
         inward_unit_cost_minor: Option<i64>,
         is_sales_return: bool,
         expiry_date_days: Option<i32>,
+        inward_total_cost_minor: Option<i64>,
     ) -> Self {
         Self {
             seq_id,
@@ -79,6 +83,7 @@ impl LedgerMoveInput {
             inward_unit_cost_minor,
             is_sales_return,
             expiry_date_days,
+            inward_total_cost_minor,
         }
     }
 }
@@ -131,6 +136,58 @@ const fn resolve_inward_unit_cost(mv: &LedgerMoveInput, last_outward_unit_cost: 
             None => 0,
         }
     }
+}
+
+fn compute_inward_cost_and_layers(
+    mv: &LedgerMoveInput,
+    effective_qty: i64,
+    unit_cost: i64,
+) -> Result<(i64, Vec<CostLayerInput>), CostingError> {
+    let base_cost_i128 = layer_value(effective_qty, unit_cost)?;
+    let total_cost_i128 = match mv.inward_total_cost_minor {
+        Some(tc) if effective_qty == mv.qty_scaled => i128::from(tc),
+        _ => base_cost_i128,
+    };
+    let total_cost = i64::try_from(total_cost_i128).map_err(|_| CostingError::Overflow)?;
+    let mut layers = Vec::new();
+    if effective_qty > 0 {
+        let rem_i128 = total_cost_i128 - base_cost_i128;
+        let qty_scale_i64 = i64::try_from(QTY_SCALE).map_err(|_| CostingError::Overflow)?;
+        if rem_i128 != 0 && effective_qty > qty_scale_i64 {
+            let rem_unit = i64::try_from(
+                i128::from(unit_cost)
+                    .checked_add(rem_i128)
+                    .ok_or(CostingError::Overflow)?,
+            )
+            .map_err(|_| CostingError::Overflow)?;
+            if rem_unit < 0 {
+                return Err(CostingError::InvalidCost(rem_unit));
+            }
+            layers.push(CostLayerInput {
+                layer_seq: mv.seq_id,
+                receipt_ts_micros: mv.moment_micros,
+                remaining_qty_scaled: effective_qty - qty_scale_i64,
+                unit_cost_minor: unit_cost,
+                expiry_date_days: mv.expiry_date_days,
+            });
+            layers.push(CostLayerInput {
+                layer_seq: mv.seq_id,
+                receipt_ts_micros: mv.moment_micros,
+                remaining_qty_scaled: qty_scale_i64,
+                unit_cost_minor: rem_unit,
+                expiry_date_days: mv.expiry_date_days,
+            });
+        } else {
+            layers.push(CostLayerInput {
+                layer_seq: mv.seq_id,
+                receipt_ts_micros: mv.moment_micros,
+                remaining_qty_scaled: effective_qty,
+                unit_cost_minor: unit_cost,
+                expiry_date_days: mv.expiry_date_days,
+            });
+        }
+    }
+    Ok((total_cost, layers))
 }
 
 #[inline]
@@ -274,24 +331,21 @@ pub fn run_deterministic_fifo_with_state(
         {
             return Err(CostingError::InvalidCost(c));
         }
+        if let Some(tc) = mv.inward_total_cost_minor
+            && tc < 0
+        {
+            return Err(CostingError::InvalidCost(tc));
+        }
         match mv.direction {
             1 => {
                 let unit_cost = resolve_inward_unit_cost(&mv, last_outward_unit_cost);
                 let absorbed = mv.qty_scaled.min(deficit_qty_scaled);
                 deficit_qty_scaled -= absorbed;
                 let effective_qty = mv.qty_scaled - absorbed;
-                let total_cost_i128 = layer_value(effective_qty, unit_cost)?;
-                let total_cost =
-                    i64::try_from(total_cost_i128).map_err(|_| CostingError::Overflow)?;
-
-                if effective_qty > 0 {
-                    queue.push_back(CostLayerInput {
-                        layer_seq: mv.seq_id,
-                        receipt_ts_micros: mv.moment_micros,
-                        remaining_qty_scaled: effective_qty,
-                        unit_cost_minor: unit_cost,
-                        expiry_date_days: mv.expiry_date_days,
-                    });
+                let (total_cost, new_layers) =
+                    compute_inward_cost_and_layers(&mv, effective_qty, unit_cost)?;
+                for layer in new_layers {
+                    queue.push_back(layer);
                 }
                 line_costs.push((mv.seq_id, total_cost, false));
             }
@@ -524,28 +578,25 @@ pub fn run_deterministic_fefo_with_state(
         {
             return Err(CostingError::InvalidCost(c));
         }
+        if let Some(tc) = mv.inward_total_cost_minor
+            && tc < 0
+        {
+            return Err(CostingError::InvalidCost(tc));
+        }
         match mv.direction {
             1 => {
                 let unit_cost = resolve_inward_unit_cost(&mv, last_outward_unit_cost);
                 let absorbed = mv.qty_scaled.min(deficit_qty_scaled);
                 deficit_qty_scaled -= absorbed;
                 let effective_qty = mv.qty_scaled - absorbed;
-                let total_cost_i128 = layer_value(effective_qty, unit_cost)?;
-                let total_cost =
-                    i64::try_from(total_cost_i128).map_err(|_| CostingError::Overflow)?;
-
-                if effective_qty > 0 {
+                let (total_cost, new_layers) =
+                    compute_inward_cost_and_layers(&mv, effective_qty, unit_cost)?;
+                for layer in new_layers {
                     heap.push(Reverse(FefoEntry {
                         expiry_key: mv.expiry_date_days.unwrap_or(i32::MAX),
                         receipt_ts_micros: mv.moment_micros,
                         layer_seq: mv.seq_id,
-                        layer: CostLayerInput {
-                            layer_seq: mv.seq_id,
-                            receipt_ts_micros: mv.moment_micros,
-                            remaining_qty_scaled: effective_qty,
-                            unit_cost_minor: unit_cost,
-                            expiry_date_days: mv.expiry_date_days,
-                        },
+                        layer,
                     }));
                 }
                 line_costs.push((mv.seq_id, total_cost, false));
@@ -644,6 +695,11 @@ pub fn run_deterministic_avco_with_state(
         {
             return Err(CostingError::InvalidCost(c));
         }
+        if let Some(tc) = mv.inward_total_cost_minor
+            && tc < 0
+        {
+            return Err(CostingError::InvalidCost(tc));
+        }
         match mv.direction {
             1 => {
                 let unit_cost = if mv.is_sales_return {
@@ -657,10 +713,15 @@ pub fn run_deterministic_avco_with_state(
                 } else {
                     mv_qty
                 };
-                let line_cost = effective_qty
-                    .checked_mul(i128::from(unit_cost))
-                    .ok_or(CostingError::Overflow)?
-                    / QTY_SCALE;
+                let line_cost = match mv.inward_total_cost_minor {
+                    Some(tc) if effective_qty == mv_qty => i128::from(tc),
+                    _ => {
+                        effective_qty
+                            .checked_mul(i128::from(unit_cost))
+                            .ok_or(CostingError::Overflow)?
+                            / QTY_SCALE
+                    }
+                };
                 stock_qty = stock_qty
                     .checked_add(mv_qty)
                     .ok_or(CostingError::Overflow)?;
