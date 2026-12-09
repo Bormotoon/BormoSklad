@@ -24,7 +24,7 @@ from bormosklad.services.posting import create_document
 def bench_rust_fifo_20k() -> float:
     """Measure 20,000-move FIFO batch replay latency in Rust."""
     base_ts = datetime(2026, 1, 1, tzinfo=UTC)
-    moves = []
+    moves: list[bormosklad_core.LedgerMoveInput] = []
     for i in range(20_000):
         is_in = i % 2 == 0
         moves.append(
