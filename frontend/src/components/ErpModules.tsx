@@ -3,6 +3,8 @@ import type {
   ApiClient,
   AuditEventRecord,
   BomRecord,
+  BridgeStatusRecord,
+  BridgeSyncOptions,
   Counterparty,
   EmployeeRecord,
   Organization,
@@ -797,27 +799,51 @@ export function IntegrationsScreen({ client }: { client: ApiClient }) {
   const [sgtinCode, setSgtinCode] = useState("");
   const [fbsStickerZpl, setFbsStickerZpl] = useState<string | null>(null);
 
+  const [bridgeStatus, setBridgeStatus] = useState<BridgeStatusRecord | null>(null);
+  const [bridgePeerUrl, setBridgePeerUrl] = useState("");
+  const [bridgePairingInput, setBridgePairingInput] = useState("");
+  const [generatedPairingCode, setGeneratedPairingCode] = useState<string | null>(null);
+  const [bridgeMessage, setBridgeMessage] = useState<string | null>(null);
+  const [bridgeBusy, setBridgeBusy] = useState(false);
+
   const loadAll = useCallback(async () => {
     try {
-      const [list, fbs] = await Promise.all([
+      const [list, fbs, bStatus] = await Promise.all([
         client.listWebhooks(),
         client.listFbsShipments(),
+        client.getBridgeStatus().catch(() => null),
       ]);
       setWebhooks(list);
       setFbsShipments(fbs);
+      if (bStatus) {
+        setBridgeStatus(bStatus);
+        if (!bridgePeerUrl && bStatus.auto_discovered_peer_url) {
+          setBridgePeerUrl(bStatus.auto_discovered_peer_url);
+        }
+      }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [client]);
+  }, [client, bridgePeerUrl]);
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([client.listWebhooks(), client.listFbsShipments()])
-      .then(([list, fbs]) => {
+    void Promise.all([
+      client.listWebhooks(),
+      client.listFbsShipments(),
+      client.getBridgeStatus().catch(() => null),
+    ])
+      .then(([list, fbs, bStatus]) => {
         if (cancelled) return;
         setWebhooks(list);
         setFbsShipments(fbs);
+        if (bStatus) {
+          setBridgeStatus(bStatus);
+          if (bStatus.auto_discovered_peer_url) {
+            setBridgePeerUrl((prev) => prev || bStatus.auto_discovered_peer_url || "");
+          }
+        }
         setError(null);
       })
       .catch((err: unknown) => {
@@ -827,6 +853,85 @@ export function IntegrationsScreen({ client }: { client: ApiClient }) {
       cancelled = true;
     };
   }, [client]);
+
+  const handleConnectBridge = async () => {
+    setBridgeBusy(true);
+    setBridgeMessage(null);
+    try {
+      const next = await client.connectBridge({
+        peer_base_url: bridgePeerUrl.trim() || bridgeStatus?.auto_discovered_peer_url || undefined,
+        pairing_code: bridgePairingInput.trim() || undefined,
+      });
+      setBridgeStatus(next);
+      setBridgeMessage("Интеграция с BormoStats подключена");
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBridgeBusy(false);
+    }
+  };
+
+  const handleGeneratePairingCode = async () => {
+    setBridgeBusy(true);
+    try {
+      const res = await client.generateBridgePairingCode();
+      setGeneratedPairingCode(res.pairing_code);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBridgeBusy(false);
+    }
+  };
+
+  const handleToggleBridgeOption = async (key: keyof BridgeSyncOptions) => {
+    if (!bridgeStatus) return;
+    const updated: BridgeSyncOptions = {
+      ...bridgeStatus.sync_options,
+      [key]: !bridgeStatus.sync_options[key],
+    };
+    try {
+      const next = await client.updateBridgeOptions(updated);
+      setBridgeStatus(next);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSyncBridgeNow = async () => {
+    setBridgeBusy(true);
+    setBridgeMessage(null);
+    try {
+      const summary = await client.syncBridgeNow();
+      setBridgeMessage(
+        `Синхронизировано: SKU ${summary.linked_skus}, COGS ${summary.cogs_items}, OPEX ${summary.opex_items}`,
+      );
+      const next = await client.getBridgeStatus().catch(() => null);
+      if (next) setBridgeStatus(next);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBridgeBusy(false);
+    }
+  };
+
+  const handleDisconnectBridge = async () => {
+    setBridgeBusy(true);
+    setBridgeMessage(null);
+    try {
+      const next = await client.disconnectBridge();
+      setBridgeStatus(next);
+      setBridgeMessage("Интеграция отключена (все данные сохранены)");
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBridgeBusy(false);
+    }
+  };
 
   const handleCreateWebhook = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -865,6 +970,143 @@ export function IntegrationsScreen({ client }: { client: ApiClient }) {
   return (
     <div className="space-y-4">
       <ErrorAlert message={error} />
+
+      <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900">
+              Интеграция с BormoStats (Аналитика и Репрайсер)
+            </h3>
+            <p className="text-xs text-slate-500">
+              Двусторонний мост BormoBridge v1: себестоимость FIFO/AVCO, FBO-остатки, реализация и OPEX
+            </p>
+          </div>
+          {bridgeStatus?.connected ? (
+            <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+              Активно
+            </span>
+          ) : (
+            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+              Не подключено
+            </span>
+          )}
+        </div>
+
+        {bridgeMessage && <p className="text-xs font-medium text-emerald-700">{bridgeMessage}</p>}
+
+        {!bridgeStatus?.connected ? (
+          <div className="space-y-2 text-sm">
+            <div className="flex flex-wrap gap-2">
+              <input
+                aria-label="URL сервера BormoStats"
+                value={bridgePeerUrl}
+                onChange={(e) => setBridgePeerUrl(e.target.value)}
+                placeholder={bridgeStatus?.auto_discovered_peer_url || "http://bormostats:8001"}
+                className="min-w-56 flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5"
+              />
+              <input
+                aria-label="Код привязки BormoStats"
+                value={bridgePairingInput}
+                onChange={(e) => setBridgePairingInput(e.target.value)}
+                placeholder="Код привязки (опционально)"
+                className="w-56 rounded-lg border border-slate-300 px-2.5 py-1.5"
+              />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={bridgeBusy}
+                onClick={() => void handleConnectBridge()}
+                className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                ⚡ Включить интеграцию с BormoStats в 1 клик
+              </button>
+              <button
+                type="button"
+                disabled={bridgeBusy}
+                onClick={() => void handleGeneratePairingCode()}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Сгенерировать код привязки
+              </button>
+            </div>
+            {generatedPairingCode && (
+              <p className="rounded bg-slate-50 p-2 font-mono text-xs text-slate-800">
+                Код привязки: {generatedPairingCode}
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-3 text-sm">
+            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+              <span>
+                Сервер: <strong className="text-slate-900">{bridgeStatus.peer_base_url}</strong>
+              </span>
+              <span>
+                Организация: <strong className="text-slate-900">{bridgeStatus.peer_organization_id}</strong>
+              </span>
+              <span>
+                Связанных SKU: <strong className="text-slate-900">{bridgeStatus.linked_skus_count}</strong>
+              </span>
+              <span>
+                FBO-складов: <strong className="text-slate-900">{bridgeStatus.fbo_mirror_warehouses_count}</strong>
+              </span>
+              {bridgeStatus.peer_base_url && (
+                <a
+                  href={bridgeStatus.peer_base_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-medium text-blue-600 hover:underline"
+                >
+                  Открыть BormoStats ↗
+                </a>
+              )}
+            </div>
+
+            <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-3">
+              {(
+                [
+                  ["sync_cogs", "Себестоимость FIFO/AVCO"],
+                  ["sync_fbo_stocks", "Зеркало остатков FBO"],
+                  ["sync_realization", "Отчёты реализации"],
+                  ["sync_opex_expenses", "OPEX расходы в P&L"],
+                  ["sync_supply_planning", "Черновики пополнения"],
+                  ["sync_pim_catalog", "Обогащение каталога PIM"],
+                ] as const
+              ).map(([optKey, label]) => (
+                <label key={optKey} className="flex items-center gap-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={bridgeStatus.sync_options[optKey]}
+                    onChange={() => void handleToggleBridgeOption(optKey)}
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={bridgeBusy}
+                onClick={() => void handleSyncBridgeNow()}
+                className="rounded-lg bg-slate-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                Синхронизировать сейчас
+              </button>
+              <button
+                type="button"
+                disabled={bridgeBusy}
+                onClick={() => void handleDisconnectBridge()}
+                className="rounded-lg border border-rose-300 px-3 py-1.5 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+              >
+                Отключить интеграцию (без потери данных)
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       <div className="grid gap-4 md:grid-cols-2">
         <form
           onSubmit={(e) => void handleCreateWebhook(e)}

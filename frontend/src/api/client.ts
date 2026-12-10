@@ -4,7 +4,44 @@ export interface Warehouse {
   name: string;
   code: string | null;
   address_storage: boolean;
+  is_fbo_mirror?: boolean;
   archived: boolean;
+}
+
+export interface BridgeSyncOptions {
+  sync_cogs: boolean;
+  sync_fbo_stocks: boolean;
+  sync_realization: boolean;
+  sync_opex_expenses: boolean;
+  sync_supply_planning: boolean;
+  sync_pim_catalog: boolean;
+}
+
+export interface BridgeStatusRecord {
+  connected: boolean;
+  status: "ACTIVE" | "PAUSED" | "DISCONNECTED";
+  peer_base_url: string | null;
+  peer_organization_id: string | null;
+  auto_discovered_peer_url: string | null;
+  sync_options: BridgeSyncOptions;
+  linked_skus_count: number;
+  fbo_mirror_warehouses_count: number;
+  last_synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface BridgePairingCodeRecord {
+  pairing_code: string;
+  expires_at: string;
+}
+
+export interface BridgeSyncSummary {
+  status: string;
+  linked_skus: number;
+  cogs_items: number;
+  opex_items: number;
+  pushed_to_peer: boolean;
+  error: string | null;
 }
 
 export interface Organization {
@@ -793,5 +830,39 @@ export class ApiClient {
       throw new Error(`API ${res.status}: ${await res.text()}`);
     }
     return res.text();
+  }
+
+  getBridgeStatus(): Promise<BridgeStatusRecord> {
+    return this.request("/integrations/bridge/status");
+  }
+
+  generateBridgePairingCode(): Promise<BridgePairingCodeRecord> {
+    return this.request("/integrations/bridge/pairing-code", { method: "POST" });
+  }
+
+  connectBridge(payload: {
+    peer_base_url?: string;
+    pairing_code?: string;
+    peer_organization_id?: string;
+  }): Promise<BridgeStatusRecord> {
+    return this.request("/integrations/bridge/connect", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateBridgeOptions(options: BridgeSyncOptions): Promise<BridgeStatusRecord> {
+    return this.request("/integrations/bridge/options", {
+      method: "PUT",
+      body: JSON.stringify(options),
+    });
+  }
+
+  syncBridgeNow(): Promise<BridgeSyncSummary> {
+    return this.request("/integrations/bridge/sync-now", { method: "POST" });
+  }
+
+  disconnectBridge(): Promise<BridgeStatusRecord> {
+    return this.request("/integrations/bridge/disconnect", { method: "POST" });
   }
 }
