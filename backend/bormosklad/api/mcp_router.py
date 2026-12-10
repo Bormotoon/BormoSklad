@@ -78,6 +78,7 @@ async def mcp_rpc(
             "get_profitability_summary": "reporting:read",
             "list_orders": "docs:read",
             "create_draft_document": "docs:write",
+            "get_bridge_status_and_cogs": "integrations:read",
         }
         required_scope = tool_scope_map.get(tool_name)
         if required_scope is not None and not has_scope(auth, required_scope):
