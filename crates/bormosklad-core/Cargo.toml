@@ -14,7 +14,7 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-pyo3 = "0.24"
+pyo3 = "0.29"
 serde_json = "1"
 thiserror = "2.0"
 typst = "0.15"
