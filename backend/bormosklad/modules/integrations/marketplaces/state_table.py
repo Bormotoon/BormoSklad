@@ -5,9 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID  # noqa: TC003
 
+import sqlalchemy as sa
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
+from sqlalchemy.dialects import postgresql
 
 from bormosklad.core.crypto import encrypt_credentials
 from bormosklad.core.db import tenant_tx
@@ -19,6 +21,24 @@ if TYPE_CHECKING:
 
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
+
+metadata = sa.MetaData()
+
+fbs_shipments_table = sa.Table(
+    "fbs_shipments",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("channel_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("external_supply_id", sa.Text, nullable=False),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("status", sa.Text, nullable=False),
+    sa.Column("order_doc_ids", postgresql.ARRAY(postgresql.UUID(as_uuid=True)), nullable=False),
+    sa.Column("sgtin_map_json", postgresql.JSONB, nullable=False),
+    sa.Column("sticker_zpl", sa.Text, nullable=True),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)
 
 MarketplaceProvider = Literal["ozon", "wildberries", "yandex_market"]
 

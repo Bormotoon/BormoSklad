@@ -16,6 +16,7 @@ warehouse_slots_table = sa.Table(
     sa.Column("zone_name", sa.Text, nullable=False),
     sa.Column("name", sa.Text, nullable=False),
     sa.Column("barcode", sa.Text, nullable=True),
+    sa.Column("sort_order", sa.Integer, nullable=False),
 )
 
 stock_ledger_table = sa.Table(
@@ -71,4 +72,22 @@ stock_lot_slot_balances_table = sa.Table(
     sa.Column("lot_id", postgresql.UUID(as_uuid=True), primary_key=True),
     sa.Column("slot_id", postgresql.UUID(as_uuid=True), primary_key=True),
     sa.Column("stock_qty", sa.Numeric(18, 6), nullable=False),
+)
+
+reorder_rules_table = sa.Table(
+    "reorder_rules",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("warehouse_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("assortment_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("min_qty", sa.Numeric(18, 6), nullable=False),
+    sa.Column("max_qty", sa.Numeric(18, 6), nullable=False),
+    sa.Column("multiple_qty", sa.Numeric(18, 6), nullable=False),
+    sa.Column("lead_time_days", sa.Integer, nullable=False),
+    sa.Column("route", sa.Text, nullable=False),
+    sa.Column("preferred_counterparty_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("source_warehouse_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("plan_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("active", sa.Boolean, nullable=False),
 )

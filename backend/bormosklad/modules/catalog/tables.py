@@ -168,3 +168,64 @@ entity_attribute_index_table = sa.Table(
     sa.Column("val_bool", sa.Boolean, nullable=True),
     sa.Column("val_ref_id", postgresql.UUID(as_uuid=True), nullable=True),
 )
+
+currencies_table = sa.Table(
+    "currencies",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("code", sa.String(3), nullable=False),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("full_name", sa.Text, nullable=True),
+    sa.Column("rate", sa.Numeric(18, 8), nullable=False),
+    sa.Column("multiplicity", sa.Integer, nullable=False),
+    sa.Column("is_default", sa.Boolean, nullable=False),
+    sa.Column("is_indirect", sa.Boolean, nullable=False),
+    sa.Column("archived", sa.Boolean, nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+discounts_table = sa.Table(
+    "discounts",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("name", sa.Text, nullable=False),
+    sa.Column("discount_type", sa.Text, nullable=False),
+    sa.Column("discount_bps", sa.Integer, nullable=False),
+    sa.Column("levels_json", postgresql.JSONB, nullable=False),
+    sa.Column("accrual_bps", sa.Integer, nullable=False),
+    sa.Column("max_pay_bps", sa.Integer, nullable=False),
+    sa.Column("active", sa.Boolean, nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+bonus_transactions_table = sa.Table(
+    "bonus_transactions",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("counterparty_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("bonus_program_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("document_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("transaction_type", sa.Text, nullable=False),
+    sa.Column("bonus_value_minor", sa.BigInteger, nullable=False),
+    sa.Column("moment", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+entity_files_table = sa.Table(
+    "entity_files",
+    metadata,
+    sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+    sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("entity_type", sa.Text, nullable=False),
+    sa.Column("entity_id", postgresql.UUID(as_uuid=True), nullable=False),
+    sa.Column("kind", sa.Text, nullable=False),
+    sa.Column("filename", sa.Text, nullable=False),
+    sa.Column("content_type", sa.Text, nullable=False),
+    sa.Column("size_bytes", sa.BigInteger, nullable=False),
+    sa.Column("sha256_hex", sa.Text, nullable=False),
+    sa.Column("content_b64", sa.Text, nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+)

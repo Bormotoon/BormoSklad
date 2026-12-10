@@ -35,6 +35,7 @@ finance_ledger_table = sa.Table(
     sa.Column("direction", sa.SmallInteger, nullable=False),
     sa.Column("purpose", sa.Text, nullable=True),
     sa.Column("sync_id", postgresql.UUID(as_uuid=True), nullable=True),
+    sa.Column("bank_doc_key", sa.Text, nullable=True),
     sa.Column("is_active", sa.Boolean, nullable=False),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
 )
