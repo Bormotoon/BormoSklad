@@ -13,6 +13,7 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 from bormosklad.core.money import MinorMoney
+from bormosklad.core.outbox import enqueue_task
 from bormosklad.core.uuid7 import uuid7
 
 if TYPE_CHECKING:
@@ -239,6 +240,7 @@ async def import_bank_statement_in_tx(
     skipped_duplicates = 0
     created_counterparties = 0
     payment_ids: list[UUID] = []
+    out_payment_ids: list[UUID] = []
 
     for doc in stmt.documents:
         is_incoming = False
@@ -349,7 +351,10 @@ async def import_bank_statement_in_tx(
             continue
 
         imported_count += 1
-        payment_ids.append(UUID(str(inserted["id"])))
+        new_pid = UUID(str(inserted["id"]))
+        payment_ids.append(new_pid)
+        if doc_type == "paymentout":
+            out_payment_ids.append(new_pid)
 
         delta = int(doc.amount_minor) * direction
         await conn.execute(
@@ -364,6 +369,30 @@ async def import_bank_statement_in_tx(
             """,
             (tenant_id, cp_id, delta),
         )
+
+    if out_payment_ids:
+        cur_bridge = await conn.execute(
+            """
+            SELECT 1 FROM bridge_connections
+            WHERE tenant_id = %s
+              AND peer_product = 'bormostats'
+              AND status = 'ACTIVE'
+              AND COALESCE((sync_options_json->>'sync_opex_expenses')::boolean, TRUE) IS TRUE
+            LIMIT 1
+            """,
+            (tenant_id,),
+        )
+        if await cur_bridge.fetchone() is not None:
+            await enqueue_task(
+                conn,
+                queue_name="integrations",
+                task_name="integrations.bridge_push_opex",
+                args={
+                    "tenant_id": str(tenant_id),
+                    "payment_ids": [str(pid) for pid in out_payment_ids],
+                },
+                queueing_lock=f"bridge_opex:{tenant_id}",
+            )
 
     return BankImportResult(
         parsed_count=len(stmt.documents),

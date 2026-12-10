@@ -16,6 +16,7 @@ PaymentDocType = Literal["paymentin", "paymentout", "cashin", "cashout"]
 class PaymentArticleCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     kind: Literal["INCOME", "EXPENSE", "BOTH"] = "BOTH"
+    include_in_mp_pnl: bool = True
 
 
 class PaymentArticleRead(BaseModel):
@@ -25,6 +26,7 @@ class PaymentArticleRead(BaseModel):
     tenant_id: UUID
     name: str
     kind: str
+    include_in_mp_pnl: bool = True
     archived: bool
 
 

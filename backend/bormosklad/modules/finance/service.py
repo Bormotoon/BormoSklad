@@ -12,6 +12,7 @@ from sqlalchemy.dialects import postgresql
 from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
 from bormosklad.core.errors import ClosedPeriodError
 from bormosklad.core.money import MinorMoney
+from bormosklad.core.outbox import enqueue_task
 from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.finance.schemas import (
     CashflowReport,
@@ -70,6 +71,7 @@ async def create_payment_article(
                 tenant_id=tenant_id,
                 name=payload.name,
                 kind=payload.kind,
+                include_in_mp_pnl=payload.include_in_mp_pnl,
                 archived=False,
             )
             .returning(*payment_articles_table.c)
@@ -165,6 +167,31 @@ async def create_payment(
                 """,
                 (tenant_id, payload.counterparty_id, delta),
             )
+
+        if payload.applicable and payload.doc_type in ("paymentout", "cashout"):
+            cur_bridge = await conn.execute(
+                """
+                SELECT 1
+                FROM bridge_connections AS bc
+                LEFT JOIN payment_articles AS pa
+                  ON pa.tenant_id = bc.tenant_id AND pa.id = %s
+                WHERE bc.tenant_id = %s
+                  AND bc.peer_product = 'bormostats'
+                  AND bc.status = 'ACTIVE'
+                  AND COALESCE((bc.sync_options_json->>'sync_opex_expenses')::boolean, TRUE) IS TRUE
+                  AND COALESCE(pa.include_in_mp_pnl, TRUE) IS TRUE
+                LIMIT 1
+                """,
+                (payload.article_id, tenant_id),
+            )
+            if await cur_bridge.fetchone() is not None:
+                await enqueue_task(
+                    conn,
+                    queue_name="integrations",
+                    task_name="integrations.bridge_push_opex",
+                    args={"tenant_id": str(tenant_id), "payment_ids": [str(row["id"])]},
+                    queueing_lock=f"bridge_opex:{tenant_id}",
+                )
 
         return PaymentRead.model_validate(row)
 

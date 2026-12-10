@@ -22,6 +22,7 @@ class WarehouseCreate(BaseModel):
     code: str | None = Field(default=None, max_length=64)
     description: str | None = None
     address_storage: bool = False
+    is_fbo_mirror: bool = False
     archived: bool = False
 
 
@@ -30,9 +31,10 @@ class WarehouseUpdate(BaseModel):
     code: str | None = Field(default=None, max_length=64)
     description: str | None = None
     address_storage: bool | None = None
+    is_fbo_mirror: bool | None = None
     archived: bool | None = None
 
-    @field_validator("name", "address_storage", "archived", mode="before")
+    @field_validator("name", "address_storage", "is_fbo_mirror", "archived", mode="before")
     @classmethod
     def _reject_null_not_null_fields(cls, value: Any) -> Any:
         if value is None:
@@ -49,6 +51,7 @@ class WarehouseRead(BaseModel):
     code: str | None
     description: str | None = None
     address_storage: bool
+    is_fbo_mirror: bool = False
     archived: bool
 
 

@@ -16,6 +16,7 @@ warehouses_table = sa.Table(
     sa.Column("code", sa.Text, nullable=True),
     sa.Column("description", sa.Text, nullable=True),
     sa.Column("address_storage", sa.Boolean, nullable=False),
+    sa.Column("is_fbo_mirror", sa.Boolean, nullable=False, server_default=sa.text("false")),
     sa.Column("archived", sa.Boolean, nullable=False),
 )
 

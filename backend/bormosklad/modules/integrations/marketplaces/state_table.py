@@ -160,6 +160,8 @@ async def bump_sync_state_in_tx(
             FROM stock_sync_state AS s
             JOIN marketplace_channels AS mc
               ON mc.tenant_id = s.tenant_id AND mc.id = s.channel_id
+            JOIN warehouses AS w
+              ON w.tenant_id = s.tenant_id AND w.id = s.warehouse_id
             LEFT JOIN stock_balances AS sb
               ON sb.tenant_id = s.tenant_id
              AND sb.warehouse_id = s.warehouse_id
@@ -168,6 +170,7 @@ async def bump_sync_state_in_tx(
               AND s.warehouse_id = %s
               AND s.assortment_id = ANY(%s)
               AND mc.enabled = TRUE
+              AND w.is_fbo_mirror IS FALSE
         )
         UPDATE stock_sync_state AS s
         SET
@@ -186,12 +189,15 @@ async def bump_sync_state_in_tx(
     async with conn.cursor() as cur:
         await cur.execute(
             """
-            SELECT DISTINCT channel_id
-            FROM stock_sync_state
-            WHERE tenant_id = %s
-              AND warehouse_id = %s
-              AND assortment_id = ANY(%s)
-              AND dirty = TRUE
+            SELECT DISTINCT s.channel_id
+            FROM stock_sync_state AS s
+            JOIN warehouses AS w
+              ON w.tenant_id = s.tenant_id AND w.id = s.warehouse_id
+            WHERE s.tenant_id = %s
+              AND s.warehouse_id = %s
+              AND s.assortment_id = ANY(%s)
+              AND s.dirty = TRUE
+              AND w.is_fbo_mirror IS FALSE
             """,
             (tenant_id, warehouse_id, list(assortment_ids)),
         )

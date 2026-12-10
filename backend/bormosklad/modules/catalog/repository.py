@@ -51,6 +51,7 @@ async def insert_warehouse(
             code=payload.code,
             description=payload.description,
             address_storage=payload.address_storage,
+            is_fbo_mirror=payload.is_fbo_mirror,
             archived=payload.archived,
         )
         .returning(*warehouses_table.c)

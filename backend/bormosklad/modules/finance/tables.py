@@ -14,6 +14,7 @@ payment_articles_table = sa.Table(
     sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
     sa.Column("name", sa.Text, nullable=False),
     sa.Column("kind", sa.Text, nullable=False),
+    sa.Column("include_in_mp_pnl", sa.Boolean, nullable=False, server_default=sa.text("true")),
     sa.Column("archived", sa.Boolean, nullable=False),
 )
 
