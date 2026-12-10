@@ -18,6 +18,7 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from bormosklad.api.auth import (
     AuthContext,
@@ -32,6 +33,7 @@ from bormosklad.api.remap12.filter_compiler import (
     compile_remap_order,
     escape_like,
 )
+from bormosklad.api.remap12.meta import build_meta as make_meta
 from bormosklad.api.remap12.meta import build_meta_array
 from bormosklad.api.remap12.ratelimit import TokenRateLimiter, default_rate_limiter
 from bormosklad.api.remap12.serializers import (
@@ -56,7 +58,14 @@ from bormosklad.api.v2.deps import has_scope
 from bormosklad.core.config import get_settings
 from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
 from bormosklad.core.errors import AuthenticationError, BormoSkladError, PermissionDeniedError
-from bormosklad.core.money import Qty
+from bormosklad.core.money import MinorMoney, Qty
+from bormosklad.core.uuid7 import uuid7
+from bormosklad.modules.catalog.currencies_discounts import DiscountType
+from bormosklad.modules.catalog.files_service import (
+    EntityFileCreate,
+    list_entity_files,
+    save_entity_file,
+)
 from bormosklad.modules.catalog.schemas import (
     AssortmentCreate,
     AssortmentUpdate,
@@ -77,7 +86,10 @@ from bormosklad.modules.catalog.service import (
 )
 from bormosklad.modules.catalog.tables import (
     assortment_table,
+    bonus_transactions_table,
     counterparties_table,
+    currencies_table,
+    discounts_table,
     organizations_table,
     warehouses_table,
 )
@@ -92,6 +104,7 @@ from bormosklad.modules.docs.service import get_document
 from bormosklad.modules.docs.tables import documents_table
 from bormosklad.modules.iam import service as iam_service
 from bormosklad.modules.iam.rbac import authenticate_employee_by_login, check_employee_abac
+from bormosklad.modules.integrations.edo.upd503 import export_upd_503_xml
 from bormosklad.modules.integrations.webhooks import enqueue_webhook_deliveries
 from bormosklad.modules.printing.service import (
     enrich_document_for_print,
@@ -121,6 +134,14 @@ DOC_TYPES: frozenset[str] = frozenset(
         "retailsalesreturn",
         "processing",
         "inventory",
+        "invoiceout",
+        "invoicein",
+        "factureout",
+        "facturein",
+        "commissionreportin",
+        "commissionreportout",
+        "internalorder",
+        "pricelist",
     }
 )
 
@@ -560,6 +581,94 @@ async def remap_list_entities(
             page = await fetch_all_sa(conn, stmt.order_by(*orders).limit(limit).offset(offset))
             rows_out = [serialize_store_remap(r, base_url=base_url) for r in page]
 
+        elif entity_type == "currency":
+            stmt = sa.select(currencies_table).where(
+                currencies_table.c.tenant_id == auth.tenant_id,
+                currencies_table.c.archived.is_(False),
+            )
+            count_row = await fetch_one_sa(
+                conn, sa.select(sa.func.count().label("cnt")).select_from(stmt.subquery())
+            )
+            total_size = int(count_row["cnt"]) if count_row else 0
+            page = await fetch_all_sa(
+                conn, stmt.order_by(currencies_table.c.code).limit(limit).offset(offset)
+            )
+            rows_out = [
+                {
+                    "meta": make_meta(base_url, "currency", r["id"]),
+                    "id": str(r["id"]),
+                    "name": r["name"],
+                    "fullName": r.get("full_name") or r["name"],
+                    "code": r["code"],
+                    "isoCode": r["code"],
+                    "rate": str(r["rate"]),
+                    "multiplicity": int(r["multiplicity"]),
+                    "default": bool(r["is_default"]),
+                    "indirect": bool(r["is_indirect"]),
+                    "archived": bool(r["archived"]),
+                }
+                for r in page
+            ]
+
+        elif entity_type in (
+            "discount",
+            "accumulationdiscount",
+            "personaldiscount",
+            "bonusprogram",
+        ):
+            stmt = sa.select(discounts_table).where(discounts_table.c.tenant_id == auth.tenant_id)
+            if entity_type == "accumulationdiscount":
+                stmt = stmt.where(discounts_table.c.discount_type == "accumulation")
+            elif entity_type == "personaldiscount":
+                stmt = stmt.where(discounts_table.c.discount_type == "personal")
+            elif entity_type == "bonusprogram":
+                stmt = stmt.where(discounts_table.c.discount_type == "bonus_program")
+            count_row = await fetch_one_sa(
+                conn, sa.select(sa.func.count().label("cnt")).select_from(stmt.subquery())
+            )
+            total_size = int(count_row["cnt"]) if count_row else 0
+            page = await fetch_all_sa(
+                conn, stmt.order_by(discounts_table.c.created_at.desc()).limit(limit).offset(offset)
+            )
+            rows_out = [
+                {
+                    "meta": make_meta(base_url, entity_type, r["id"]),
+                    "id": str(r["id"]),
+                    "name": r["name"],
+                    "active": bool(r["active"]),
+                    "discountType": r["discount_type"],
+                    "discountBps": int(r["discount_bps"]),
+                    "levels": r["levels_json"],
+                    "accrualBps": int(r["accrual_bps"]),
+                    "maxPayBps": int(r["max_pay_bps"]),
+                }
+                for r in page
+            ]
+
+        elif entity_type == "bonustransaction":
+            stmt = sa.select(bonus_transactions_table).where(
+                bonus_transactions_table.c.tenant_id == auth.tenant_id
+            )
+            count_row = await fetch_one_sa(
+                conn, sa.select(sa.func.count().label("cnt")).select_from(stmt.subquery())
+            )
+            total_size = int(count_row["cnt"]) if count_row else 0
+            page = await fetch_all_sa(
+                conn,
+                stmt.order_by(bonus_transactions_table.c.moment.desc()).limit(limit).offset(offset),
+            )
+            rows_out = [
+                {
+                    "meta": make_meta(base_url, "bonustransaction", r["id"]),
+                    "id": str(r["id"]),
+                    "transactionType": r["transaction_type"],
+                    "bonusValue": int(r["bonus_value_minor"]),
+                    "moment": r["moment"].isoformat(),
+                    "agent": {"meta": make_meta(base_url, "counterparty", r["counterparty_id"])},
+                }
+                for r in page
+            ]
+
         elif entity_type in DOC_TYPES:
             allowed_wh: list[UUID] | None = None
             emp_dept_id: UUID | None = None
@@ -804,6 +913,64 @@ async def remap_get_entity(
             row = await fetch_one_sa(conn, stmt)
             if row is not None:
                 row_out = serialize_store_remap(row, base_url=base_url)
+        elif entity_type == "currency":
+            stmt = sa.select(currencies_table).where(
+                currencies_table.c.tenant_id == auth.tenant_id,
+                currencies_table.c.id == entity_id,
+            )
+            row = await fetch_one_sa(conn, stmt)
+            if row is not None:
+                row_out = {
+                    "meta": make_meta(base_url, "currency", row["id"]),
+                    "id": str(row["id"]),
+                    "name": row["name"],
+                    "fullName": row.get("full_name") or row["name"],
+                    "code": row["code"],
+                    "isoCode": row["code"],
+                    "rate": str(row["rate"]),
+                    "multiplicity": int(row["multiplicity"]),
+                    "default": bool(row["is_default"]),
+                    "indirect": bool(row["is_indirect"]),
+                    "archived": bool(row["archived"]),
+                }
+        elif entity_type in (
+            "discount",
+            "accumulationdiscount",
+            "personaldiscount",
+            "bonusprogram",
+        ):
+            stmt = sa.select(discounts_table).where(
+                discounts_table.c.tenant_id == auth.tenant_id,
+                discounts_table.c.id == entity_id,
+            )
+            row = await fetch_one_sa(conn, stmt)
+            if row is not None:
+                row_out = {
+                    "meta": make_meta(base_url, entity_type, row["id"]),
+                    "id": str(row["id"]),
+                    "name": row["name"],
+                    "active": bool(row["active"]),
+                    "discountType": row["discount_type"],
+                    "discountBps": int(row["discount_bps"]),
+                    "levels": row["levels_json"],
+                    "accrualBps": int(row["accrual_bps"]),
+                    "maxPayBps": int(row["max_pay_bps"]),
+                }
+        elif entity_type == "bonustransaction":
+            stmt = sa.select(bonus_transactions_table).where(
+                bonus_transactions_table.c.tenant_id == auth.tenant_id,
+                bonus_transactions_table.c.id == entity_id,
+            )
+            row = await fetch_one_sa(conn, stmt)
+            if row is not None:
+                row_out = {
+                    "meta": make_meta(base_url, "bonustransaction", row["id"]),
+                    "id": str(row["id"]),
+                    "transactionType": row["transaction_type"],
+                    "bonusValue": int(row["bonus_value_minor"]),
+                    "moment": row["moment"].isoformat(),
+                    "agent": {"meta": make_meta(base_url, "counterparty", row["counterparty_id"])},
+                }
         elif entity_type in DOC_TYPES:
             stmt = sa.select(documents_table).where(
                 documents_table.c.tenant_id == auth.tenant_id,
@@ -1080,6 +1247,107 @@ async def _create_single_remap_entity_in_tx(
         return serialize_organization_remap(
             created_org.model_dump(), base_url=base_url, tz_name=tz_name
         )
+
+    if entity_type == "currency":
+        cid = uuid7()
+        code = str(item.get("isoCode") or item.get("code") or "USD").strip().upper()[:3]
+        rate_val = Decimal(str(item.get("rate") or "1.0"))
+        row = await fetch_one_sa(
+            conn,
+            sa.insert(currencies_table)
+            .values(
+                id=cid,
+                tenant_id=tenant_id,
+                code=code,
+                name=str(item.get("name") or code),
+                full_name=item.get("fullName"),
+                rate=rate_val,
+                multiplicity=int(item.get("multiplicity") or 1),
+                is_default=bool(item.get("default", False)),
+                is_indirect=bool(item.get("indirect", False)),
+                archived=False,
+                updated_at=datetime.now(UTC),
+            )
+            .returning(*currencies_table.c),
+        )
+        assert row is not None
+        return {
+            "meta": make_meta(base_url, "currency", row["id"]),
+            "id": str(row["id"]),
+            "name": row["name"],
+            "code": row["code"],
+            "isoCode": row["code"],
+            "rate": str(row["rate"]),
+            "multiplicity": int(row["multiplicity"]),
+        }
+
+    if entity_type in ("discount", "accumulationdiscount", "personaldiscount", "bonusprogram"):
+        did = uuid7()
+        dtype_map: dict[str, DiscountType] = {
+            "accumulationdiscount": "accumulation",
+            "personaldiscount": "personal",
+            "bonusprogram": "bonus_program",
+        }
+        dtype: DiscountType = dtype_map.get(entity_type, "personal")
+        row = await fetch_one_sa(
+            conn,
+            sa.insert(discounts_table)
+            .values(
+                id=did,
+                tenant_id=tenant_id,
+                name=str(item.get("name") or "Discount"),
+                discount_type=dtype,
+                discount_bps=int(item.get("discountBps") or 0),
+                levels_json=Jsonb(list(item.get("levels") or [])),
+                accrual_bps=int(item.get("accrualBps") or 0),
+                max_pay_bps=int(item.get("maxPayBps") or 10_000),
+                active=bool(item.get("active", True)),
+                created_at=datetime.now(UTC),
+            )
+            .returning(*discounts_table.c),
+        )
+        assert row is not None
+        return {
+            "meta": make_meta(base_url, entity_type, row["id"]),
+            "id": str(row["id"]),
+            "name": row["name"],
+            "active": bool(row["active"]),
+            "discountType": row["discount_type"],
+            "discountBps": int(row["discount_bps"]),
+        }
+
+    if entity_type == "bonustransaction":
+        agent_id = ref_to_uuid(item.get("agent"))
+        if agent_id is None:
+            raise BormoSkladError("bonustransaction requires agent.meta.href", code=3000)
+        bid = uuid7()
+        now = datetime.now(UTC)
+        tx_type = str(item.get("transactionType") or "EARNING").upper()
+        val_minor = MinorMoney(int(item.get("bonusValue") or 0))
+        row = await fetch_one_sa(
+            conn,
+            sa.insert(bonus_transactions_table)
+            .values(
+                id=bid,
+                tenant_id=tenant_id,
+                counterparty_id=agent_id,
+                bonus_program_id=ref_to_uuid(item.get("bonusProgram")),
+                document_id=None,
+                transaction_type=tx_type,
+                bonus_value_minor=int(val_minor),
+                moment=now,
+                created_at=now,
+            )
+            .returning(*bonus_transactions_table.c),
+        )
+        assert row is not None
+        return {
+            "meta": make_meta(base_url, "bonustransaction", row["id"]),
+            "id": str(row["id"]),
+            "transactionType": row["transaction_type"],
+            "bonusValue": int(row["bonus_value_minor"]),
+            "moment": row["moment"].isoformat(),
+        }
 
     if entity_type in DOC_TYPES:
         dp = RemapDocumentPayload.model_validate(item)
@@ -1648,6 +1916,7 @@ async def remap_export_document(
     request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
     embeddedtemplate: Annotated[str, Query()] = "upd",
+    format: Annotated[str | None, Query()] = None,
 ) -> Response:
     _require_remap_scope(auth, entity_type, "read")
     rl_headers = check_rate_limit(auth)
@@ -1677,6 +1946,17 @@ async def remap_export_document(
         enriched_doc = await enrich_document_for_print(
             conn, auth.tenant_id, doc.model_dump(mode="json")
         )
+    if embeddedtemplate == "upd503_xml" or format == "upd503_xml":
+        xml_filename, xml_bytes = export_upd_503_xml(enriched_doc, can_view_cost=auth.can_view_cost)
+        safe_xml = re.sub(r"[^a-zA-Z0-9._-]", "_", xml_filename)
+        return Response(
+            content=xml_bytes,
+            media_type="application/xml",
+            headers={
+                **rl_headers,
+                "Content-Disposition": f'attachment; filename="{safe_xml}"',
+            },
+        )
     pdf_bytes = render_document_pdf_bytes(
         embeddedtemplate,
         enriched_doc,
@@ -1690,6 +1970,112 @@ async def remap_export_document(
             **rl_headers,
             "Content-Disposition": f'attachment; filename="{safe_template}.pdf"',
         },
+    )
+
+
+@remap12_router.get("/entity/{entity_type}/{entity_id}/{attach_kind}")
+async def remap_list_entity_attachments(
+    entity_type: str,
+    entity_id: UUID,
+    attach_kind: str,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> Response:
+    if attach_kind not in ("images", "files"):
+        return remap_error_response(status.HTTP_404_NOT_FOUND, "Not found", code=1001)
+    _require_remap_scope(auth, entity_type, "read")
+    rl_headers = check_rate_limit(auth)
+    pool = request.app.state.db_pool
+    base_url = str(request.base_url).rstrip("/")
+    db_entity_type = (
+        "document"
+        if entity_type in DOC_TYPES
+        else (
+            "assortment"
+            if entity_type in ("product", "service", "bundle", "variant")
+            else entity_type
+        )
+    )
+    kind_filter = "image" if attach_kind == "images" else None
+    items = await list_entity_files(
+        pool, auth.tenant_id, entity_type=db_entity_type, entity_id=entity_id, kind=kind_filter
+    )
+    rows: list[dict[str, Any]] = []
+    for it in items:
+        row_obj: dict[str, Any] = {
+            "meta": make_meta(base_url, f"{entity_type}/{entity_id}/{attach_kind}", it.id),
+            "title": it.filename,
+            "filename": it.filename,
+            "size": it.size_bytes,
+            "updated": it.created_at.isoformat(),
+        }
+        if attach_kind == "images":
+            row_obj["miniature"] = {
+                "href": f"{base_url}/api/remap/1.2/download/{it.id}",
+                "mediaType": it.content_type,
+            }
+        else:
+            row_obj["downloadHref"] = f"{base_url}/api/remap/1.2/download/{it.id}"
+        rows.append(row_obj)
+    return remap_json_response(
+        {
+            "meta": build_meta_array(
+                base_url,
+                f"{entity_type}/{entity_id}/{attach_kind}",
+                size=len(rows),
+                limit=100,
+                offset=0,
+            ),
+            "rows": rows,
+        },
+        headers=rl_headers,
+    )
+
+
+@remap12_router.post("/entity/{entity_type}/{entity_id}/{attach_kind}")
+async def remap_upload_entity_attachment(
+    entity_type: str,
+    entity_id: UUID,
+    attach_kind: str,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(get_remap_auth)],
+) -> Response:
+    if attach_kind not in ("images", "files"):
+        return remap_error_response(status.HTTP_404_NOT_FOUND, "Not found", code=1001)
+    _require_remap_scope(auth, entity_type, "write")
+    rl_headers = check_rate_limit(auth)
+    payload = orjson.loads(await request.body())
+    pool = request.app.state.db_pool
+    base_url = str(request.base_url).rstrip("/")
+    db_entity_type = (
+        "document"
+        if entity_type in DOC_TYPES
+        else (
+            "assortment"
+            if entity_type in ("product", "service", "bundle", "variant")
+            else entity_type
+        )
+    )
+    saved = await save_entity_file(
+        pool,
+        auth.tenant_id,
+        entity_type=db_entity_type,
+        entity_id=entity_id,
+        payload=EntityFileCreate(
+            filename=str(payload.get("filename") or payload.get("title") or "file.bin"),
+            content_type=str(payload.get("contentType") or "application/octet-stream"),
+            content_b64=str(payload.get("content") or payload.get("content_b64") or ""),
+            kind="image" if attach_kind == "images" else "file",
+        ),
+    )
+    return remap_json_response(
+        {
+            "meta": make_meta(base_url, f"{entity_type}/{entity_id}/{attach_kind}", saved.id),
+            "title": saved.filename,
+            "filename": saved.filename,
+            "size": saved.size_bytes,
+        },
+        headers=rl_headers,
     )
 
 

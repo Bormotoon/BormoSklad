@@ -20,6 +20,13 @@ from bormosklad.api.v2.deps import (
 )
 from bormosklad.core.db import fetch_all_sa, tenant_tx
 from bormosklad.core.errors import BormoSkladError
+from bormosklad.modules.catalog.files_service import (
+    EntityFileCreate,
+    EntityFileMeta,
+    delete_entity_file,
+    list_entity_files,
+    save_entity_file,
+)
 from bormosklad.modules.docs import service as docs_service
 from bormosklad.modules.docs.scenarios import ScenarioCreate, ScenarioRead, create_scenario
 from bormosklad.modules.docs.schemas import (
@@ -37,6 +44,7 @@ from bormosklad.modules.docs.service import (
 from bormosklad.modules.docs.tables import documents_table
 from bormosklad.modules.iam import service as iam_service
 from bormosklad.modules.iam.rbac import check_employee_abac, enforce_closed_period
+from bormosklad.modules.integrations.edo.upd503 import export_upd_503_xml
 from bormosklad.modules.printing.service import (
     enrich_document_for_print,
     render_document_pdf_bytes,
@@ -351,6 +359,40 @@ async def api_print_document(
     )
 
 
+@router.get(
+    "/{document_id}/edo/upd503",
+    dependencies=[Depends(require_scope("docs:read"))],
+)
+async def api_export_document_upd503(
+    document_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> Response:
+    doc = await get_document(pool, auth.tenant_id, document_id)
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        if auth.actor_id is not None:
+            await check_employee_abac(
+                conn,
+                tenant_id=auth.tenant_id,
+                employee_id=auth.actor_id,
+                warehouse_id=doc.warehouse_id,
+                entity_department_id=doc.department_id,
+                shared=doc.shared,
+            )
+        enriched_doc = await enrich_document_for_print(
+            conn, auth.tenant_id, doc.model_dump(mode="json")
+        )
+    filename, xml_bytes = export_upd_503_xml(enriched_doc, can_view_cost=auth.can_view_cost)
+    safe_name = sanitize_filename(filename)
+    return Response(
+        content=xml_bytes,
+        media_type="application/xml",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
+
+
 @router.post(
     "/{document_id}/trash",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -422,3 +464,64 @@ async def api_restore_document(
             """,
             (datetime.now(UTC), auth.tenant_id, document_id),
         )
+
+
+@router.get(
+    "/{document_id}/files",
+    response_model=list[EntityFileMeta],
+    dependencies=[Depends(require_scope("docs:read"))],
+)
+async def api_list_document_files(
+    document_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[EntityFileMeta]:
+    return await list_entity_files(
+        pool, auth.tenant_id, entity_type="document", entity_id=document_id
+    )
+
+
+@router.post(
+    "/{document_id}/files",
+    response_model=EntityFileMeta,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("docs:write"))],
+)
+async def api_upload_document_file(
+    document_id: UUID,
+    payload: EntityFileCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> EntityFileMeta:
+    try:
+        return await save_entity_file(
+            pool,
+            auth.tenant_id,
+            entity_type="document",
+            entity_id=document_id,
+            payload=payload,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.delete(
+    "/{document_id}/files/{file_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_scope("docs:write"))],
+)
+async def api_delete_document_file(
+    document_id: UUID,
+    file_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> None:
+    deleted = await delete_entity_file(
+        pool,
+        auth.tenant_id,
+        entity_type="document",
+        entity_id=document_id,
+        file_id=file_id,
+    )
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")

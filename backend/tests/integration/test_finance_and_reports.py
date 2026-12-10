@@ -185,3 +185,83 @@ async def test_finance_settlements_cashflow_pnl_and_reports(
             await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM warehouses WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
+
+
+@pytest.mark.integration
+async def test_bank_exchange_import_idempotent_and_links_document(
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    from bormosklad.core.db import tenant_tx
+    from bormosklad.modules.finance.bank_exchange import import_bank_statement_in_tx
+
+    tenant = await create_tenant(
+        app_pool,
+        TenantCreate(slug=f"test-bank-{uuid7().hex[:8]}", name="Bank Tenant"),
+    )
+    try:
+        org = await create_organization(
+            app_pool,
+            tenant.id,
+            OrganizationCreate(name="OOO MyOrg", inn="7707654321"),
+        )
+        inv_doc = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="invoiceout",
+                doc_number="INV-900",
+                applicable=True,
+                organization_id=org.id,
+            ),
+        )
+        statement = (
+            "1CClientBankExchange\n"
+            "ВерсияФормата=1.03\n"
+            "Кодировка=UTF-8\n"
+            "СекцияДокумент=Платежное поручение\n"
+            "Номер=901\n"
+            "Дата=10.12.2026\n"
+            "Сумма=1000.00\n"
+            "Плательщик1=ООО Новый Клиент\n"
+            "ПлательщикИНН=7711223344\n"
+            "ПлательщикСчет=40702810200000000002\n"
+            "Получатель1=OOO MyOrg\n"
+            "ПолучательИНН=7707654321\n"
+            "ПолучательСчет=40702810100000000001\n"
+            "НазначениеПлатежа=Оплата по счету № INV-900\n"
+            "КонецДокумента\n"
+            "КонецФайла\n"
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            res1 = await import_bank_statement_in_tx(
+                conn, tenant.id, statement, organization_id=org.id
+            )
+            assert res1.parsed_count == 1
+            assert res1.imported_count == 1
+            assert res1.created_counterparties == 1
+            assert len(res1.payment_ids) == 1
+            linked_row = await (
+                await conn.execute(
+                    "SELECT linked_doc_id FROM finance_ledger WHERE tenant_id = %s AND id = %s",
+                    (tenant.id, res1.payment_ids[0]),
+                )
+            ).fetchone()
+            assert linked_row == (inv_doc.id,)
+
+            # Re-importing the exact same statement must be idempotent
+            res2 = await import_bank_statement_in_tx(
+                conn, tenant.id, statement, organization_id=org.id
+            )
+            assert res2.imported_count == 0
+            assert res2.skipped_duplicates == 1
+    finally:
+        async with admin_pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "DELETE FROM counterparty_balances WHERE tenant_id = %s", (tenant.id,)
+            )
+            await conn.execute("DELETE FROM finance_ledger WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM documents WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM counterparties WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
