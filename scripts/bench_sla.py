@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import bormosklad_core
+from psycopg.conninfo import make_conninfo
 
 from bormosklad.core.db import create_db_pool, tenant_tx
 from bormosklad.core.money import MinorMoney, Qty
@@ -46,13 +47,19 @@ def bench_rust_fifo_20k() -> float:
 
 async def bench_pg18_eav_and_concurrency() -> tuple[float, str, float]:
     """Measure EAV EXPLAIN ANALYZE latency and 20-coroutine concurrent document posting."""
-    admin_url = os.environ.get(
-        "DATABASE_ADMIN_URL",
-        "postgresql://postgres@localhost:5432/bormosklad",
+    admin_url = os.environ.get("DATABASE_ADMIN_URL") or make_conninfo(
+        host=os.environ.get("PGHOST", "localhost"),
+        port=int(os.environ.get("PGPORT", "5432")),
+        dbname=os.environ.get("PGDATABASE", "bormosklad"),
+        user=os.environ.get("PGUSER", "postgres"),
+        password=os.environ.get("PGPASSWORD", ""),
     )
-    app_url = os.environ.get(
-        "DATABASE_URL",
-        "postgresql://bormosklad_app@localhost:5432/bormosklad",
+    app_url = os.environ.get("DATABASE_URL") or make_conninfo(
+        host=os.environ.get("PGHOST", "localhost"),
+        port=int(os.environ.get("PGPORT", "5432")),
+        dbname=os.environ.get("PGDATABASE", "bormosklad"),
+        user="bormosklad_app",
+        password=os.environ.get("BORMOSKLAD_DB_PASSWORD", ""),
     )
     admin_pool = create_db_pool(admin_url, min_size=1, max_size=4)
     app_pool = create_db_pool(app_url, min_size=4, max_size=24)

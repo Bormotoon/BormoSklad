@@ -10,7 +10,12 @@ from psycopg.types.json import Jsonb
 
 from bormosklad.core.db import fetch_all_sa, fetch_one_sa
 from bormosklad.core.uuid7 import uuid7
-from bormosklad.modules.iam.schemas import DepartmentCreate, DepartmentRead, TenantCreate, TenantRead
+from bormosklad.modules.iam.schemas import (
+    DepartmentCreate,
+    DepartmentRead,
+    TenantCreate,
+    TenantRead,
+)
 from bormosklad.modules.iam.tables import departments_table, tenants_table
 
 if TYPE_CHECKING:

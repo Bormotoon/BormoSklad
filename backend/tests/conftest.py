@@ -6,6 +6,7 @@ import os
 from typing import TYPE_CHECKING
 
 import pytest
+from psycopg.conninfo import make_conninfo
 
 from bormosklad.core.db import create_db_pool
 
@@ -15,13 +16,19 @@ if TYPE_CHECKING:
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
-APP_DATABASE_URL = os.environ.get(
-    "DATABASE_URL",
-    "postgresql://bormosklad_app@localhost:5432/bormosklad",
+APP_DATABASE_URL = os.environ.get("DATABASE_URL") or make_conninfo(
+    host=os.environ.get("PGHOST", "localhost"),
+    port=int(os.environ.get("PGPORT", "5432")),
+    dbname=os.environ.get("PGDATABASE", "bormosklad"),
+    user="bormosklad_app",
+    password=os.environ.get("BORMOSKLAD_DB_PASSWORD", ""),
 )
-ADMIN_DATABASE_URL = os.environ.get(
-    "TEST_ADMIN_DATABASE_URL",
-    "postgresql://postgres@localhost:5432/bormosklad",
+ADMIN_DATABASE_URL = os.environ.get("TEST_ADMIN_DATABASE_URL") or make_conninfo(
+    host=os.environ.get("PGHOST", "localhost"),
+    port=int(os.environ.get("PGPORT", "5432")),
+    dbname=os.environ.get("PGDATABASE", "bormosklad"),
+    user=os.environ.get("PGUSER", "postgres"),
+    password=os.environ.get("PGPASSWORD", ""),
 )
 
 

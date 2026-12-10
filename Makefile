@@ -6,9 +6,8 @@ export PYO3_PYTHON ?= $(CURDIR)/.venv/bin/python
 PGHOST ?= localhost
 PGPORT ?= 5432
 PGUSER ?= postgres
-PGPASSWORD ?= 
 PGDATABASE ?= bormosklad
-DATABASE_ADMIN_URL ?= postgresql://$(PGUSER):$(PGPASSWORD)@$(PGHOST):$(PGPORT)/$(PGDATABASE)
+DATABASE_ADMIN_URL ?= postgresql://$(PGUSER)@$(PGHOST):$(PGPORT)/$(PGDATABASE)
 
 help: ## Show available commands
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -67,16 +66,16 @@ migrate-lint: ## Lint SQL migrations via Squawk (if installed) and offline safet
 	$(UV) run python migrations/lint_sql.py
 
 migrate-status: ## Show PostgreSQL 18 schema & pgroll migration status
-	@PGPASSWORD=$(PGPASSWORD) psql -h $(PGHOST) -p $(PGPORT) -U $(PGUSER) -d $(PGDATABASE) -c "\dt"
+	@psql -h $(PGHOST) -p $(PGPORT) -U $(PGUSER) -d $(PGDATABASE) -c "\dt"
 	@if command -v pgroll >/dev/null 2>&1; then \
-		pgroll status --postgres-url "postgres://$(PGUSER):$(PGPASSWORD)@$(PGHOST):$(PGPORT)/$(PGDATABASE)?sslmode=disable"; \
+		pgroll status --postgres-url "postgres://$(PGUSER)@$(PGHOST):$(PGPORT)/$(PGDATABASE)?sslmode=disable"; \
 	fi
 
 migrate-up: ## Apply SQL migrations, Procrastinate schema, and bormosklad_app grants
 	DATABASE_ADMIN_URL="$(DATABASE_ADMIN_URL)" $(UV) run python migrations/apply_all.py
 	@if command -v pgroll >/dev/null 2>&1; then \
-		pgroll init --postgres-url "postgres://$(PGUSER):$(PGPASSWORD)@$(PGHOST):$(PGPORT)/$(PGDATABASE)?sslmode=disable" || true; \
-		pgroll migrate migrations/pgroll --complete --postgres-url "postgres://$(PGUSER):$(PGPASSWORD)@$(PGHOST):$(PGPORT)/$(PGDATABASE)?sslmode=disable"; \
+		pgroll init --postgres-url "postgres://$(PGUSER)@$(PGHOST):$(PGPORT)/$(PGDATABASE)?sslmode=disable" || true; \
+		pgroll migrate migrations/pgroll --complete --postgres-url "postgres://$(PGUSER)@$(PGHOST):$(PGPORT)/$(PGDATABASE)?sslmode=disable"; \
 	fi
 
 run-api: ## Run BormoSklad API locally via Granian

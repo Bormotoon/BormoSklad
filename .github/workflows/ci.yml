@@ -57,7 +57,7 @@ jobs:
         env:
           POSTGRES_DB: bormosklad
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: 
+          POSTGRES_HOST_AUTH_METHOD: trust
         options: >-
           --health-cmd "pg_isready -U postgres -d bormosklad"
           --health-interval 5s
@@ -90,7 +90,6 @@ jobs:
           uv run python migrations/lint_sql.py
       - name: Apply all SQL migrations & Procrastinate schema to PG18
         env:
-          PGPASSWORD: 
           DATABASE_URL: postgresql://postgres@localhost:5432/bormosklad
         run: |
           for f in migrations/sql/*.sql; do
@@ -101,7 +100,9 @@ jobs:
           psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO bormosklad_app; GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO bormosklad_app;"
       - name: Run pytest suite
         env:
-          DATABASE_URL: postgresql://bormosklad_app@localhost:5432/bormosklad
+          PGHOST: localhost
+          PGPORT: "5432"
+          PGDATABASE: bormosklad
         run: uv run pytest
 
   docker-and-helm:

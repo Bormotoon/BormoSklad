@@ -1,4 +1,4 @@
-"""Unit & Tier-3 throughput tests for P4-04 (bormosklad-migrate) & P4-05 (metrics, OpenAPI, load)."""
+"""Unit & Tier-3 throughput tests for P4-04 (bormosklad-migrate) and P4-05 (metrics/load)."""
 
 from __future__ import annotations
 

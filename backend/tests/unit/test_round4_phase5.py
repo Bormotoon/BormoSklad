@@ -7,8 +7,8 @@ import subprocess
 import tempfile
 from decimal import Decimal
 
-import httpx
 import bormosklad_core
+import httpx
 import orjson
 import pytest
 
