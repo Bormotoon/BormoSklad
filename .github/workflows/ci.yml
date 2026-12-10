@@ -98,14 +98,9 @@ jobs:
           uv run python migrations/lint_sql.py
       - name: Apply all SQL migrations & Procrastinate schema to PG18
         env:
-          DATABASE_URL: postgresql://postgres@localhost:5432/bormosklad
-        run: |
-          for f in migrations/sql/*.sql; do
-            echo "Applying $f..."
-            psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -f "$f"
-          done
-          uv run procrastinate --app=bormosklad.workers.app.worker_app schema --apply
-          psql -h localhost -U postgres -d bormosklad -v ON_ERROR_STOP=1 -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO bormosklad_app; GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO bormosklad_app;"
+          DATABASE_ADMIN_URL: postgresql://postgres@localhost:5432/bormosklad
+          PROCRASTINATE_APP: bormosklad.workers.app.worker_app
+        run: uv run python migrations/apply_all.py
       - name: Run pytest suite
         env:
           PGHOST: localhost

@@ -10,8 +10,8 @@ create_exception!(bormosklad_core, BormoSkladCostingError, PyValueError);
 create_exception!(bormosklad_core, BormoSkladPrintingError, PyValueError);
 create_exception!(bormosklad_core, RemapFilterSyntaxError, PyValueError);
 
-#[pymodule]
-fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pymodule(name = "_native")]
+fn native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "BormoSkladCostingError",
         py.get_type::<BormoSkladCostingError>(),
