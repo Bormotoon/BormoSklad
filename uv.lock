@@ -65,14 +65,14 @@ wheels = [
 
 [[package]]
 name = "bormosklad"
-version = "0.1.0"
+version = "1.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "bormosklad-core" },
     { name = "defusedxml" },
     { name = "fastapi" },
     { name = "granian" },
     { name = "httpx" },
-    { name = "bormosklad-core" },
     { name = "orjson" },
     { name = "procrastinate" },
     { name = "psycopg", extra = ["binary", "pool"] },
@@ -95,11 +95,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "bormosklad-core", editable = "crates/bormosklad-core" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "granian", specifier = ">=2.0.0" },
     { name = "httpx", specifier = ">=0.28.0" },
-    { name = "bormosklad-core", editable = "crates/bormosklad-core" },
     { name = "orjson", specifier = ">=3.10.0" },
     { name = "procrastinate", specifier = ">=3.0.0" },
     { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2.0" },
@@ -119,6 +119,11 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.25.0" },
     { name = "ruff", specifier = ">=0.9.0" },
 ]
+
+[[package]]
+name = "bormosklad-core"
+version = "0.1.0"
+source = { editable = "crates/bormosklad-core" }
 
 [[package]]
 name = "certifi"
@@ -475,11 +480,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/88/d1/e3be8fa327a795bcaf7a19cd84299e338a7bce32ff0665fdce9cfa22573c/nodejs_wheel_binaries-24.19.0-py2.py3-none-win_amd64.whl", hash = "sha256:67e3abeb9c3830cae8c8487ae8a2af7cc27dfa75af06145cee5ca7d1857c81bd", size = 42448503, upload-time = "2026-08-19T21:47:12.093Z" },
     { url = "https://files.pythonhosted.org/packages/1d/37/34cf28ba1691a060174948a9927fe61091982d6048b2e403071a9acce443/nodejs_wheel_binaries-24.19.0-py2.py3-none-win_arm64.whl", hash = "sha256:d9074c665ea68b04e183d82482c86dc907d3a9bd15eb6cf85542cb785266bb36", size = 40090155, upload-time = "2026-08-19T21:47:16.032Z" },
 ]
-
-[[package]]
-name = "bormosklad-core"
-version = "0.1.0"
-source = { editable = "crates/bormosklad-core" }
 
 [[package]]
 name = "opentelemetry-api"

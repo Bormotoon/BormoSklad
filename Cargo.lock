@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "bormosklad-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "proptest",
  "pyo3",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "bormosklad-pos"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "reqwest 0.12.28",
  "rusqlite",
