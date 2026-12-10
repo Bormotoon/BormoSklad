@@ -5,10 +5,11 @@ from __future__ import annotations
 import time
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import BormoSkladError, InsufficientStockError
@@ -65,7 +66,9 @@ if TYPE_CHECKING:
     from psycopg_pool import AsyncConnectionPool
 
 INWARD_DOC_TYPES = frozenset({"supply", "enter", "salesreturn", "retailsalesreturn"})
-OUTWARD_DOC_TYPES = frozenset({"demand", "loss", "purchasereturn", "retaildemand"})
+OUTWARD_DOC_TYPES = frozenset(
+    {"demand", "loss", "purchasereturn", "retaildemand", "commissionreportin"}
+)
 
 
 async def create_document_in_tx(
@@ -350,7 +353,7 @@ async def post_document_in_tx(
         metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
         return
 
-    if doc.doc_type == "customerorder":
+    if doc.doc_type in ("customerorder", "invoiceout", "internalorder"):
         await _post_customerorder(conn, tenant_id, doc)
         await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
         await run_matching_scenarios(
@@ -363,8 +366,49 @@ async def post_document_in_tx(
         metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
         return
 
-    if doc.doc_type == "purchaseorder":
+    if doc.doc_type in ("purchaseorder", "invoicein"):
         await _post_purchaseorder(conn, tenant_id, doc)
+        await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
+        await run_matching_scenarios(
+            conn,
+            tenant_id=tenant_id,
+            doc_type=doc.doc_type,
+            event="POST",
+            context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+        )
+        metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
+        return
+
+    if doc.doc_type in ("factureout", "facturein"):
+        await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
+        await run_matching_scenarios(
+            conn,
+            tenant_id=tenant_id,
+            doc_type=doc.doc_type,
+            event="POST",
+            context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+        )
+        metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
+        return
+
+    if doc.doc_type == "commissionreportout":
+        if doc.counterparty_id is not None:
+            await _adjust_counterparty_balance_in_tx(
+                conn, tenant_id, doc.counterparty_id, -_commission_net_delta_minor(doc)
+            )
+        await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
+        await run_matching_scenarios(
+            conn,
+            tenant_id=tenant_id,
+            doc_type=doc.doc_type,
+            event="POST",
+            context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+        )
+        metrics_registry.observe_doc_posting_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
+        return
+
+    if doc.doc_type == "pricelist":
+        await _post_pricelist(conn, tenant_id, doc)
         await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
         await run_matching_scenarios(
             conn,
@@ -432,10 +476,11 @@ async def post_document_in_tx(
 
     locked = await lock_stock_balances(conn, tenant_id, keys)
 
-    # Release linked reserves (demand -> customerorder) or intransit (supply -> purchaseorder).
-    if doc.doc_type in ("demand", "retaildemand"):
+    # Release linked reserves (demand -> customerorder/invoiceout, move -> internalorder)
+    # or intransit (supply -> purchaseorder/invoicein).
+    if doc.doc_type in ("demand", "retaildemand", "move"):
         await _release_linked_reserves(conn, tenant_id, doc, locked)
-        if block_reserved_shipment:
+        if doc.doc_type in ("demand", "retaildemand") and block_reserved_shipment:
             requested_by_item: dict[UUID, Decimal] = {}
             for _, item_id, qty, _, _ in expanded:
                 requested_by_item[item_id] = requested_by_item.get(item_id, Decimal("0")) + qty
@@ -480,6 +525,10 @@ async def post_document_in_tx(
             costing_method,
             stock_policy,
         )
+        if doc.doc_type == "commissionreportin" and doc.counterparty_id is not None:
+            await _adjust_counterparty_balance_in_tx(
+                conn, tenant_id, doc.counterparty_id, _commission_net_delta_minor(doc)
+            )
 
     await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
     affected_items = list({item_id for _, item_id, _, _, _ in expanded})
@@ -1091,7 +1140,11 @@ async def _post_purchaseorder(
     keys = [(doc.warehouse_id, line.assortment_id) for line in doc.positions]
     await lock_stock_balances(conn, tenant_id, keys)
     for line in doc.positions:
-        in_qty = line.intransit_qty if line.intransit_qty > 0 else line.quantity
+        in_qty = (
+            line.intransit_qty
+            if doc.doc_type == "invoicein"
+            else (line.intransit_qty if line.intransit_qty > 0 else line.quantity)
+        )
         if in_qty > 0:
             await conn.execute(
                 """
@@ -1106,6 +1159,90 @@ async def _post_purchaseorder(
     )
 
 
+def _commission_net_delta_minor(doc: DocumentRead) -> int:
+    raw_comm = doc.attributes_json.get("commission_minor")
+    raw_log = doc.attributes_json.get("logistics_minor")
+    if raw_comm is not None:
+        commission_minor = int(raw_comm) + (int(raw_log) if raw_log is not None else 0)
+    else:
+        commission_minor = int(doc.overhead_minor)
+    return int(doc.sum_minor) - commission_minor
+
+
+async def _adjust_counterparty_balance_in_tx(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    counterparty_id: UUID,
+    delta_minor: int,
+) -> None:
+    if delta_minor == 0:
+        return
+    await conn.execute(
+        """
+        INSERT INTO counterparty_balances (
+            tenant_id, counterparty_id, balance_minor, updated_at
+        )
+        VALUES (%s, %s, %s, NOW())
+        ON CONFLICT (tenant_id, counterparty_id) DO UPDATE
+        SET balance_minor = counterparty_balances.balance_minor + EXCLUDED.balance_minor,
+            updated_at = NOW()
+        """,
+        (tenant_id, counterparty_id, delta_minor),
+    )
+
+
+async def _post_pricelist(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    doc: DocumentRead,
+) -> None:
+    if not doc.positions:
+        return
+    price_type = str(doc.attributes_json.get("price_type") or "default")
+    raw_markup = doc.attributes_json.get("markup_bps")
+    markup_bps = int(raw_markup) if raw_markup is not None else None
+
+    for line in doc.positions:
+        cur = await conn.execute(
+            "SELECT buy_price_minor, sale_prices FROM assortment WHERE tenant_id = %s AND id = %s",
+            (tenant_id, line.assortment_id),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            continue
+        buy_minor = int(row[0])
+        raw_prices = row[1]
+        existing_prices: list[dict[str, Any]] = (
+            cast("list[dict[str, Any]]", raw_prices) if isinstance(raw_prices, list) else []
+        )
+        new_price = int(line.price_minor)
+        if new_price <= 0 and markup_bps is not None:
+            new_price = (buy_minor * (10_000 + markup_bps)) // 10_000
+        if new_price <= 0:
+            continue
+        updated_prices: list[dict[str, Any]] = []
+        replaced = False
+        for entry in existing_prices:
+            pt = entry.get("priceType")
+            pt_name = cast("dict[str, Any]", pt).get("name") if isinstance(pt, dict) else None
+            if pt_name == price_type:
+                updated_prices.append({**entry, "value": new_price})
+                replaced = True
+            else:
+                updated_prices.append(entry)
+        if not replaced:
+            updated_prices.append({"priceType": {"name": price_type}, "value": new_price})
+        await conn.execute(
+            """
+            UPDATE assortment
+            SET sale_prices = %s,
+                updated_at = NOW()
+            WHERE tenant_id = %s AND id = %s
+            """,
+            (Jsonb(updated_prices), tenant_id, line.assortment_id),
+        )
+
+
 async def _expand_order_commitments(
     conn: AsyncConnection,
     tenant_id: UUID,
@@ -1115,10 +1252,16 @@ async def _expand_order_commitments(
     """Expand order/shipment lines (including bundles) into `{assortment_id: qty}`."""
     raw_qtys: dict[UUID, Decimal] = {}
     for line in doc.positions:
-        if commitment_type == "RESERVE" and doc.doc_type == "customerorder":
+        if commitment_type == "RESERVE" and doc.doc_type in (
+            "customerorder",
+            "invoiceout",
+            "internalorder",
+        ):
             q = line.quantity if doc.reserve_mode == "ALL" else line.reserve_qty
         elif commitment_type == "INTRANSIT" and doc.doc_type == "purchaseorder":
             q = line.intransit_qty if line.intransit_qty > 0 else line.quantity
+        elif commitment_type == "INTRANSIT" and doc.doc_type == "invoicein":
+            q = line.intransit_qty
         else:
             q = line.quantity
         if q > 0:
@@ -1191,7 +1334,7 @@ async def _release_linked_reserves(
         parent = await docs_repo.get_document_by_id(conn, tenant_id, link.parent_doc_id)
         if (
             parent is None
-            or parent.doc_type != "customerorder"
+            or parent.doc_type not in ("customerorder", "invoiceout", "internalorder")
             or not parent.applicable
             or parent.reserve_mode == "NONE"
             or parent.warehouse_id != doc.warehouse_id
@@ -1257,7 +1400,7 @@ async def _release_linked_intransit(
         parent = await docs_repo.get_document_by_id(conn, tenant_id, link.parent_doc_id)
         if (
             parent is None
-            or parent.doc_type != "purchaseorder"
+            or parent.doc_type not in ("purchaseorder", "invoicein")
             or not parent.applicable
             or parent.warehouse_id != doc.warehouse_id
         ):
@@ -1314,7 +1457,7 @@ async def unpost_document_in_tx(
     disable_webhooks: bool = False,
 ) -> None:
     """Unpost a document: deactivate ledger revision, reverse commitments, enqueue replay."""
-    if doc.doc_type == "customerorder":
+    if doc.doc_type in ("customerorder", "invoiceout", "internalorder"):
         if doc.warehouse_id is not None and doc.reserve_mode != "NONE":
             order_items = await _expand_order_commitments(conn, tenant_id, doc, "RESERVE")
             if order_items:
@@ -1351,7 +1494,37 @@ async def unpost_document_in_tx(
         )
         return
 
-    if doc.doc_type == "purchaseorder":
+    if doc.doc_type in ("factureout", "facturein", "pricelist"):
+        await docs_repo.set_document_applicable(
+            conn, tenant_id, doc.id, applicable=False, bump_revision=True
+        )
+        await run_matching_scenarios(
+            conn,
+            tenant_id=tenant_id,
+            doc_type=doc.doc_type,
+            event="UNPOST",
+            context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+        )
+        return
+
+    if doc.doc_type == "commissionreportout":
+        if doc.counterparty_id is not None:
+            await _adjust_counterparty_balance_in_tx(
+                conn, tenant_id, doc.counterparty_id, _commission_net_delta_minor(doc)
+            )
+        await docs_repo.set_document_applicable(
+            conn, tenant_id, doc.id, applicable=False, bump_revision=True
+        )
+        await run_matching_scenarios(
+            conn,
+            tenant_id=tenant_id,
+            doc_type=doc.doc_type,
+            event="UNPOST",
+            context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+        )
+        return
+
+    if doc.doc_type in ("purchaseorder", "invoicein"):
         if doc.warehouse_id is not None:
             order_items = await _expand_order_commitments(conn, tenant_id, doc, "INTRANSIT")
             if order_items:
@@ -1526,6 +1699,11 @@ async def unpost_document_in_tx(
         "DELETE FROM document_commitment_releases WHERE tenant_id = %s AND document_id = %s",
         (tenant_id, doc.id),
     )
+
+    if doc.doc_type == "commissionreportin" and doc.counterparty_id is not None:
+        await _adjust_counterparty_balance_in_tx(
+            conn, tenant_id, doc.counterparty_id, -_commission_net_delta_minor(doc)
+        )
 
     await docs_repo.set_document_applicable(
         conn, tenant_id, doc.id, applicable=False, bump_revision=True

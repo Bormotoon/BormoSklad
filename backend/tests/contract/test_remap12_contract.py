@@ -395,6 +395,71 @@ async def test_remap12_full_contract_flow(
             assert len(audit_data["rows"]) == 1
             assert audit_data["rows"][0]["entity_type"] == "product"
 
+            # Phase 5 Remap 1.2 document types + PDF export
+            inv_out_r = await client.post(
+                "/api/remap/1.2/entity/invoiceout",
+                json={
+                    "name": "INV-R12-1",
+                    "applicable": True,
+                    "organization": org,
+                    "agent": agent,
+                    "store": store,
+                    "positions": [
+                        {
+                            "assortment": prod,
+                            "quantity": 1,
+                            "price": 150000,
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+            assert inv_out_r.status_code in (200, 201), inv_out_r.text
+            inv_out_id = inv_out_r.json()["id"]
+            pdf_inv = await client.post(
+                f"/api/remap/1.2/entity/invoiceout/{inv_out_id}/export",
+                params={"embeddedtemplate": "invoice"},
+                headers=headers,
+            )
+            assert pdf_inv.status_code == 200
+            assert pdf_inv.headers["content-type"] == "application/pdf"
+            assert pdf_inv.content.startswith(b"%PDF")
+
+            xml_inv = await client.post(
+                f"/api/remap/1.2/entity/invoiceout/{inv_out_id}/export",
+                params={"embeddedtemplate": "upd503_xml"},
+                headers=headers,
+            )
+            assert xml_inv.status_code == 200
+            assert "application/xml" in xml_inv.headers["content-type"]
+            assert 'ВерсФорм="5.03"' in xml_inv.text
+
+            pl_r = await client.post(
+                "/api/remap/1.2/entity/pricelist",
+                json={
+                    "name": "PL-R12-1",
+                    "applicable": True,
+                    "organization": org,
+                    "positions": [
+                        {
+                            "assortment": prod,
+                            "quantity": 1,
+                            "price": 250000,
+                        }
+                    ],
+                },
+                headers=headers,
+            )
+            assert pl_r.status_code in (200, 201), pl_r.text
+            pl_id = pl_r.json()["id"]
+            pdf_pl = await client.post(
+                f"/api/remap/1.2/entity/pricelist/{pl_id}/export",
+                params={"embeddedtemplate": "pricelist"},
+                headers=headers,
+            )
+            assert pdf_pl.status_code == 200
+            assert pdf_pl.content.startswith(b"%PDF")
+
     async with admin_pool.connection() as conn, conn.transaction():
         await conn.execute("DELETE FROM contracts WHERE tenant_id = %s", (tenant_id,))
         await conn.execute("DELETE FROM fifo_cost_layers WHERE tenant_id = %s", (tenant_id,))

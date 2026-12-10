@@ -25,6 +25,14 @@ DocType = Literal[
     "retailsalesreturn",
     "processing",
     "inventory",
+    "invoiceout",
+    "invoicein",
+    "factureout",
+    "facturein",
+    "commissionreportin",
+    "commissionreportout",
+    "internalorder",
+    "pricelist",
 ]
 OverheadDist = Literal["price", "weight", "volume"]
 ReserveMode = Literal["NONE", "ALL", "LINE"]

@@ -15,13 +15,16 @@ from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.catalog.schemas import (
     AssortmentCreate,
     BundleComponentInput,
+    CounterpartyCreate,
     OrganizationCreate,
     WarehouseCreate,
 )
 from bormosklad.modules.catalog.service import (
     create_assortment,
+    create_counterparty,
     create_organization,
     create_warehouse,
+    get_assortment,
     set_bundle_components,
 )
 from bormosklad.modules.docs.schemas import DocumentCreate, DocumentLineCreate, DocumentUpdate
@@ -242,6 +245,280 @@ async def test_document_lifecycle_overhead_bundles_move_and_reserves(
             await conn.execute("DELETE FROM documents WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM bundle_components WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM assortment WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM warehouses WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
+
+
+@pytest.mark.integration
+async def test_phase5_new_doc_types_posting_and_unposting(
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    tenant = await create_tenant(
+        app_pool,
+        TenantCreate(slug=f"test-p5docs-{uuid7().hex[:8]}", name="Phase5 Docs Tenant"),
+    )
+    try:
+        wh1 = await create_warehouse(app_pool, tenant.id, WarehouseCreate(name="Main"))
+        wh2 = await create_warehouse(app_pool, tenant.id, WarehouseCreate(name="Shop"))
+        org = await create_organization(app_pool, tenant.id, OrganizationCreate(name="Org P5"))
+        cp = await create_counterparty(
+            app_pool, tenant.id, CounterpartyCreate(name="Marketplace MP")
+        )
+        sku = await create_assortment(
+            app_pool,
+            tenant.id,
+            AssortmentCreate(name="Item P5", buy_price_minor=MinorMoney(50_0000)),
+        )
+
+        # 1. Supply 10 units at 50 RUB
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="supply",
+                doc_number="SUP-P5-1",
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh1.id,
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("10")),
+                        price_minor=MinorMoney(50_0000),
+                    )
+                ],
+            ),
+        )
+
+        # 2. invoiceout with reserve -> linked demand releases reserve
+        inv_out = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="invoiceout",
+                doc_number="INV-OUT-1",
+                applicable=True,
+                organization_id=org.id,
+                counterparty_id=cp.id,
+                warehouse_id=wh1.id,
+                reserve_mode="ALL",
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("3")),
+                        price_minor=MinorMoney(100_0000),
+                    )
+                ],
+            ),
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT stock_qty, reserve_qty FROM stock_balances "
+                    "WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s",
+                    (tenant.id, wh1.id, sku.id),
+                )
+            ).fetchone()
+            assert row == (Decimal("10.000000"), Decimal("3.000000"))
+
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="demand",
+                doc_number="DEM-INV-1",
+                applicable=True,
+                organization_id=org.id,
+                counterparty_id=cp.id,
+                warehouse_id=wh1.id,
+                linked_parent_doc_ids=[inv_out.id],
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("3")),
+                        price_minor=MinorMoney(100_0000),
+                    )
+                ],
+            ),
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT stock_qty, reserve_qty FROM stock_balances "
+                    "WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s",
+                    (tenant.id, wh1.id, sku.id),
+                )
+            ).fetchone()
+            assert row == (Decimal("7.000000"), Decimal("0.000000"))
+
+        # 3. commissionreportin:
+        # sell 2 units at 120 RUB = 240 RUB, commission 40 RUB -> balance +200 RUB
+        comm_in = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="commissionreportin",
+                doc_number="COMM-IN-1",
+                applicable=True,
+                organization_id=org.id,
+                counterparty_id=cp.id,
+                warehouse_id=wh1.id,
+                overhead_minor=MinorMoney(40_0000),
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("2")),
+                        price_minor=MinorMoney(120_0000),
+                    )
+                ],
+            ),
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            sb_row = await (
+                await conn.execute(
+                    "SELECT stock_qty FROM stock_balances "
+                    "WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s",
+                    (tenant.id, wh1.id, sku.id),
+                )
+            ).fetchone()
+            assert sb_row == (Decimal("5.000000"),)
+            cp_bal = await (
+                await conn.execute(
+                    "SELECT balance_minor FROM counterparty_balances "
+                    "WHERE tenant_id = %s AND counterparty_id = %s",
+                    (tenant.id, cp.id),
+                )
+            ).fetchone()
+            assert cp_bal == (200_0000,)
+
+        # Unpost commissionreportin -> symmetric rollback of stock & counterparty balance
+        await update_document(app_pool, tenant.id, comm_in.id, DocumentUpdate(applicable=False))
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            sb_row = await (
+                await conn.execute(
+                    "SELECT stock_qty FROM stock_balances "
+                    "WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s",
+                    (tenant.id, wh1.id, sku.id),
+                )
+            ).fetchone()
+            assert sb_row == (Decimal("7.000000"),)
+            cp_bal = await (
+                await conn.execute(
+                    "SELECT balance_minor FROM counterparty_balances "
+                    "WHERE tenant_id = %s AND counterparty_id = %s",
+                    (tenant.id, cp.id),
+                )
+            ).fetchone()
+            assert cp_bal == (0,)
+
+        # 4. internalorder with reserve -> linked move releases reserve
+        int_ord = await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="internalorder",
+                doc_number="INT-1",
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh1.id,
+                target_wh_id=wh2.id,
+                reserve_mode="ALL",
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("2")),
+                        price_minor=MinorMoney(50_0000),
+                    )
+                ],
+            ),
+        )
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="move",
+                doc_number="MOV-INT-1",
+                applicable=True,
+                organization_id=org.id,
+                warehouse_id=wh1.id,
+                target_wh_id=wh2.id,
+                linked_parent_doc_ids=[int_ord.id],
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("2")),
+                        price_minor=MinorMoney(50_0000),
+                    )
+                ],
+            ),
+        )
+        async with tenant_tx(app_pool, tenant.id) as conn:
+            row1 = await (
+                await conn.execute(
+                    "SELECT stock_qty, reserve_qty FROM stock_balances "
+                    "WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s",
+                    (tenant.id, wh1.id, sku.id),
+                )
+            ).fetchone()
+            row2 = await (
+                await conn.execute(
+                    "SELECT stock_qty FROM stock_balances "
+                    "WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s",
+                    (tenant.id, wh2.id, sku.id),
+                )
+            ).fetchone()
+            assert row1 == (Decimal("5.000000"), Decimal("0.000000"))
+            assert row2 == (Decimal("2.000000"),)
+
+        # 5. pricelist updates assortment.sale_prices
+        await create_document(
+            app_pool,
+            tenant.id,
+            DocumentCreate(
+                doc_type="pricelist",
+                doc_number="PL-1",
+                applicable=True,
+                organization_id=org.id,
+                attributes_json={"price_type": "retail"},
+                positions=[
+                    DocumentLineCreate(
+                        assortment_id=sku.id,
+                        quantity=Qty(Decimal("1")),
+                        price_minor=MinorMoney(199_0000),
+                    )
+                ],
+            ),
+        )
+        updated_sku = await get_assortment(app_pool, tenant.id, sku.id)
+        assert updated_sku is not None
+        assert any(
+            isinstance(p.get("priceType"), dict)
+            and p["priceType"].get("name") == "retail"
+            and p.get("value") == 199_0000
+            for p in updated_sku.sale_prices
+        )
+    finally:
+        async with admin_pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                "DELETE FROM procrastinate_jobs WHERE args->>'tenant_id' = %s",
+                (str(tenant.id),),
+            )
+            await conn.execute(
+                "DELETE FROM counterparty_balances WHERE tenant_id = %s", (tenant.id,)
+            )
+            await conn.execute("DELETE FROM fifo_cost_layers WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM stock_ledger WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM stock_balances WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute(
+                "DELETE FROM document_commitment_releases WHERE tenant_id = %s", (tenant.id,)
+            )
+            await conn.execute("DELETE FROM document_links WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM document_lines WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM documents WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM assortment WHERE tenant_id = %s", (tenant.id,))
+            await conn.execute("DELETE FROM counterparties WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM warehouses WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
