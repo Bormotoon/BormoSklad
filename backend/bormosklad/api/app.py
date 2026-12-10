@@ -12,10 +12,10 @@ from typing import TYPE_CHECKING
 import httpx
 import bormosklad_core
 import orjson
-from fastapi import FastAPI, Request, Response, status
+from fastapi import FastAPI, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from bormosklad import __version__
 from bormosklad.api.mcp_router import mcp_router
@@ -26,10 +26,11 @@ from bormosklad.api.remap12.router import (
     remap12_router,
     remap_error_response,
 )
+from bormosklad.api.v2.deps import AuthDep, DbPoolDep
 from bormosklad.api.v2.router import api_v2_router
 from bormosklad.api.vendor10 import vendor10_router
 from bormosklad.core.config import get_settings
-from bormosklad.core.db import create_db_pool
+from bormosklad.core.db import create_db_pool, tenant_tx
 from bormosklad.core.errors import (
     BormoSkladError,
     ClosedPeriodError,
@@ -271,6 +272,55 @@ def create_app() -> FastAPI:
     app.include_router(pos10_router)
     app.include_router(vendor10_router)
     app.include_router(mcp_router)
+
+    @app.get("/api/v2/events/stream", tags=["events"])
+    async def sse_events_stream(
+        request: Request,
+        pool: DbPoolDep,
+        auth: AuthDep,
+        max_events: int | None = Query(default=None, ge=1, le=100),
+    ) -> StreamingResponse:
+        async def _event_gen() -> AsyncGenerator[bytes]:
+            emitted = 0
+            while max_events is None or emitted < max_events:
+                if await request.is_disconnected():
+                    break
+                async with tenant_tx(pool, auth.tenant_id) as conn:
+                    cur1 = await conn.execute(
+                        """
+                        SELECT status, COUNT(*)::int
+                        FROM async_tasks
+                        WHERE tenant_id = %s
+                        GROUP BY status
+                        """,
+                        (auth.tenant_id,),
+                    )
+                    task_counts = {str(r[0]): int(r[1]) for r in await cur1.fetchall()}
+                    cur2 = await conn.execute(
+                        """
+                        SELECT COUNT(*)::int
+                        FROM stock_sync_state
+                        WHERE tenant_id = %s AND dirty = TRUE
+                        """,
+                        (auth.tenant_id,),
+                    )
+                    dirty_row = await cur2.fetchone()
+                    dirty_count = int(dirty_row[0]) if dirty_row else 0
+                payload = orjson.dumps(
+                    {
+                        "tenant_id": str(auth.tenant_id),
+                        "async_tasks": task_counts,
+                        "dirty_sync_count": dirty_count,
+                    }
+                ).decode("utf-8")
+                yield f"event: status\ndata: {payload}\n\n".encode()
+                emitted += 1
+                if max_events is not None and emitted >= max_events:
+                    break
+                await asyncio.sleep(2.0)
+
+        return StreamingResponse(_event_gen(), media_type="text/event-stream")
+
     return app
 
 

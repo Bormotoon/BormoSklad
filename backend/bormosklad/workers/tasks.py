@@ -22,6 +22,7 @@ from bormosklad.core.db import create_db_pool, tenant_tx
 from bormosklad.core.money import Qty
 from bormosklad.core.observability import metrics_registry
 from bormosklad.core.outbox import enqueue_task
+from bormosklad.modules.catalog.currencies_discounts import sync_cbr_rates
 from bormosklad.modules.costing.checkpoints import generate_monthly_checkpoint, month_start_utc
 from bormosklad.modules.costing.replay import replay_sku_from_checkpoint
 from bormosklad.modules.docs.schemas import DocumentCreate, DocumentLineCreate
@@ -656,3 +657,24 @@ async def execute_async_task(
                 (str(exc), t_id, a_id),
             )
         return "ERROR"
+
+
+@worker_app.periodic(cron="0 6 * * *")
+@worker_app.task(name="catalog.sync_all_tenants_cbr_rates", queue="default")
+async def periodic_sync_all_tenants_cbr_rates(timestamp: int = 0) -> int:  # noqa: ARG001
+    """Fetch CBR daily FX XML once and sync rates for all active tenants."""
+    active_pool = await get_worker_pool()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get("https://www.cbr.ru/scripts/XML_daily.asp")
+        resp.raise_for_status()
+        xml_bytes = resp.content
+    async with active_pool.connection() as conn:
+        rows = await (await conn.execute("SELECT id FROM tenants")).fetchall()
+    synced = 0
+    for (t_id,) in rows:
+        try:
+            await sync_cbr_rates(active_pool, UUID(str(t_id)), xml_bytes)
+            synced += 1
+        except Exception:
+            logger.exception("Failed CBR FX sync for tenant %s", t_id)
+    return synced

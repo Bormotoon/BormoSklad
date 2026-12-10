@@ -5,8 +5,9 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
+import httpx
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -18,6 +19,7 @@ from bormosklad.api.v2.deps import (
     strip_v2_cost_fields,
 )
 from bormosklad.core.db import fetch_all_sa, tenant_tx
+from bormosklad.core.money import MinorMoney
 from bormosklad.modules.catalog.attributes import (
     AttributeDefinitionCreate,
     AttributeDefinitionRead,
@@ -25,6 +27,31 @@ from bormosklad.modules.catalog.attributes import (
     CustomEntityRead,
     create_attribute_definition,
     create_custom_entity,
+)
+from bormosklad.modules.catalog.currencies_discounts import (
+    BonusTransactionCreate,
+    BonusTransactionRead,
+    CurrencyCreate,
+    CurrencyRead,
+    CurrencyUpdate,
+    DiscountCreate,
+    DiscountRead,
+    create_bonus_transaction,
+    create_currency,
+    create_discount,
+    get_counterparty_bonus_balance,
+    list_bonus_transactions,
+    list_currencies,
+    list_discounts,
+    sync_cbr_rates,
+    update_currency,
+)
+from bormosklad.modules.catalog.files_service import (
+    EntityFileCreate,
+    EntityFileMeta,
+    delete_entity_file,
+    list_entity_files,
+    save_entity_file,
 )
 from bormosklad.modules.catalog.schemas import (
     AssortmentCreate,
@@ -384,3 +411,200 @@ async def api_create_custom_entity(
     auth: AuthDep,
 ) -> CustomEntityRead:
     return await create_custom_entity(pool, auth.tenant_id, payload)
+
+
+class SyncCbrRequest(BaseModel):
+    xml_content: str | None = None
+
+
+@router.get(
+    "/currencies",
+    response_model=list[CurrencyRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
+async def api_list_currencies(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    include_archived: Annotated[bool, Query()] = False,
+) -> list[CurrencyRead]:
+    return await list_currencies(pool, auth.tenant_id, include_archived=include_archived)
+
+
+@router.post(
+    "/currencies",
+    response_model=CurrencyRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_create_currency(
+    payload: CurrencyCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> CurrencyRead:
+    return await create_currency(pool, auth.tenant_id, payload)
+
+
+@router.patch(
+    "/currencies/{currency_id}",
+    response_model=CurrencyRead,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_update_currency(
+    currency_id: UUID,
+    payload: CurrencyUpdate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> CurrencyRead:
+    updated = await update_currency(pool, auth.tenant_id, currency_id, payload)
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Currency not found")
+    return updated
+
+
+@router.post(
+    "/currencies/sync-cbr",
+    response_model=list[CurrencyRead],
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_sync_cbr_rates(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    payload: Annotated[SyncCbrRequest | None, Body()] = None,
+) -> list[CurrencyRead]:
+    if payload is not None and payload.xml_content:
+        xml_bytes = payload.xml_content.encode("utf-8")
+    else:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get("https://www.cbr.ru/scripts/XML_daily.asp")
+            resp.raise_for_status()
+            xml_bytes = resp.content
+    return await sync_cbr_rates(pool, auth.tenant_id, xml_bytes)
+
+
+@router.get(
+    "/discounts",
+    response_model=list[DiscountRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
+async def api_list_discounts(
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[DiscountRead]:
+    return await list_discounts(pool, auth.tenant_id)
+
+
+@router.post(
+    "/discounts",
+    response_model=DiscountRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_create_discount(
+    payload: DiscountCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> DiscountRead:
+    return await create_discount(pool, auth.tenant_id, payload)
+
+
+@router.get(
+    "/bonuses",
+    response_model=list[BonusTransactionRead],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
+async def api_list_bonuses(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    counterparty_id: Annotated[UUID | None, Query()] = None,
+) -> list[BonusTransactionRead]:
+    return await list_bonus_transactions(pool, auth.tenant_id, counterparty_id=counterparty_id)
+
+
+@router.post(
+    "/bonuses",
+    response_model=BonusTransactionRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_create_bonus(
+    payload: BonusTransactionCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> BonusTransactionRead:
+    return await create_bonus_transaction(pool, auth.tenant_id, payload)
+
+
+@router.get(
+    "/bonuses/balance/{counterparty_id}",
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
+async def api_get_bonus_balance(
+    counterparty_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> dict[str, str | int]:
+    balance: MinorMoney = await get_counterparty_bonus_balance(
+        pool, auth.tenant_id, counterparty_id
+    )
+    return {"counterparty_id": str(counterparty_id), "balance_minor": int(balance)}
+
+
+@router.get(
+    "/assortment/{assortment_id}/images",
+    response_model=list[EntityFileMeta],
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
+async def api_list_assortment_images(
+    assortment_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[EntityFileMeta]:
+    return await list_entity_files(
+        pool, auth.tenant_id, entity_type="assortment", entity_id=assortment_id, kind="image"
+    )
+
+
+@router.post(
+    "/assortment/{assortment_id}/images",
+    response_model=EntityFileMeta,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_upload_assortment_image(
+    assortment_id: UUID,
+    payload: EntityFileCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> EntityFileMeta:
+    try:
+        return await save_entity_file(
+            pool,
+            auth.tenant_id,
+            entity_type="assortment",
+            entity_id=assortment_id,
+            payload=payload.model_copy(update={"kind": "image"}),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.delete(
+    "/assortment/{assortment_id}/images/{file_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_scope("catalog:write"))],
+)
+async def api_delete_assortment_image(
+    assortment_id: UUID,
+    file_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> None:
+    deleted = await delete_entity_file(
+        pool,
+        auth.tenant_id,
+        entity_type="assortment",
+        entity_id=assortment_id,
+        file_id=file_id,
+    )
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
