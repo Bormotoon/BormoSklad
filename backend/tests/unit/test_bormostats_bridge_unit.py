@@ -147,7 +147,10 @@ def test_minor_money_to_rub_decimal_zero_float() -> None:
 
 
 def test_bridge_peer_headers_include_both_x_api_key_and_bearer() -> None:
-    headers = build_bridge_peer_headers("hmac-sec", "peer-key-123", b'{"ok":true}')
+    headers = build_bridge_peer_headers(
+        "hmac-sec", "peer-key-123", b'{"ok":true}', organization_id="org-42"
+    )
+    assert headers["X-Organization-Id"] == "org-42"
     assert headers["X-API-Key"] == "peer-key-123"
     assert headers["Authorization"] == "Bearer peer-key-123"
     assert headers["X-BormoBridge-Signature"].startswith("v1=")

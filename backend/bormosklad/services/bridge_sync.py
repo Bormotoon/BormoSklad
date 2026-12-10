@@ -845,7 +845,15 @@ async def create_erp_draft_from_bridge_in_tx(
 
     doc_lines: list[DocumentLineCreate] = []
     for ln in payload.lines:
-        aid = UUID(str(ln["assortment_id"]))
+        raw_aid = str(ln.get("assortment_id") or "").strip()
+        if raw_aid:
+            aid = UUID(raw_aid)
+        else:
+            offer_id = str(ln.get("offer_id") or "").strip()
+            resolved_aid = await _resolve_offer_assortment_id(conn, tenant_id, "*", offer_id)
+            if resolved_aid is None:
+                raise ValueError(f"Assortment not found for offer_id={offer_id}")
+            aid = resolved_aid
         qty_val = Decimal(str(ln.get("quantity", "1")))
         price_minor = MinorMoney(int(ln.get("price_minor", 0)))
         doc_lines.append(
@@ -950,9 +958,13 @@ def build_bridge_peer_headers(
     hmac_secret: str,
     peer_api_key: str,
     body: bytes,
+    *,
+    organization_id: str | None = None,
 ) -> dict[str, str]:
     ts = int(time.time())
     headers: dict[str, str] = {"Content-Type": "application/json"}
+    if organization_id:
+        headers["X-Organization-Id"] = organization_id
     if hmac_secret:
         headers["X-BormoBridge-Timestamp"] = str(ts)
         headers["X-BormoBridge-Signature"] = compute_bridge_signature(hmac_secret, ts, body)
@@ -992,7 +1004,12 @@ async def push_bridge_cogs_to_peer(
             "items": [item.model_dump(mode="json") for item in items],
         }
     )
-    headers = build_bridge_peer_headers(hmac_secret, peer_api_key, body)
+    headers = build_bridge_peer_headers(
+        hmac_secret,
+        peer_api_key,
+        body,
+        organization_id=conn_rec.peer_organization_id,
+    )
 
     try:
         async with httpx.AsyncClient(timeout=10.0, transport=transport) as client:
@@ -1039,7 +1056,12 @@ async def push_bridge_opex_to_peer(
             "items": [item.model_dump(mode="json") for item in items],
         }
     )
-    headers = build_bridge_peer_headers(hmac_secret, peer_api_key, body)
+    headers = build_bridge_peer_headers(
+        hmac_secret,
+        peer_api_key,
+        body,
+        organization_id=conn_rec.peer_organization_id,
+    )
 
     try:
         async with httpx.AsyncClient(timeout=10.0, transport=transport) as client:

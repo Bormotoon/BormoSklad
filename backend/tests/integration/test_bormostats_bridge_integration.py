@@ -405,7 +405,7 @@ async def test_bridge_fbo_mirror_realization_opex_drafts_and_unlink(
             assert opex_items[0]["category"] == "Аренда офиса"
             assert Decimal(opex_items[0]["amount_rub"]) == Decimal("15000.00")
 
-            # 4. ERP drafts (purchaseorder & move)
+            # 4. ERP drafts (purchaseorder by assortment_id AND move by offer_id only)
             po_resp = await client.post(
                 "/api/v2/integrations/bridge/erp-drafts",
                 headers={"Authorization": f"Bearer {bridge_token}"},
@@ -423,6 +423,24 @@ async def test_bridge_fbo_mirror_realization_opex_drafts_and_unlink(
             )
             assert po_resp.status_code == 201
             assert po_resp.json()["applicable"] is False
+
+            move_offer_resp = await client.post(
+                "/api/v2/integrations/bridge/erp-drafts",
+                headers={"Authorization": f"Bearer {bridge_token}"},
+                json={
+                    "draft_type": "move",
+                    "target_wh_id": str(wh.id),
+                    "lines": [
+                        {
+                            "offer_id": "OFFER-101",
+                            "quantity": "5",
+                        }
+                    ],
+                },
+            )
+            assert move_offer_resp.status_code == 201
+            assert move_offer_resp.json()["draft_type"] == "move"
+            assert move_offer_resp.json()["applicable"] is False
 
             # 5. 1-Click Unlink -> revokes bridge_token, preserves all data
             disc = await client.post(
@@ -527,5 +545,33 @@ async def test_bridge_pairing_code_url_and_order_commitment_outbox_hooks(
             row = await cur.fetchone()
             assert row is not None
             assert row[0] >= 1
+
+        # Test peer-issued pairing_code with org_id + url (no tid)
+        import base64
+        import json
+        from datetime import UTC, datetime, timedelta
+
+        peer_payload = {
+            "org_id": "stats-org-99",
+            "jti": f"stats-{uuid4().hex}",
+            "exp": int((datetime.now(UTC) + timedelta(minutes=10)).timestamp()),
+            "url": "http://bormostats-from-code:8001",
+        }
+        b64_peer = (
+            base64.urlsafe_b64encode(json.dumps(peer_payload).encode("utf-8"))
+            .decode("ascii")
+            .rstrip("=")
+        )
+        peer_code = f"bbp_{b64_peer}.peersig"
+        admin_token = issue_scoped_token(tenant_id=t_id, can_view_cost=True, scopes=("*",))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            p_resp = await client.post(
+                "/api/v2/integrations/bridge/connect",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"pairing_code": peer_code},
+            )
+            assert p_resp.status_code == 200
+            assert p_resp.json()["peer_base_url"] == "http://bormostats-from-code:8001"
+            assert p_resp.json()["peer_organization_id"] == "stats-org-99"
     finally:
         await _cleanup_bridge_tenant(admin_pool, t_id)

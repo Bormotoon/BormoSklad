@@ -63,7 +63,7 @@ def generate_pairing_code(
         "tid": str(tenant_id),
         "jti": uuid7().hex,
         "exp": int(expires_at.timestamp()),
-        "url": (base_url if base_url is not None else get_settings().base_url).strip(),
+        "url": (base_url if base_url is not None else get_settings().base_url).strip().rstrip("/"),
     }
     raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     b64_payload = base64.urlsafe_b64encode(raw_json).decode("ascii").rstrip("=")
@@ -90,6 +90,36 @@ def peek_pairing_code_payload(pairing_code: str) -> dict[str, Any]:
     except (ValueError, TypeError) as exc:
         raise PermissionDeniedError("Malformed bridge pairing code payload") from exc
     return cast("dict[str, Any]", data)
+
+
+async def consume_peer_pairing_code_nonce(
+    conn: AsyncConnection,
+    pairing_payload: dict[str, Any],
+) -> None:
+    """Validate TTL and single-use JTI replay protection for a peer-issued pairing code."""
+    try:
+        jti = str(pairing_payload["jti"])
+        exp_ts = int(pairing_payload["exp"])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise PermissionDeniedError("Malformed peer pairing code payload") from exc
+
+    now_dt = datetime.now(UTC)
+    if exp_ts < int(now_dt.timestamp()):
+        raise PermissionDeniedError("Bridge pairing code expired")
+
+    nonce_exp = max(now_dt + timedelta(minutes=10), datetime.fromtimestamp(exp_ts, tz=UTC))
+    await conn.execute("DELETE FROM vendor_jti_nonces WHERE expires_at <= NOW()")
+    cur = await conn.execute(
+        """
+        INSERT INTO vendor_jti_nonces (jti, expires_at)
+        VALUES (%s, %s)
+        ON CONFLICT (jti) DO NOTHING
+        RETURNING jti
+        """,
+        (jti, nonce_exp),
+    )
+    if await cur.fetchone() is None:
+        raise PermissionDeniedError("Bridge pairing code replay detected")
 
 
 async def verify_and_consume_pairing_code(

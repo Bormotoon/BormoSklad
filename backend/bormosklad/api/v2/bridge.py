@@ -40,6 +40,7 @@ from bormosklad.modules.integrations.bormostats_bridge.schemas import (
     BridgeSyncSummary,
 )
 from bormosklad.modules.integrations.bormostats_bridge.service import (
+    consume_peer_pairing_code_nonce,
     count_bridge_links_and_fbo_warehouses,
     disconnect_bridge_connection,
     extract_bridge_credentials,
@@ -217,15 +218,29 @@ async def connect_bridge(
     pairing_payload: dict[str, Any] | None = None
     if payload.pairing_code:
         pairing_payload = peek_pairing_code_payload(payload.pairing_code)
-        if tenant_id is None:
-            try:
-                tenant_id = UUID(str(pairing_payload["tid"]))
-            except (KeyError, ValueError, TypeError) as exc:
-                raise PermissionDeniedError("Malformed bridge pairing code") from exc
+        if "tid" in pairing_payload:
+            if tenant_id is None:
+                try:
+                    tenant_id = UUID(str(pairing_payload["tid"]))
+                except (ValueError, TypeError) as exc:
+                    raise PermissionDeniedError("Malformed bridge pairing code") from exc
+        elif "org_id" in pairing_payload:
+            if tenant_id is None:
+                raise AuthenticationError(
+                    "Bearer token or X-Tenant-Id required with peer pairing code"
+                )
+        else:
+            raise PermissionDeniedError("Malformed bridge pairing code")
     elif tenant_id is None:
         raise AuthenticationError("Missing Bearer token or valid pairing_code")
 
     pairing_url = str(pairing_payload.get("url") or "").strip() if pairing_payload else ""
+    pairing_org = str(pairing_payload.get("org_id") or "").strip() if pairing_payload else ""
+    effective_org_id = (
+        pairing_org
+        if pairing_org and payload.peer_organization_id == "default"
+        else payload.peer_organization_id
+    )
     raw_peer_url = payload.peer_base_url or settings.bormostats_peer_url.strip() or pairing_url
     if not raw_peer_url:
         raise AuthenticationError("peer_base_url is required when BORMOSTATS_PEER_URL is unset")
@@ -235,12 +250,15 @@ async def connect_bridge(
     hmac_secret = payload.hmac_secret or secrets.token_hex(32)
 
     async with tenant_tx(pool, tenant_id) as conn:
-        if payload.pairing_code:
-            await verify_and_consume_pairing_code(
-                conn,
-                payload.pairing_code,
-                expected_tenant_id=tenant_id,
-            )
+        if payload.pairing_code and pairing_payload is not None:
+            if "tid" in pairing_payload:
+                await verify_and_consume_pairing_code(
+                    conn,
+                    payload.pairing_code,
+                    expected_tenant_id=tenant_id,
+                )
+            else:
+                await consume_peer_pairing_code_nonce(conn, pairing_payload)
 
         bridge_token = issue_scoped_token(
             tenant_id=tenant_id,
@@ -261,7 +279,7 @@ async def connect_bridge(
             conn,
             tenant_id,
             peer_base_url=peer_url,
-            peer_organization_id=payload.peer_organization_id,
+            peer_organization_id=effective_org_id,
             local_token_jti=local_jti,
             credentials={
                 "peer_api_key": payload.peer_api_key or "",
