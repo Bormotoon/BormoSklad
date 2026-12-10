@@ -21,13 +21,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - uses: actions/setup-python@v5
+      - id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - name: Cargo clippy (-D warnings)
+        env:
+          PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Cargo test (unit + proptest)
+        env:
+          PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          LD_LIBRARY_PATH="$(python -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR') or '')"):${LD_LIBRARY_PATH:-}" cargo test --workspace
 
   frontend:
     name: Web Frontend (tsc + vite build)

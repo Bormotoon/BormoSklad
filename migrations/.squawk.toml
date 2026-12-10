@@ -2,5 +2,16 @@
 # https://squawkhq.com/docs/rules
 pg_version = "18.0"
 excluded_rules = [
-    # Initial bootstrap files use CREATE TABLE IF NOT EXISTS before production traffic.
+    # Initial schema files (0000-0013) run at bootstrap before live traffic, while
+    # online incremental migrations are enforced by migrations/lint_sql.py and pgroll.
+    "require-concurrent-index-creation",
+    "require-concurrent-index-deletion",
+    # ALTER TABLE ... FORCE ROW LEVEL SECURITY and VALIDATE CONSTRAINT do not support IF NOT EXISTS.
+    "prefer-robust-stmts",
+    # Non-PK small domain enums/counters (vat_rate SMALLINT, direction SMALLINT, sort_order INT)
+    # and ISO 4217 currency codes (CHAR(3)) are intentional; monetary amounts use BIGINT.
+    "prefer-big-int",
+    "prefer-bigint-over-int",
+    "prefer-bigint-over-smallint",
+    "ban-char-field",
 ]

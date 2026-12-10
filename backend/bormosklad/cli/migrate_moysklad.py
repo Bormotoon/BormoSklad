@@ -97,14 +97,17 @@ def parse_bulk_response_errors(resp_json: Any) -> tuple[int, list[dict[str, Any]
         ok = 0
         errs: list[dict[str, Any]] = []
         for idx, entry in enumerate(cast("list[Any]", resp_json)):
-            if isinstance(entry, dict) and entry.get("errors"):
+            if isinstance(entry, dict):
                 entry_dict = cast("dict[str, Any]", entry)
-                errs.append({"index": idx, "errors": entry_dict["errors"]})
-            else:
-                ok += 1
+                if entry_dict.get("errors"):
+                    errs.append({"index": idx, "errors": entry_dict["errors"]})
+                    continue
+            ok += 1
         return ok, errs
-    if isinstance(resp_json, dict) and resp_json.get("errors"):
-        return 0, [{"index": 0, "errors": resp_json["errors"]}]
+    if isinstance(resp_json, dict):
+        resp_dict = cast("dict[str, Any]", resp_json)
+        if resp_dict.get("errors"):
+            return 0, [{"index": 0, "errors": resp_dict["errors"]}]
     return 1, []
 
 
