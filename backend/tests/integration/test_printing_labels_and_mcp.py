@@ -113,8 +113,10 @@ async def test_zpl_tspl_labels_and_mcp_server(
                     headers=headers,
                 )
                 assert r_list.status_code == 200
-                assert len(r_list.json()["result"]["tools"]) == 4
-                assert r_list.json()["result"]["tools"][0]["annotations"]["readOnlyHint"] is True
+                tools_list = r_list.json()["result"]["tools"]
+                assert len(tools_list) == 5
+                assert any(t["name"] == "get_bridge_status_and_cogs" for t in tools_list)
+                assert tools_list[0]["annotations"]["readOnlyHint"] is True
 
                 # get_stock_balances with can_view_cost=False -> explicit RESTRICTED marker
                 r_stock = await c.post(

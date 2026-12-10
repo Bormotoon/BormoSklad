@@ -48,6 +48,8 @@ ALL_TENANT_TABLES: tuple[str, ...] = (
     "stock_lot_slot_balances",
     "stock_sync_state",
     "entity_attribute_index",
+    "bridge_connections",
+    "bridge_sku_links",
 )
 
 CORE_TABLES_WITHOUT_CONTEXT: tuple[str, ...] = (
@@ -254,6 +256,24 @@ async def _seed_tenant_data(
         """,
         (tenant_id, item_id, attr_id, f"attr-{slug}"),
     )
+    await conn.execute(
+        """
+        INSERT INTO bridge_connections (
+            id, tenant_id, peer_product, peer_base_url, peer_organization_id, local_token_jti
+        )
+        VALUES (%s, %s, 'bormostats', 'http://bormostats:8001', 'org-1', %s)
+        """,
+        (uuid4(), tenant_id, f"jti-{slug}"),
+    )
+    await conn.execute(
+        """
+        INSERT INTO bridge_sku_links (
+            id, tenant_id, assortment_id, offer_id, marketplace
+        )
+        VALUES (%s, %s, %s, %s, '*')
+        """,
+        (uuid4(), tenant_id, item_id, f"OFFER-{slug[:8]}"),
+    )
 
     return dept_id, wh_id, item_id, doc1_id
 
@@ -261,6 +281,8 @@ async def _seed_tenant_data(
 async def _cleanup_tenants(conn: AsyncConnection, tenant_ids: tuple[UUID, UUID]) -> None:
     """Delete seeded test data in reverse FK order using superuser conn."""
     tables_in_delete_order = (
+        "bridge_sku_links",
+        "bridge_connections",
         "entity_attribute_index",
         "stock_sync_state",
         "stock_lot_slot_balances",

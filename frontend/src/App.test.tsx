@@ -5,7 +5,7 @@ import { ApiClient, formatMinorMoney, parseDecimalToMicros } from "./api/client"
 import { initVendorWidget } from "./sdk/vendorWidgetSdk";
 import { App } from "./App";
 import { LabelEditor } from "./components/LabelEditor";
-import { FinanceScreen, RefsScreen } from "./components/ErpModules";
+import { FinanceScreen, IntegrationsScreen, RefsScreen } from "./components/ErpModules";
 import { DocumentsScreen } from "./components/DocumentsScreen";
 
 describe("BormoSklad Frontend", () => {
@@ -373,6 +373,143 @@ describe("BormoSklad Frontend", () => {
           expect.any(Object),
         ),
       );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("renders BormoStats 1-Click Bridge card and handles connect/toggle/disconnect", async () => {
+    let connected = false;
+    let syncCogs = true;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/integrations/bridge/connect")) {
+        connected = true;
+        return new Response(
+          JSON.stringify({
+            connected: true,
+            status: "ACTIVE",
+            peer_base_url: "http://bormostats:8001",
+            peer_organization_id: "default",
+            auto_discovered_peer_url: "http://bormostats:8001",
+            sync_options: {
+              sync_cogs: syncCogs,
+              sync_fbo_stocks: true,
+              sync_realization: true,
+              sync_opex_expenses: true,
+              sync_supply_planning: true,
+              sync_pim_catalog: true,
+            },
+            linked_skus_count: 12,
+            fbo_mirror_warehouses_count: 2,
+            last_synced_at: null,
+            last_error: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/integrations/bridge/options") && init?.method === "PUT") {
+        const parsed = JSON.parse(String(init.body)) as { sync_cogs: boolean };
+        syncCogs = parsed.sync_cogs;
+        return new Response(
+          JSON.stringify({
+            connected: true,
+            status: "ACTIVE",
+            peer_base_url: "http://bormostats:8001",
+            peer_organization_id: "default",
+            auto_discovered_peer_url: "http://bormostats:8001",
+            sync_options: {
+              sync_cogs: syncCogs,
+              sync_fbo_stocks: true,
+              sync_realization: true,
+              sync_opex_expenses: true,
+              sync_supply_planning: true,
+              sync_pim_catalog: true,
+            },
+            linked_skus_count: 12,
+            fbo_mirror_warehouses_count: 2,
+            last_synced_at: null,
+            last_error: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/integrations/bridge/disconnect")) {
+        connected = false;
+        return new Response(
+          JSON.stringify({
+            connected: false,
+            status: "DISCONNECTED",
+            peer_base_url: "http://bormostats:8001",
+            peer_organization_id: "default",
+            auto_discovered_peer_url: "http://bormostats:8001",
+            sync_options: {
+              sync_cogs: syncCogs,
+              sync_fbo_stocks: true,
+              sync_realization: true,
+              sync_opex_expenses: true,
+              sync_supply_planning: true,
+              sync_pim_catalog: true,
+            },
+            linked_skus_count: 12,
+            fbo_mirror_warehouses_count: 2,
+            last_synced_at: null,
+            last_error: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/integrations/bridge/status")) {
+        return new Response(
+          JSON.stringify({
+            connected,
+            status: connected ? "ACTIVE" : "DISCONNECTED",
+            peer_base_url: connected ? "http://bormostats:8001" : null,
+            peer_organization_id: connected ? "default" : null,
+            auto_discovered_peer_url: "http://bormostats:8001",
+            sync_options: {
+              sync_cogs: syncCogs,
+              sync_fbo_stocks: true,
+              sync_realization: true,
+              sync_opex_expenses: true,
+              sync_supply_planning: true,
+              sync_pim_catalog: true,
+            },
+            linked_skus_count: 12,
+            fbo_mirror_warehouses_count: 2,
+            last_synced_at: null,
+            last_error: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const api = new ApiClient("test-token");
+      render(<IntegrationsScreen client={api} />);
+      await waitFor(() =>
+        expect(screen.getByText(/Интеграция с BormoStats/i)).toBeInTheDocument(),
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", { name: /Включить интеграцию с BormoStats в 1 клик/i }),
+      );
+      await waitFor(() => expect(screen.getByText("Активно")).toBeInTheDocument());
+
+      const cogsCheckbox = screen.getByLabelText("Себестоимость FIFO/AVCO") as HTMLInputElement;
+      expect(cogsCheckbox.checked).toBe(true);
+      fireEvent.click(cogsCheckbox);
+      await waitFor(() => expect(cogsCheckbox.checked).toBe(false));
+
+      fireEvent.click(
+        screen.getByRole("button", { name: /Отключить интеграцию \(без потери данных\)/i }),
+      );
+      await waitFor(() => expect(screen.getByText("Не подключено")).toBeInTheDocument());
     } finally {
       vi.unstubAllGlobals();
     }
