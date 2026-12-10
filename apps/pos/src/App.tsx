@@ -185,6 +185,8 @@ export function App() {
   const [cart, setCart] = useState<CartLine[]>([]);
   const [barcode, setBarcode] = useState("");
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("card");
+  const [loyaltyCard, setLoyaltyCard] = useState("");
+  const [loyaltyDiscountBps, setLoyaltyDiscountBps] = useState(0);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [statusMsg, setStatusMsg] = useState("Касса готова к работе");
   const [syncing, setSyncing] = useState(false);
@@ -225,10 +227,11 @@ export function App() {
     setBarcode("");
   };
 
-  const totalMinor = cart.reduce((acc, ln) => {
+  const rawTotalMinor = cart.reduce((acc, ln) => {
     const net = Math.round((ln.price_minor * ln.qty * (10_000 - ln.discount_bps)) / 10_000);
     return acc + net;
   }, 0);
+  const totalMinor = Math.round((rawTotalMinor * (10_000 - loyaltyDiscountBps)) / 10_000);
 
   const checkout = async (receiptType: "SELL" | "RETURN") => {
     if (!shiftOpen || cart.length === 0) return;
@@ -377,6 +380,34 @@ export function App() {
         <button type="button" onClick={() => void addSampleItem()}>
           Добавить
         </button>
+      </div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 12, alignItems: "center" }}>
+        <input
+          aria-label="Карта лояльности покупателя"
+          value={loyaltyCard}
+          onChange={(e) => {
+            const val = e.target.value;
+            setLoyaltyCard(val);
+            if (val.trim().toUpperCase().startsWith("VIP")) {
+              setLoyaltyDiscountBps(1000);
+            } else if (val.trim().length >= 4) {
+              setLoyaltyDiscountBps(500);
+            } else {
+              setLoyaltyDiscountBps(0);
+            }
+          }}
+          placeholder="Карта лояльности (VIP -> 10%, обычная -> 5%)..."
+          style={{ flex: 1, padding: 6 }}
+        />
+        <select
+          aria-label="Скидка лояльности"
+          value={loyaltyDiscountBps}
+          onChange={(e) => setLoyaltyDiscountBps(Number.parseInt(e.target.value, 10))}
+        >
+          <option value={0}>Без скидки (0%)</option>
+          <option value={500}>Накопительная 5%</option>
+          <option value={1000}>VIP / Бонусная 10%</option>
+        </select>
       </div>
       <ul>
         {cart.map((ln, idx) => (

@@ -585,4 +585,213 @@ export class ApiClient {
   listAuditEvents(): Promise<AuditEventRecord[]> {
     return this.request("/iam/audit");
   }
+
+  importBankStatement(
+    content: string,
+    organizationId?: string,
+  ): Promise<{
+    parsed_count: number;
+    imported_count: number;
+    skipped_duplicates: number;
+    created_counterparties: number;
+    payment_ids: string[];
+  }> {
+    return this.request("/finance/bank-exchange/import", {
+      method: "POST",
+      body: JSON.stringify({ content, organization_id: organizationId ?? null }),
+    });
+  }
+
+  async exportBankStatement(encoding = "utf-8"): Promise<string> {
+    const res = await fetch(
+      `/api/v2/finance/bank-exchange/export?encoding=${encodeURIComponent(encoding)}`,
+      {
+        headers: { Authorization: `Bearer ${this.token}` },
+      },
+    );
+    if (!res.ok) {
+      throw new Error(`API ${res.status}: ${await res.text()}`);
+    }
+    return res.text();
+  }
+
+  async downloadUpd503Xml(documentId: string): Promise<void> {
+    const res = await fetch(`/api/v2/documents/${documentId}/edo/upd503`, {
+      headers: { Authorization: `Bearer ${this.token}` },
+    });
+    if (!res.ok) {
+      throw new Error(`API ${res.status}: ${await res.text()}`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `ON_NSCHFDOPPR_${documentId}.xml`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  importUpd503Xml(
+    xmlContent: string,
+    organizationId?: string,
+    warehouseId?: string,
+  ): Promise<{ document_id: string; doc_number: string; lines_count: number }> {
+    return this.request("/integrations/edo/upd503/import", {
+      method: "POST",
+      body: JSON.stringify({
+        xml_content: xmlContent,
+        organization_id: organizationId ?? null,
+        warehouse_id: warehouseId ?? null,
+      }),
+    });
+  }
+
+  listReorderRules(warehouseId?: string): Promise<
+    Array<{
+      id: string;
+      warehouse_id: string;
+      assortment_id: string;
+      min_qty: string;
+      max_qty: string;
+      multiple_qty: string;
+      route: string;
+      active: boolean;
+    }>
+  > {
+    const qs = warehouseId ? `?warehouse_id=${encodeURIComponent(warehouseId)}` : "";
+    return this.request(`/inventory/reorder-rules${qs}`);
+  }
+
+  createReorderRule(payload: {
+    warehouse_id: string;
+    assortment_id: string;
+    min_qty: string;
+    max_qty: string;
+    multiple_qty?: string;
+    route?: "BUY" | "MOVE" | "MANUFACTURE";
+  }): Promise<{ id: string }> {
+    return this.request("/inventory/reorder-rules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  evaluateReorderRules(payload: {
+    warehouse_id?: string;
+    auto_create_drafts?: boolean;
+  }): Promise<
+    Array<{
+      rule_id: string;
+      warehouse_id: string;
+      assortment_id: string;
+      available_qty: string;
+      order_qty: string;
+      route: string;
+      created_draft_id: string | null;
+    }>
+  > {
+    return this.request("/inventory/reorder-rules/evaluate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getAbcXyzReport(): Promise<
+    Array<{
+      assortment_id: string;
+      assortment_name: string;
+      revenue_minor: number;
+      revenue_share_pct: string;
+      abc_class: "A" | "B" | "C";
+      xyz_class: "X" | "Y" | "Z";
+      avg_daily_sales: string;
+      days_until_stockout: string | null;
+    }>
+  > {
+    return this.request("/reporting/abc-xyz");
+  }
+
+  listCurrencies(): Promise<
+    Array<{ id: string; code: string; name: string; rate: string; multiplicity: number }>
+  > {
+    return this.request("/catalog/currencies");
+  }
+
+  createCurrency(payload: {
+    code: string;
+    name: string;
+    rate?: string;
+    multiplicity?: number;
+  }): Promise<{ id: string; code: string; name: string; rate: string }> {
+    return this.request("/catalog/currencies", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  syncCbrRates(
+    xmlContent?: string,
+  ): Promise<Array<{ id: string; code: string; name: string; rate: string }>> {
+    return this.request("/catalog/currencies/sync-cbr", {
+      method: "POST",
+      body: JSON.stringify(xmlContent ? { xml_content: xmlContent } : {}),
+    });
+  }
+
+  listDiscounts(): Promise<
+    Array<{ id: string; name: string; discount_type: string; discount_bps: number; active: boolean }>
+  > {
+    return this.request("/catalog/discounts");
+  }
+
+  createDiscount(payload: {
+    name: string;
+    discount_type: string;
+    discount_bps: number;
+  }): Promise<{ id: string; name: string }> {
+    return this.request("/catalog/discounts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listFbsShipments(
+    channelId?: string,
+  ): Promise<Array<{ id: string; channel_id: string; external_supply_id: string; name: string; status: string }>> {
+    const qs = channelId ? `?channel_id=${encodeURIComponent(channelId)}` : "";
+    return this.request(`/integrations/marketplaces/fbs/shipments${qs}`);
+  }
+
+  createFbsShipment(payload: {
+    channel_id: string;
+    external_supply_id: string;
+    name: string;
+    order_doc_ids?: string[];
+  }): Promise<{ id: string; name: string; status: string }> {
+    return this.request("/integrations/marketplaces/fbs/shipments", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  bindFbsSgtin(
+    shipmentId: string,
+    orderDocId: string,
+    sgtinCodes: string[],
+  ): Promise<{ id: string; status: string }> {
+    return this.request(`/integrations/marketplaces/fbs/shipments/${shipmentId}/sgtin`, {
+      method: "POST",
+      body: JSON.stringify({ order_doc_id: orderDocId, sgtin_codes: sgtinCodes }),
+    });
+  }
+
+  async getFbsStickerZpl(shipmentId: string): Promise<string> {
+    const res = await fetch(`/api/v2/integrations/marketplaces/fbs/shipments/${shipmentId}/stickers`, {
+      headers: { Authorization: `Bearer ${this.token}` },
+    });
+    if (!res.ok) {
+      throw new Error(`API ${res.status}: ${await res.text()}`);
+    }
+    return res.text();
+  }
 }

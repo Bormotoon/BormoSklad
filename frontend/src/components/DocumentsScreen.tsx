@@ -187,8 +187,16 @@ export function DocumentsScreen({
               <option value="processing">Производство</option>
               <option value="retaildemand">Розничная продажа</option>
               <option value="retailsalesreturn">Розничный возврат</option>
+              <option value="invoiceout">Счёт покупателю (invoiceout)</option>
+              <option value="invoicein">Счёт поставщика (invoicein)</option>
+              <option value="factureout">Счёт-фактура выданный (factureout)</option>
+              <option value="facturein">Счёт-фактура полученный (facturein)</option>
+              <option value="commissionreportin">Отчёт комиссионера полученный</option>
+              <option value="commissionreportout">Отчёт комиссионера выданный</option>
+              <option value="internalorder">Внутренний заказ (internalorder)</option>
+              <option value="pricelist">Прайс-лист (pricelist)</option>
             </select>
-            {(docType === "move" || docType === "processing") && (
+            {(docType === "move" || docType === "processing" || docType === "internalorder") && (
               <select
                 aria-label="Целевой склад"
                 value={targetWhId}
@@ -395,6 +403,21 @@ export function DocumentsScreen({
                   <Printer className="h-3.5 w-3.5" />
                   PDF ({printTemplate.toUpperCase()})
                 </button>
+                {d.applicable && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void client
+                        .downloadUpd503Xml(d.id)
+                        .catch((err: unknown) =>
+                          setError(err instanceof Error ? err.message : String(err)),
+                        )
+                    }
+                    className="rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-800 hover:bg-indigo-100"
+                  >
+                    УПД 5.03 (XML)
+                  </button>
+                )}
                 <button
                   type="button"
                   aria-label={`Удалить документ ${d.doc_number}`}

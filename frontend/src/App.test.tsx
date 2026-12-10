@@ -5,7 +5,7 @@ import { ApiClient, formatMinorMoney, parseDecimalToMicros } from "./api/client"
 import { initVendorWidget } from "./sdk/vendorWidgetSdk";
 import { App } from "./App";
 import { LabelEditor } from "./components/LabelEditor";
-import { RefsScreen } from "./components/ErpModules";
+import { FinanceScreen, RefsScreen } from "./components/ErpModules";
 import { DocumentsScreen } from "./components/DocumentsScreen";
 
 describe("BormoSklad Frontend", () => {
@@ -205,6 +205,174 @@ describe("BormoSklad Frontend", () => {
       const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? "{}"));
       expect(body.doc_type).toBe("move");
       expect(body.target_wh_id).toBe("wh-2");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("imports 1CClientBankExchange statement from FinanceScreen", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/finance/bank-exchange/import")) {
+        return new Response(
+          JSON.stringify({
+            parsed_count: 1,
+            imported_count: 1,
+            skipped_duplicates: 0,
+            created_counterparties: 1,
+            payment_ids: ["pay-1"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/finance/pnl") || url.includes("/finance/cashflow")) {
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const api = new ApiClient("test-token");
+      render(
+        <FinanceScreen
+          client={api}
+          organizations={[{ id: "org-1", tenant_id: "t-1", name: "Org", inn: "7700000000" }]}
+          counterparties={[]}
+        />,
+      );
+      const textarea = screen.getByLabelText("Текст выписки 1CClientBankExchange");
+      fireEvent.change(textarea, { target: { value: "1CClientBankExchange\nВерсияФормата=1.03" } });
+      fireEvent.click(screen.getByRole("button", { name: "Импортировать выписку" }));
+
+      await waitFor(() =>
+        expect(screen.getByText(/Импортировано платежей: 1/)).toBeInTheDocument(),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("evaluates Min-Max reorder rules and renders ABC/XYZ matrix in RefsScreen", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/reporting/abc-xyz")) {
+        return new Response(
+          JSON.stringify([
+            {
+              assortment_id: "sku-1",
+              assortment_name: "Кофе Арабика",
+              revenue_minor: 1000000,
+              revenue_share_pct: "85.00",
+              abc_class: "A",
+              xyz_class: "X",
+              avg_daily_sales: "2.5000",
+              days_until_stockout: "4.0",
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/inventory/reorder-rules/evaluate")) {
+        return new Response(
+          JSON.stringify([
+            {
+              rule_id: "r-1",
+              warehouse_id: "wh-1",
+              assortment_id: "sku-1",
+              available_qty: "2",
+              order_qty: "24",
+              route: "BUY",
+              created_draft_id: "po-1",
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const api = new ApiClient("test-token");
+      render(
+        <RefsScreen
+          client={api}
+          warehouses={[{ id: "wh-1", tenant_id: "t-1", name: "Main", code: "M", address_storage: false, archived: false }]}
+          organizations={[]}
+          counterparties={[]}
+          onCreated={vi.fn()}
+        />,
+      );
+      await waitFor(() => expect(screen.getByText("Кофе Арабика")).toBeInTheDocument());
+      expect(screen.getByText("AX")).toBeInTheDocument();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Рассчитать автозаказ и создать черновики" }),
+      );
+      await waitFor(() =>
+        expect(screen.getByText(/К заказу позиций: 1 \(заказ: 24 шт\.\)/)).toBeInTheDocument(),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("downloads UPD 5.03 XML for applicable documents in DocumentsScreen", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response("<Файл ВерсФорм='5.03'/>", {
+        status: 200,
+        headers: { "Content-Type": "application/xml" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const createObjectUrlMock = vi.fn(() => "blob:mock-url");
+    const revokeObjectUrlMock = vi.fn();
+    vi.stubGlobal("URL", {
+      createObjectURL: createObjectUrlMock,
+      revokeObjectURL: revokeObjectUrlMock,
+    });
+    try {
+      const api = new ApiClient("test-token");
+      render(
+        <DocumentsScreen
+          client={api}
+          documents={[
+            {
+              id: "doc-upd-1",
+              doc_type: "demand",
+              doc_number: "DEM-503",
+              moment: "2026-12-10T12:00:00Z",
+              applicable: true,
+              organization_id: "org-1",
+              counterparty_id: null,
+              warehouse_id: "wh-1",
+              sum_minor: 500000,
+              positions: [],
+            },
+          ]}
+          organizations={[{ id: "org-1", tenant_id: "t-1", name: "Org", inn: null }]}
+          counterparties={[]}
+          warehouses={[{ id: "wh-1", tenant_id: "t-1", name: "Main", code: "M", address_storage: false, archived: false }]}
+          selectedWarehouseId="wh-1"
+          assortment={[]}
+          onCreated={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "УПД 5.03 (XML)" }));
+      await waitFor(() =>
+        expect(fetchMock).toHaveBeenCalledWith(
+          "/api/v2/documents/doc-upd-1/edo/upd503",
+          expect.any(Object),
+        ),
+      );
     } finally {
       vi.unstubAllGlobals();
     }
