@@ -42,6 +42,12 @@ from bormosklad.modules.integrations.webhooks import (
 )
 from bormosklad.modules.inventory.repository import lock_stock_balances
 from bormosklad.modules.reporting.olap import ClickHouseTier3Exporter, build_olap_profit_mart
+from bormosklad.services.bridge_sync import (
+    auto_link_catalog_skus_in_tx,
+    maybe_enqueue_bridge_sku_sync,
+    push_bridge_cogs_to_peer,
+    push_bridge_opex_to_peer,
+)
 from bormosklad.services.posting import create_document_in_tx
 from bormosklad.workers.app import worker_app
 
@@ -112,6 +118,7 @@ async def repost_sku(
             warehouse_id=w_id,
             assortment_id=a_id,
         )
+        await maybe_enqueue_bridge_sku_sync(conn, t_id, [a_id])
     metrics_registry.observe_repost_sku_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
     return replayed
 
@@ -678,3 +685,64 @@ async def periodic_sync_all_tenants_cbr_rates(timestamp: int = 0) -> int:  # noq
         except Exception:
             logger.exception("Failed CBR FX sync for tenant %s", t_id)
     return synced
+
+
+@worker_app.task(name="integrations.bridge_push_cogs", queue="integrations")
+async def bridge_push_cogs(
+    tenant_id: str,
+    assortment_ids: list[str] | None = None,
+    *,
+    pool: AsyncConnectionPool[AsyncConnection] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Push updated FIFO/AVCO & replacement COGS to BormoStats."""
+    t_id = UUID(tenant_id)
+    a_ids = [UUID(aid) for aid in assortment_ids] if assortment_ids else None
+    active_pool = pool if pool is not None else await get_worker_pool()
+    async with tenant_tx(active_pool, t_id) as conn:
+        count, pushed = await push_bridge_cogs_to_peer(
+            conn, t_id, assortment_ids=a_ids, transport=transport
+        )
+    return {"items": count, "pushed": pushed}
+
+
+@worker_app.task(name="integrations.bridge_push_opex", queue="integrations")
+async def bridge_push_opex(
+    tenant_id: str,
+    payment_ids: list[str] | None = None,
+    *,
+    pool: AsyncConnectionPool[AsyncConnection] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Push OPEX payments to BormoStats P&L."""
+    t_id = UUID(tenant_id)
+    p_ids = [UUID(pid) for pid in payment_ids] if payment_ids else None
+    active_pool = pool if pool is not None else await get_worker_pool()
+    async with tenant_tx(active_pool, t_id) as conn:
+        count, pushed = await push_bridge_opex_to_peer(
+            conn, t_id, payment_ids=p_ids, transport=transport
+        )
+    return {"items": count, "pushed": pushed}
+
+
+@worker_app.task(name="integrations.bridge_initial_reconcile", queue="integrations")
+async def bridge_initial_reconcile(
+    tenant_id: str,
+    *,
+    pool: AsyncConnectionPool[AsyncConnection] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Run initial catalog auto-linking, COGS push, and OPEX push after 1-Click Link."""
+    t_id = UUID(tenant_id)
+    active_pool = pool if pool is not None else await get_worker_pool()
+    async with tenant_tx(active_pool, t_id) as conn:
+        linked = await auto_link_catalog_skus_in_tx(conn, t_id)
+        cogs_cnt, cogs_pushed = await push_bridge_cogs_to_peer(conn, t_id, transport=transport)
+        opex_cnt, opex_pushed = await push_bridge_opex_to_peer(conn, t_id, transport=transport)
+    return {
+        "linked_skus": linked,
+        "cogs_items": cogs_cnt,
+        "cogs_pushed": cogs_pushed,
+        "opex_items": opex_cnt,
+        "opex_pushed": opex_pushed,
+    }

@@ -60,6 +60,7 @@ from bormosklad.modules.mrp.service import (
     get_production_task_bundle_in_tx,
     mark_production_task_done_in_tx,
 )
+from bormosklad.services.bridge_sync import maybe_enqueue_bridge_sku_sync
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -823,6 +824,11 @@ async def _post_single_warehouse_moves(
             for b in cost_out.updated_balances
         ],
     )
+    await maybe_enqueue_bridge_sku_sync(
+        conn,
+        tenant_id,
+        list({item_id for _, item_id, _, _, _ in expanded}),
+    )
 
 
 async def _post_move_document(
@@ -1103,6 +1109,11 @@ async def _post_move_document(
             for b in in_res.updated_balances
         ],
     )
+    await maybe_enqueue_bridge_sku_sync(
+        conn,
+        tenant_id,
+        list({item_id for _, item_id, _, _, _ in expanded}),
+    )
 
 
 async def _post_customerorder(
@@ -1127,6 +1138,9 @@ async def _post_customerorder(
             )
     await bump_sync_state_in_tx(
         conn, tenant_id, doc.warehouse_id, [line.assortment_id for line in doc.positions]
+    )
+    await maybe_enqueue_bridge_sku_sync(
+        conn, tenant_id, list({ln.assortment_id for ln in doc.positions})
     )
 
 
@@ -1156,6 +1170,9 @@ async def _post_purchaseorder(
             )
     await bump_sync_state_in_tx(
         conn, tenant_id, doc.warehouse_id, [line.assortment_id for line in doc.positions]
+    )
+    await maybe_enqueue_bridge_sku_sync(
+        conn, tenant_id, list({ln.assortment_id for ln in doc.positions})
     )
 
 
@@ -1492,6 +1509,9 @@ async def unpost_document_in_tx(
             event="UNPOST",
             context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
         )
+        await maybe_enqueue_bridge_sku_sync(
+            conn, tenant_id, list({ln.assortment_id for ln in doc.positions})
+        )
         return
 
     if doc.doc_type in ("factureout", "facturein", "pricelist"):
@@ -1558,6 +1578,9 @@ async def unpost_document_in_tx(
             doc_type=doc.doc_type,
             event="UNPOST",
             context={"doc_id": doc.id, "doc_type": doc.doc_type, "sum_minor": doc.sum_minor},
+        )
+        await maybe_enqueue_bridge_sku_sync(
+            conn, tenant_id, list({ln.assortment_id for ln in doc.positions})
         )
         return
 
@@ -1683,6 +1706,8 @@ async def unpost_document_in_tx(
                 assortment_ids=item_ids,
                 disable_webhooks=disable_webhooks,
             )
+        all_unposted_items = list({iid for ids in sync_by_wh.values() for iid in ids})
+        await maybe_enqueue_bridge_sku_sync(conn, tenant_id, all_unposted_items)
 
     if releases:
         for rel in releases:
@@ -1887,6 +1912,11 @@ async def _post_inventory_document(
         conn,
         tenant_id,
         doc.warehouse_id,
+        list({ln.assortment_id for ln in doc.positions}),
+    )
+    await maybe_enqueue_bridge_sku_sync(
+        conn,
+        tenant_id,
         list({ln.assortment_id for ln in doc.positions}),
     )
 
@@ -2165,6 +2195,8 @@ async def _post_processing_document(
         await bump_sync_state_in_tx(
             conn, tenant_id, target_wh_id, list({p_id for p_id, _, _ in products})
         )
+    proc_items = list({m_id for m_id, _ in materials} | {p_id for p_id, _, _ in products})
+    await maybe_enqueue_bridge_sku_sync(conn, tenant_id, proc_items)
 
 
 async def execute_production_task(
