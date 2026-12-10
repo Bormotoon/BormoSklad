@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import base64
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from bormosklad.api.v2.deps import AuthDep, DbPoolDep, require_scope
 from bormosklad.core.config import get_settings
 from bormosklad.core.db import tenant_tx
-from bormosklad.core.money import Qty
+from bormosklad.core.money import MinorMoney, Qty
 from bormosklad.core.uuid7 import uuid7
 from bormosklad.modules.catalog.service import list_assortment
 from bormosklad.modules.docs.schemas import DocumentCreate, DocumentLineCreate
@@ -26,6 +26,21 @@ from bormosklad.modules.integrations.commerceml.exchange import (
     export_commerceml_orders,
     parse_commerceml_catalog,
     parse_commerceml_orders,
+)
+from bormosklad.modules.integrations.edo.upd503 import (
+    Upd503ImportResult,
+    import_upd_503_to_supply_in_tx,
+)
+from bormosklad.modules.integrations.marketplaces.adapters import MarketplaceRealizationLine
+from bormosklad.modules.integrations.marketplaces.fbs_and_reports import (
+    FbsShipmentCreate,
+    FbsShipmentRead,
+    RealizationImportResult,
+    bind_fbs_sgtin,
+    create_fbs_shipment,
+    generate_fbs_shipment_zpl,
+    import_marketplace_realization_report,
+    list_fbs_shipments,
 )
 from bormosklad.modules.integrations.marketplaces.state_table import (
     MarketplaceProvider,
@@ -422,3 +437,166 @@ async def api_print_custom_office(
     async with GotenbergOfficeAdapter(settings.gotenberg_url) as adapter:
         pdf_bytes = await adapter.convert_office_to_pdf(payload.filename, raw)
     return Response(content=pdf_bytes, media_type="application/pdf")
+
+
+class Upd503ImportRequest(BaseModel):
+    xml_content: str = Field(min_length=1)
+    organization_id: UUID | None = None
+    warehouse_id: UUID | None = None
+
+
+@router.post(
+    "/edo/upd503/import",
+    response_model=Upd503ImportResult,
+    dependencies=[Depends(require_scope("docs:write"))],
+)
+async def api_import_upd503(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    payload: Upd503ImportRequest,
+) -> Upd503ImportResult:
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        return await import_upd_503_to_supply_in_tx(
+            conn,
+            auth.tenant_id,
+            payload.xml_content.encode("utf-8"),
+            organization_id=payload.organization_id,
+            warehouse_id=payload.warehouse_id,
+        )
+
+
+class RealizationImportRequest(BaseModel):
+    doc_number: str = Field(min_length=1, max_length=64)
+    organization_id: UUID
+    counterparty_id: UUID | None = None
+    lines: list[MarketplaceRealizationLine] = Field(min_length=1)
+
+
+@router.post(
+    "/marketplaces/channels/{channel_id}/realization-import",
+    response_model=RealizationImportResult,
+    dependencies=[Depends(require_scope("docs:write"))],
+)
+async def api_import_marketplace_realization(
+    channel_id: UUID,
+    payload: RealizationImportRequest,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> RealizationImportResult:
+    async def _create_comm_doc(
+        conn: Any,
+        t_id: UUID,
+        doc_dict: dict[str, Any],
+    ) -> UUID:
+        lines = [
+            DocumentLineCreate(
+                assortment_id=p["assortment_id"],
+                quantity=Qty(p["quantity"]),
+                price_minor=MinorMoney(int(p["price_minor"])),
+            )
+            for p in doc_dict["positions"]
+        ]
+        doc = await create_document_in_tx(
+            conn,
+            t_id,
+            DocumentCreate(
+                doc_type="commissionreportin",
+                doc_number=str(doc_dict["doc_number"]),
+                applicable=bool(doc_dict["applicable"]),
+                organization_id=doc_dict["organization_id"],
+                counterparty_id=doc_dict.get("counterparty_id"),
+                warehouse_id=doc_dict["warehouse_id"],
+                overhead_minor=MinorMoney(int(doc_dict["overhead_minor"])),
+                attributes_json=dict(doc_dict["attributes_json"]),
+                positions=lines,
+            ),
+        )
+        return doc.id
+
+    try:
+        return await import_marketplace_realization_report(
+            pool,
+            auth.tenant_id,
+            channel_id=channel_id,
+            doc_number=payload.doc_number,
+            lines=payload.lines,
+            organization_id=payload.organization_id,
+            counterparty_id=payload.counterparty_id,
+            create_commission_doc_cb=_create_comm_doc,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post(
+    "/marketplaces/fbs/shipments",
+    response_model=FbsShipmentRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("integrations:write"))],
+)
+async def api_create_fbs_shipment(
+    payload: FbsShipmentCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> FbsShipmentRead:
+    return await create_fbs_shipment(pool, auth.tenant_id, payload)
+
+
+@router.get(
+    "/marketplaces/fbs/shipments",
+    response_model=list[FbsShipmentRead],
+    dependencies=[Depends(require_scope("integrations:read"))],
+)
+async def api_list_fbs_shipments(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    channel_id: Annotated[UUID | None, Query()] = None,
+) -> list[FbsShipmentRead]:
+    return await list_fbs_shipments(pool, auth.tenant_id, channel_id=channel_id)
+
+
+class FbsSgtinRequest(BaseModel):
+    order_doc_id: UUID
+    sgtin_codes: list[str] = Field(min_length=1)
+
+
+@router.post(
+    "/marketplaces/fbs/shipments/{shipment_id}/sgtin",
+    response_model=FbsShipmentRead,
+    dependencies=[Depends(require_scope("integrations:write"))],
+)
+async def api_bind_fbs_sgtin(
+    shipment_id: UUID,
+    payload: FbsSgtinRequest,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> FbsShipmentRead:
+    updated = await bind_fbs_sgtin(
+        pool,
+        auth.tenant_id,
+        shipment_id,
+        order_doc_id=payload.order_doc_id,
+        sgtin_codes=payload.sgtin_codes,
+    )
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="FBS shipment not found")
+    return updated
+
+
+@router.get(
+    "/marketplaces/fbs/shipments/{shipment_id}/stickers",
+    dependencies=[Depends(require_scope("integrations:read"))],
+)
+async def api_get_fbs_stickers(
+    shipment_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> Response:
+    updated = await generate_fbs_shipment_zpl(pool, auth.tenant_id, shipment_id)
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="FBS shipment not found")
+    return Response(
+        content=(updated.sticker_zpl or "").encode("utf-8"),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'inline; filename="fbs-{shipment_id}.zpl"'},
+    )

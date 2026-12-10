@@ -6,9 +6,9 @@ from typing import Annotated
 from uuid import UUID
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from bormosklad.api.v2.deps import (
     AuthDep,
@@ -29,6 +29,16 @@ from bormosklad.modules.inventory.lots_slots import (
     WarehouseSlotRead,
     create_warehouse_slot,
     list_warehouse_slots,
+)
+from bormosklad.modules.inventory.replenishment_and_waves import (
+    ReorderEvaluationItem,
+    ReorderRuleCreate,
+    ReorderRuleRead,
+    WavePickLine,
+    build_wave_picking_list,
+    create_reorder_rule,
+    evaluate_reorder_rules,
+    list_reorder_rules,
 )
 from bormosklad.modules.inventory.schemas import LedgerEntryRead, StockBalanceRead
 from bormosklad.modules.inventory.tables import stock_balances_table, stock_ledger_table
@@ -225,3 +235,70 @@ async def api_inventory_count(
             ]
         )
     return res
+
+
+@router.get(
+    "/reorder-rules",
+    response_model=list[ReorderRuleRead],
+    dependencies=[Depends(require_scope("inventory:read"))],
+)
+async def api_list_reorder_rules(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    warehouse_id: Annotated[UUID | None, Query()] = None,
+) -> list[ReorderRuleRead]:
+    return await list_reorder_rules(pool, auth.tenant_id, warehouse_id=warehouse_id)
+
+
+@router.post(
+    "/reorder-rules",
+    response_model=ReorderRuleRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_scope("inventory:write"))],
+)
+async def api_create_reorder_rule(
+    payload: ReorderRuleCreate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> ReorderRuleRead:
+    return await create_reorder_rule(pool, auth.tenant_id, payload)
+
+
+class ReorderEvaluateRequest(BaseModel):
+    warehouse_id: UUID | None = None
+    auto_create_drafts: bool = False
+
+
+@router.post(
+    "/reorder-rules/evaluate",
+    response_model=list[ReorderEvaluationItem],
+    dependencies=[Depends(require_scope("inventory:write"))],
+)
+async def api_evaluate_reorder_rules(
+    payload: ReorderEvaluateRequest,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[ReorderEvaluationItem]:
+    return await evaluate_reorder_rules(
+        pool,
+        auth.tenant_id,
+        warehouse_id=payload.warehouse_id,
+        auto_create_drafts=payload.auto_create_drafts,
+    )
+
+
+class WavePickingRequest(BaseModel):
+    document_ids: list[UUID] = Field(min_length=1)
+
+
+@router.post(
+    "/wave-picking",
+    response_model=list[WavePickLine],
+    dependencies=[Depends(require_scope("inventory:read"))],
+)
+async def api_wave_picking(
+    payload: WavePickingRequest,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[WavePickLine]:
+    return await build_wave_picking_list(pool, auth.tenant_id, payload.document_ids)

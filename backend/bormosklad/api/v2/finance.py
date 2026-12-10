@@ -6,11 +6,18 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Body, Depends, Query, status
+from fastapi.responses import JSONResponse, PlainTextResponse
+from psycopg.rows import dict_row
+from pydantic import BaseModel
 
 from bormosklad.api.v2.deps import AuthDep, DbPoolDep, mask_v2_payload, require_scope
 from bormosklad.core.db import fetch_all_sa, tenant_tx
+from bormosklad.modules.finance.bank_exchange import (
+    BankImportResult,
+    export_bank_payment_orders,
+    import_bank_statement_in_tx,
+)
 from bormosklad.modules.finance.schemas import (
     CashflowReport,
     CounterpartyBalanceRead,
@@ -31,6 +38,7 @@ from bormosklad.modules.finance.service import (
 from bormosklad.modules.finance.tables import payment_articles_table
 from bormosklad.modules.iam.rbac import check_employee_abac
 from bormosklad.modules.reporting.olap import build_olap_profit_mart
+from bormosklad.modules.reporting.service import AbcXyzRow, get_abc_xyz_forecast_report
 
 router = APIRouter(prefix="/finance", tags=["finance"])
 reporting_router = APIRouter(prefix="/reporting", tags=["reporting"])
@@ -188,3 +196,92 @@ async def api_olap_profit(
             for r in rows
         ]
     return rows
+
+
+class BankExchangeImportRequest(BaseModel):
+    content: str
+    organization_id: UUID | None = None
+
+
+@router.post(
+    "/bank-exchange/import",
+    response_model=BankImportResult,
+    dependencies=[Depends(require_scope("finance:write"))],
+)
+async def api_import_bank_exchange(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    payload: Annotated[BankExchangeImportRequest, Body()],
+) -> BankImportResult:
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        return await import_bank_statement_in_tx(
+            conn,
+            auth.tenant_id,
+            payload.content,
+            organization_id=payload.organization_id,
+        )
+
+
+@router.get(
+    "/bank-exchange/export",
+    dependencies=[Depends(require_scope("finance:read"))],
+)
+async def api_export_bank_exchange(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    encoding: Annotated[str, Query()] = "utf-8",
+) -> PlainTextResponse:
+    async with tenant_tx(pool, auth.tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT id, doc_type, doc_number, moment, counterparty_id, amount_minor, purpose
+            FROM finance_ledger
+            WHERE tenant_id = %s AND doc_type = 'paymentout' AND is_active = TRUE
+            ORDER BY moment DESC
+            LIMIT 500
+            """,
+            (auth.tenant_id,),
+        )
+        payments = list(await cur.fetchall())
+        await cur.execute(
+            "SELECT id, name, inn, kpp FROM organizations "
+            "WHERE tenant_id = %s AND archived = FALSE ORDER BY updated_at ASC LIMIT 1",
+            (auth.tenant_id,),
+        )
+        org = dict(await cur.fetchone() or {})
+        cp_ids = [
+            UUID(str(p["counterparty_id"]))
+            for p in payments
+            if p.get("counterparty_id") is not None
+        ]
+        cps_by_id: dict[UUID, dict[str, Any]] = {}
+        if cp_ids:
+            await cur.execute(
+                "SELECT id, name, inn, kpp FROM counterparties "
+                "WHERE tenant_id = %s AND id = ANY(%s)",
+                (auth.tenant_id, cp_ids),
+            )
+            for row in await cur.fetchall():
+                cps_by_id[UUID(str(row["id"]))] = dict(row)
+    text = export_bank_payment_orders(payments, org, cps_by_id, encoding=encoding)
+    return PlainTextResponse(
+        content=text,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="1c_to_kl.txt"'},
+    )
+
+
+@reporting_router.get(
+    "/abc-xyz",
+    response_model=list[AbcXyzRow],
+    dependencies=[Depends(require_scope("finance:read"))],
+)
+async def api_abc_xyz_report(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    from_dt: Annotated[datetime | None, Query()] = None,
+    to_dt: Annotated[datetime | None, Query()] = None,
+) -> list[AbcXyzRow]:
+    end = to_dt or datetime.now(UTC)
+    start = from_dt or (end - timedelta(days=30))
+    return await get_abc_xyz_forecast_report(pool, auth.tenant_id, start, end)

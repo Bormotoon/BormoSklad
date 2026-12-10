@@ -8,7 +8,7 @@ import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
 
 import httpx
@@ -50,6 +50,15 @@ class MarketplaceOrder(BaseModel):
     lines: list[MarketplaceOrderLine] = Field(default_factory=list)
 
 
+class MarketplaceRealizationLine(BaseModel):
+    external_sku: str
+    qty_sold: Decimal
+    qty_returned: Decimal = Decimal("0")
+    gross_sales_minor: MinorMoney
+    commission_minor: MinorMoney
+    logistics_minor: MinorMoney = MinorMoney(0)
+
+
 class TokenBucket:
     """Thread-safe Token Bucket rate limiter for marketplace API calls."""
 
@@ -83,6 +92,10 @@ class MarketplaceAdapter(Protocol):
 
     async def fetch_new_orders(self, since: datetime | None = None) -> list[MarketplaceOrder]: ...
 
+    async def fetch_realization_report(
+        self, date_from: datetime, date_to: datetime
+    ) -> list[MarketplaceRealizationLine]: ...
+
 
 class InMemoryStubAdapter:
     """Deterministic stub/mock adapter for Ozon, Wildberries, and Yandex Market."""
@@ -92,6 +105,7 @@ class InMemoryStubAdapter:
         self.storefront: dict[str, int] = {}
         self.push_calls: int = 0
         self.orders: list[MarketplaceOrder] = []
+        self.realization_lines: list[MarketplaceRealizationLine] = []
 
     async def push_stocks(self, items: Sequence[DirtySyncItem]) -> SyncBatchResult:
         self.push_calls += 1
@@ -108,6 +122,13 @@ class InMemoryStubAdapter:
         if since is None:
             return list(self.orders)
         return [o for o in self.orders if o.moment >= since]
+
+    async def fetch_realization_report(
+        self,
+        date_from: datetime,  # noqa: ARG002
+        date_to: datetime,  # noqa: ARG002
+    ) -> list[MarketplaceRealizationLine]:
+        return list(self.realization_lines)
 
 
 def parse_retry_after(raw: str | None) -> float:
@@ -295,6 +316,59 @@ class OzonHttpAdapter:
             if own:
                 await http.aclose()
 
+    async def fetch_realization_report(
+        self,
+        date_from: datetime,  # noqa: ARG002
+        date_to: datetime,
+    ) -> list[MarketplaceRealizationLine]:
+        headers = {"Client-Id": self.client_id, "Api-Key": self.api_key}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=20.0)
+        try:
+            resp = await _request_with_retry_after(
+                http,
+                "POST",
+                f"{self.base_url}/v2/finance/realization",
+                headers=headers,
+                json={"month": date_to.month, "year": date_to.year},
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Ozon fetch_realization_report failed with HTTP {resp.status_code}"
+                )
+            data: dict[str, Any] = resp.json()
+            rows = data.get("result", {}).get("rows", [])
+            out: list[MarketplaceRealizationLine] = []
+            for r in rows:
+                raw_item = r.get("item")
+                item: dict[str, Any] = (
+                    cast("dict[str, Any]", raw_item) if isinstance(raw_item, dict) else {}
+                )
+                sku = str(item.get("offer_id") or item.get("sku") or r.get("offer_id") or "")
+                qty_sold = Decimal(str(r.get("delivery_commission", {}).get("quantity", 1)))
+                qty_ret = Decimal(str(r.get("return_commission", {}).get("quantity", 0)))
+                gross = decimal_to_minor(
+                    Decimal(str(r.get("delivery_commission", {}).get("amount", "0")))
+                )
+                comm = decimal_to_minor(
+                    Decimal(str(r.get("commission_ratio", "0")))
+                    * Decimal(str(r.get("delivery_commission", {}).get("amount", "0")))
+                    / Decimal("100")
+                )
+                out.append(
+                    MarketplaceRealizationLine(
+                        external_sku=sku,
+                        qty_sold=qty_sold,
+                        qty_returned=qty_ret,
+                        gross_sales_minor=gross,
+                        commission_minor=comm,
+                    )
+                )
+            return out
+        finally:
+            if own:
+                await http.aclose()
+
 
 class WildberriesHttpAdapter:
     """Wildberries Marketplace API adapter (`PUT /api/v3/stocks/{warehouseId}`, max 1000/req)."""
@@ -421,6 +495,51 @@ class WildberriesHttpAdapter:
                     )
                 )
             return orders
+        finally:
+            if own:
+                await http.aclose()
+
+    async def fetch_realization_report(
+        self, date_from: datetime, date_to: datetime
+    ) -> list[MarketplaceRealizationLine]:
+        headers = {"Authorization": self.api_token}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=20.0)
+        try:
+            resp = await _request_with_retry_after(
+                http,
+                "GET",
+                f"{self.base_url}/api/v5/supplier/reportDetailByPeriod",
+                headers=headers,
+                params={
+                    "dateFrom": date_from.astimezone(UTC).strftime("%Y-%m-%d"),
+                    "dateTo": date_to.astimezone(UTC).strftime("%Y-%m-%d"),
+                },
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Wildberries fetch_realization_report failed with HTTP {resp.status_code}"
+                )
+            rows: list[dict[str, Any]] = resp.json()
+            out: list[MarketplaceRealizationLine] = []
+            for r in rows:
+                sku = str(r.get("sa_name") or r.get("nm_id") or "")
+                qty_sold = Decimal(str(r.get("quantity", 0)))
+                gross = decimal_to_minor(Decimal(str(r.get("retail_amount", "0"))))
+                ppvz_for_pay = decimal_to_minor(Decimal(str(r.get("ppvz_for_pay", "0"))))
+                comm = MinorMoney(max(0, int(gross) - int(ppvz_for_pay)))
+                logistics = decimal_to_minor(Decimal(str(r.get("delivery_rub", "0"))))
+                if qty_sold > 0:
+                    out.append(
+                        MarketplaceRealizationLine(
+                            external_sku=sku,
+                            qty_sold=qty_sold,
+                            gross_sales_minor=gross,
+                            commission_minor=comm,
+                            logistics_minor=logistics,
+                        )
+                    )
+            return out
         finally:
             if own:
                 await http.aclose()
@@ -564,6 +683,50 @@ class YandexMarketHttpAdapter:
                     )
                 )
             return orders
+        finally:
+            if own:
+                await http.aclose()
+
+    async def fetch_realization_report(
+        self, date_from: datetime, date_to: datetime
+    ) -> list[MarketplaceRealizationLine]:
+        headers = {"Authorization": f"Bearer {self.oauth_token}"}
+        own = self._client is None
+        http = self._client or httpx.AsyncClient(timeout=20.0)
+        cid_q = quote(str(self.campaign_id), safe="")
+        try:
+            resp = await _request_with_retry_after(
+                http,
+                "POST",
+                f"{self.base_url}/campaigns/{cid_q}/stats/orders",
+                headers=headers,
+                json={
+                    "dateFrom": date_from.astimezone(UTC).strftime("%Y-%m-%d"),
+                    "dateTo": date_to.astimezone(UTC).strftime("%Y-%m-%d"),
+                },
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"YandexMarket fetch_realization_report failed with HTTP {resp.status_code}"
+                )
+            data: dict[str, Any] = resp.json()
+            orders = data.get("result", {}).get("orders", [])
+            out: list[MarketplaceRealizationLine] = []
+            for o in orders:
+                for it in o.get("items", []):
+                    sku = str(it.get("offerId") or "")
+                    qty = Decimal(str(it.get("count", 1)))
+                    gross = decimal_to_minor(Decimal(str(it.get("price", "0"))))
+                    comm = decimal_to_minor(Decimal(str(it.get("commission", "0"))))
+                    out.append(
+                        MarketplaceRealizationLine(
+                            external_sku=sku,
+                            qty_sold=qty,
+                            gross_sales_minor=gross,
+                            commission_minor=comm,
+                        )
+                    )
+            return out
         finally:
             if own:
                 await http.aclose()

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from decimal import Decimal
-from typing import TYPE_CHECKING
+from decimal import ROUND_HALF_UP, Decimal
+from typing import TYPE_CHECKING, Literal
+from uuid import UUID
 
 from psycopg.rows import dict_row
+from pydantic import BaseModel
 
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.money import MinorMoney
@@ -19,7 +21,6 @@ from bormosklad.modules.reporting.schemas import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from uuid import UUID
 
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
@@ -423,6 +424,172 @@ async def get_counterparty_settlements_report(
                 payments_in_minor=MinorMoney(pin),
                 payments_out_minor=MinorMoney(pout),
                 balance_minor=MinorMoney(bal),
+            )
+        )
+    return out
+
+
+class AbcXyzRow(BaseModel):
+    assortment_id: UUID
+    assortment_name: str
+    revenue_minor: MinorMoney
+    revenue_share_pct: Decimal
+    cumulative_share_pct: Decimal
+    abc_class: Literal["A", "B", "C"]
+    xyz_class: Literal["X", "Y", "Z"]
+    cv_pct: Decimal
+    avg_daily_sales: Decimal
+    current_stock_qty: Decimal
+    days_until_stockout: Decimal | None = None
+
+
+async def get_abc_xyz_forecast_report(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    date_from: datetime,
+    date_to: datetime,
+) -> list[AbcXyzRow]:
+    """ABC (revenue contribution), XYZ (weekly demand CV), and stockout forecast in Decimal."""
+    period_days = max(1, (date_to - date_from).days or 1)
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT
+                dl.assortment_id,
+                a.name AS assortment_name,
+                DATE_TRUNC('week', d.moment) AS week_bucket,
+                SUM(dl.quantity) AS qty_sold,
+                SUM(
+                    ROUND(
+                        dl.quantity * dl.price_minor * (10000 - dl.discount_bps) / 10000.0
+                    )
+                )::bigint AS rev_minor
+            FROM documents AS d
+            JOIN document_lines AS dl
+              ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+            JOIN assortment AS a
+              ON a.tenant_id = dl.tenant_id AND a.id = dl.assortment_id
+            WHERE d.tenant_id = %s
+              AND d.doc_type IN ('demand', 'retaildemand', 'commissionreportin')
+              AND d.applicable = TRUE
+              AND d.deleted_at IS NULL
+              AND d.moment >= %s
+              AND d.moment <= %s
+            GROUP BY dl.assortment_id, a.name, DATE_TRUNC('week', d.moment)
+            """,
+            (tenant_id, date_from, date_to),
+        )
+        weekly_rows = await cur.fetchall()
+
+        await cur.execute(
+            """
+            SELECT assortment_id, COALESCE(SUM(available_qty), 0) AS avail_qty
+            FROM stock_balances
+            WHERE tenant_id = %s
+            GROUP BY assortment_id
+            """,
+            (tenant_id,),
+        )
+        stock_by_item = {
+            UUID(str(r["assortment_id"])): Decimal(r["avail_qty"]) for r in await cur.fetchall()
+        }
+
+    if not weekly_rows:
+        return []
+
+    by_item_weeks: dict[UUID, list[Decimal]] = {}
+    by_item_rev: dict[UUID, int] = {}
+    by_item_qty: dict[UUID, Decimal] = {}
+    names: dict[UUID, str] = {}
+
+    for r in weekly_rows:
+        aid = UUID(str(r["assortment_id"]))
+        names[aid] = str(r["assortment_name"])
+        q = Decimal(r["qty_sold"])
+        rev = int(r["rev_minor"])
+        by_item_weeks.setdefault(aid, []).append(q)
+        by_item_rev[aid] = by_item_rev.get(aid, 0) + rev
+        by_item_qty[aid] = by_item_qty.get(aid, Decimal("0")) + q
+
+    total_rev = sum(by_item_rev.values())
+    sorted_items = sorted(by_item_rev.keys(), key=lambda x: by_item_rev[x], reverse=True)
+    num_weeks = max(1, (period_days + 6) // 7)
+
+    cum_rev = 0
+    out: list[AbcXyzRow] = []
+    for aid in sorted_items:
+        prev_cum_pct = (
+            (Decimal(cum_rev) * Decimal("100") / Decimal(total_rev)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            if total_rev > 0
+            else Decimal("0.00")
+        )
+        rev = by_item_rev[aid]
+        cum_rev += rev
+        if total_rev > 0:
+            share_pct = (Decimal(rev) * Decimal("100") / Decimal(total_rev)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            cum_pct = (Decimal(cum_rev) * Decimal("100") / Decimal(total_rev)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        else:
+            share_pct = Decimal("0.00")
+            cum_pct = Decimal("100.00")
+
+        if prev_cum_pct < Decimal("80.00"):
+            abc: Literal["A", "B", "C"] = "A"
+        elif prev_cum_pct < Decimal("95.00"):
+            abc = "B"
+        else:
+            abc = "C"
+
+        wk_vals = list(by_item_weeks[aid])
+        if len(wk_vals) < num_weeks:
+            wk_vals.extend([Decimal("0")] * (num_weeks - len(wk_vals)))
+        mean_q = sum(wk_vals, Decimal("0")) / Decimal(len(wk_vals))
+        if mean_q > 0:
+            variance = sum(((v - mean_q) ** 2 for v in wk_vals), Decimal("0")) / Decimal(
+                len(wk_vals)
+            )
+            stddev = variance.sqrt()
+            cv_pct = (stddev * Decimal("100") / mean_q).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        else:
+            cv_pct = Decimal("0.00")
+
+        if cv_pct <= Decimal("10.00"):
+            xyz: Literal["X", "Y", "Z"] = "X"
+        elif cv_pct <= Decimal("25.00"):
+            xyz = "Y"
+        else:
+            xyz = "Z"
+
+        total_qty = by_item_qty[aid]
+        avg_daily = (total_qty / Decimal(period_days)).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_UP
+        )
+        cur_stock = stock_by_item.get(aid, Decimal("0"))
+        days_left = (
+            (cur_stock / avg_daily).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+            if avg_daily > 0
+            else None
+        )
+        out.append(
+            AbcXyzRow(
+                assortment_id=aid,
+                assortment_name=names[aid],
+                revenue_minor=MinorMoney(rev),
+                revenue_share_pct=share_pct,
+                cumulative_share_pct=cum_pct,
+                abc_class=abc,
+                xyz_class=xyz,
+                cv_pct=cv_pct,
+                avg_daily_sales=avg_daily,
+                current_stock_qty=cur_stock,
+                days_until_stockout=days_left,
             )
         )
     return out

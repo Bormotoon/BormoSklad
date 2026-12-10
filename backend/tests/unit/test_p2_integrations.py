@@ -381,3 +381,41 @@ async def test_f3_03_marketplace_fetch_multi_wh_updated_at_and_retry_after() -> 
     async with httpx.AsyncClient(transport=httpx.MockTransport(ozon_handler)) as http:
         ozon = OzonHttpAdapter(client_id="c", api_key="k", client=http)
         assert await ozon.fetch_stocks(["OZ-1"]) == {"OZ-1": 10}
+
+
+@pytest.mark.unit
+async def test_marketplace_realization_report_adapters() -> None:
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from bormosklad.core.money import MinorMoney
+    from bormosklad.modules.integrations.marketplaces.adapters import (
+        WildberriesHttpAdapter,
+    )
+
+    def wb_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "sa_name": "WB-SKU-1",
+                    "quantity": 3,
+                    "retail_amount": "3000.00",
+                    "ppvz_for_pay": "2400.00",
+                    "delivery_rub": "150.00",
+                }
+            ],
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(wb_handler)) as http:
+        wb = WildberriesHttpAdapter(api_token="tok", warehouse_id="1", client=http)
+        lines = await wb.fetch_realization_report(
+            datetime(2026, 12, 1, tzinfo=UTC),
+            datetime(2026, 12, 10, tzinfo=UTC),
+        )
+        assert len(lines) == 1
+        assert lines[0].external_sku == "WB-SKU-1"
+        assert lines[0].qty_sold == Decimal("3")
+        assert lines[0].gross_sales_minor == MinorMoney(3000_0000)
+        assert lines[0].commission_minor == MinorMoney(600_0000)
+        assert lines[0].logistics_minor == MinorMoney(150_0000)
