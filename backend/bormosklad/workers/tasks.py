@@ -742,19 +742,11 @@ async def bridge_initial_reconcile(
     """Run initial catalog auto-linking, COGS push, and OPEX push after 1-Click Link."""
     t_id = UUID(tenant_id)
     active_pool = pool if pool is not None else await get_worker_pool()
-    peer_cards = await fetch_peer_catalog_cards_with_pool(
-        active_pool, t_id, transport=transport
-    )
+    peer_cards = await fetch_peer_catalog_cards_with_pool(active_pool, t_id, transport=transport)
     async with tenant_tx(active_pool, t_id) as conn:
-        linked = await auto_link_catalog_skus_in_tx(
-            conn, t_id, peer_cards=peer_cards or None
-        )
-    cogs_cnt, cogs_pushed = await push_bridge_cogs_with_pool(
-        active_pool, t_id, transport=transport
-    )
-    opex_cnt, opex_pushed = await push_bridge_opex_with_pool(
-        active_pool, t_id, transport=transport
-    )
+        linked = await auto_link_catalog_skus_in_tx(conn, t_id, peer_cards=peer_cards or None)
+    cogs_cnt, cogs_pushed = await push_bridge_cogs_with_pool(active_pool, t_id, transport=transport)
+    opex_cnt, opex_pushed = await push_bridge_opex_with_pool(active_pool, t_id, transport=transport)
     return {
         "linked_skus": linked,
         "cogs_items": cogs_cnt,

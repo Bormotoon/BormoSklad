@@ -445,11 +445,7 @@ async def disconnect_bridge(
     peer_notify: tuple[str, str, str, str] | None = None
     async with tenant_tx(pool, auth.tenant_id) as conn:
         existing = await get_bridge_connection(conn, auth.tenant_id)
-        if (
-            existing is not None
-            and existing.status == "ACTIVE"
-            and x_bridge_origin != "bormostats"
-        ):
+        if existing is not None and existing.status == "ACTIVE" and x_bridge_origin != "bormostats":
             creds = extract_bridge_credentials(existing)
             peer_notify = (
                 existing.peer_base_url,

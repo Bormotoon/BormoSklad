@@ -1050,9 +1050,7 @@ async def build_bridge_opex_payload_in_tx(
         assert isinstance(moment_dt, datetime)
         exp_date = moment_dt.astimezone(UTC).date().isoformat()
         is_deleted = not (
-            bool(row["applicable"])
-            and bool(row["is_active"])
-            and bool(row["include_in_mp_pnl"])
+            bool(row["applicable"]) and bool(row["is_active"]) and bool(row["include_in_mp_pnl"])
         )
         amount_rub = (
             Decimal("0.00")
@@ -1274,7 +1272,7 @@ def build_bridge_peer_headers(
     return headers
 
 
-async def _post_bridge_chunks_to_peer(
+async def post_bridge_chunks_to_peer(
     peer_url: str,
     endpoint_path: str,
     organization_id: str,
@@ -1357,7 +1355,7 @@ async def push_bridge_cogs_to_peer(
     serialized = [item.model_dump(mode="json") for item in items]
 
     try:
-        await _post_bridge_chunks_to_peer(
+        await post_bridge_chunks_to_peer(
             peer_url,
             "/api/v1/bridge/cogs",
             conn_rec.peer_organization_id,
@@ -1399,7 +1397,7 @@ async def push_bridge_opex_to_peer(
     serialized = [item.model_dump(mode="json") for item in items]
 
     try:
-        await _post_bridge_chunks_to_peer(
+        await post_bridge_chunks_to_peer(
             peer_url,
             "/api/v1/bridge/opex",
             conn_rec.peer_organization_id,
@@ -1437,9 +1435,7 @@ async def fetch_peer_catalog_cards_with_pool(
 
     hmac_secret = str(creds.get("hmac_secret") or "")
     peer_api_key = str(creds.get("peer_api_key") or "")
-    headers = build_bridge_peer_headers(
-        hmac_secret, peer_api_key, b"", organization_id=org_id
-    )
+    headers = build_bridge_peer_headers(hmac_secret, peer_api_key, b"", organization_id=org_id)
     try:
         async with httpx.AsyncClient(timeout=15.0, transport=transport) as client:
             resp = await client.get(
@@ -1447,9 +1443,15 @@ async def fetch_peer_catalog_cards_with_pool(
                 headers=headers,
             )
             resp.raise_for_status()
-            data = resp.json()
-        raw_items = data.get("items", []) if isinstance(data, dict) else data
-        return [item for item in raw_items if isinstance(item, dict)]
+            data: Any = resp.json()
+        if isinstance(data, dict):
+            data_dict = cast("dict[str, Any]", data)
+            raw_items = cast("list[Any]", data_dict.get("items") or [])
+        elif isinstance(data, list):
+            raw_items = cast("list[Any]", data)
+        else:
+            raw_items = []
+        return [cast("dict[str, Any]", item) for item in raw_items if isinstance(item, dict)]
     except Exception:
         return []
 
@@ -1472,9 +1474,7 @@ async def push_bridge_cogs_with_pool(
         opts = BridgeSyncOptions.model_validate(conn_rec.sync_options_json)
         if not opts.sync_cogs:
             return 0, False
-        items = await compute_bridge_sku_cogs_in_tx(
-            conn, tenant_id, assortment_ids=assortment_ids
-        )
+        items = await compute_bridge_sku_cogs_in_tx(conn, tenant_id, assortment_ids=assortment_ids)
         if not items:
             return 0, False
         peer_url = await validate_bridge_peer_url(conn_rec.peer_base_url)
@@ -1487,7 +1487,7 @@ async def push_bridge_cogs_with_pool(
     err_msg: str | None = None
     caught: Exception | None = None
     try:
-        await _post_bridge_chunks_to_peer(
+        await post_bridge_chunks_to_peer(
             peer_url,
             "/api/v1/bridge/cogs",
             org_id,
@@ -1539,7 +1539,7 @@ async def push_bridge_opex_with_pool(
     err_msg: str | None = None
     caught: Exception | None = None
     try:
-        await _post_bridge_chunks_to_peer(
+        await post_bridge_chunks_to_peer(
             peer_url,
             "/api/v1/bridge/opex",
             org_id,

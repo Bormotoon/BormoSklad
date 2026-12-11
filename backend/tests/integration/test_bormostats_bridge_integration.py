@@ -546,9 +546,13 @@ async def test_bridge_pairing_code_url_and_order_commitment_outbox_hooks(
             assert row is not None
             assert row[0] >= 1
 
-        # Test peer-issued pairing_code with org_id + url (no tid)
+        # Test peer-issued pairing_code with org_id + url (no tid):
+        # forged signature must be rejected (403); valid shared-secret HMAC must succeed (200).
         import base64
+        import hashlib
+        import hmac
         import json
+        import os
         from datetime import UTC, datetime, timedelta
 
         peer_payload = {
@@ -562,16 +566,39 @@ async def test_bridge_pairing_code_url_and_order_commitment_outbox_hooks(
             .decode("ascii")
             .rstrip("=")
         )
-        peer_code = f"bbp_{b64_peer}.peersig"
+        shared_secret = "integration-test-bridge-shared-secret"
+        valid_sig = hmac.new(
+            shared_secret.encode("utf-8"), b64_peer.encode("ascii"), hashlib.sha256
+        ).hexdigest()
+        forged_peer_code = f"bbp_{b64_peer}.peersig"
+        valid_peer_code = f"bbp_{b64_peer}.{valid_sig}"
         admin_token = issue_scoped_token(tenant_id=t_id, can_view_cost=True, scopes=("*",))
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            p_resp = await client.post(
-                "/api/v2/integrations/bridge/connect",
-                headers={"Authorization": f"Bearer {admin_token}"},
-                json={"pairing_code": peer_code},
-            )
-            assert p_resp.status_code == 200
-            assert p_resp.json()["peer_base_url"] == "http://bormostats-from-code:8001"
-            assert p_resp.json()["peer_organization_id"] == "stats-org-99"
+
+        prev_secret = os.environ.get("BORMO_BRIDGE_SHARED_SECRET")
+        os.environ["BORMO_BRIDGE_SHARED_SECRET"] = shared_secret
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                forged_resp = await client.post(
+                    "/api/v2/integrations/bridge/connect",
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                    json={"pairing_code": forged_peer_code},
+                )
+                assert forged_resp.status_code == 403
+
+                p_resp = await client.post(
+                    "/api/v2/integrations/bridge/connect",
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                    json={"pairing_code": valid_peer_code},
+                )
+                assert p_resp.status_code == 200
+                assert p_resp.json()["peer_base_url"] == "http://bormostats-from-code:8001"
+                assert p_resp.json()["peer_organization_id"] == "stats-org-99"
+        finally:
+            if prev_secret is None:
+                os.environ.pop("BORMO_BRIDGE_SHARED_SECRET", None)
+            else:
+                os.environ["BORMO_BRIDGE_SHARED_SECRET"] = prev_secret
     finally:
         await _cleanup_bridge_tenant(admin_pool, t_id)

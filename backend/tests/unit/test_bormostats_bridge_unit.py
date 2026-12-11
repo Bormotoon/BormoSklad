@@ -155,9 +155,13 @@ async def test_peer_pairing_code_requires_valid_shared_secret_signature() -> Non
         "jti": "peer-jti-001",
         "exp": int(datetime.now(UTC).timestamp()) + 300,
     }
-    b64 = base64.urlsafe_b64encode(
-        json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    ).decode("ascii").rstrip("=")
+    b64 = (
+        base64.urlsafe_b64encode(
+            json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
     sig = hmac.new(shared.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
     code = f"bbp_{b64}.{sig}"
 
@@ -167,17 +171,23 @@ async def test_peer_pairing_code_requires_valid_shared_secret_signature() -> Non
 
     with pytest.raises(PermissionDeniedError, match="signature"):
         await verify_and_consume_peer_pairing_code(
-            conn, f"bbp_{b64}.{'0' * 64}", secret=shared  # type: ignore[arg-type]
+            conn,  # type: ignore[arg-type]
+            f"bbp_{b64}.{'0' * 64}",
+            secret=shared,
         )
 
     verified = await verify_and_consume_peer_pairing_code(
-        conn, code, secret=shared  # type: ignore[arg-type]
+        conn,  # type: ignore[arg-type]
+        code,
+        secret=shared,
     )
     assert verified["org_id"] == "org-1"
 
     with pytest.raises(PermissionDeniedError, match="replay"):
         await verify_and_consume_peer_pairing_code(
-            conn, code, secret=shared  # type: ignore[arg-type]
+            conn,  # type: ignore[arg-type]
+            code,
+            secret=shared,
         )
 
 
@@ -185,7 +195,7 @@ async def test_post_bridge_chunks_splits_payload_and_retries_5xx() -> None:
     import httpx
     import orjson
 
-    from bormosklad.services.bridge_sync import _post_bridge_chunks_to_peer
+    from bormosklad.services.bridge_sync import post_bridge_chunks_to_peer
 
     received_chunks: list[int] = []
     attempts = 0
@@ -200,7 +210,7 @@ async def test_post_bridge_chunks_splits_payload_and_retries_5xx() -> None:
         return httpx.Response(200, json={"status": "ok"})
 
     items = [{"offer_id": f"SKU-{i}", "cost_price_rub": "10.00"} for i in range(5)]
-    await _post_bridge_chunks_to_peer(
+    await post_bridge_chunks_to_peer(
         "http://bormostats:8001",
         "/api/v1/bridge/cogs",
         "org-1",
