@@ -863,6 +863,7 @@ export function IntegrationsScreen({ client }: { client: ApiClient }) {
         pairing_code: bridgePairingInput.trim() || undefined,
       });
       setBridgeStatus(next);
+      window.dispatchEvent(new CustomEvent("bormosklad:bridge-status-changed", { detail: next }));
       setBridgeMessage("Интеграция с BormoStats подключена");
       setError(null);
     } catch (err) {
@@ -924,6 +925,7 @@ export function IntegrationsScreen({ client }: { client: ApiClient }) {
     try {
       const next = await client.disconnectBridge();
       setBridgeStatus(next);
+      window.dispatchEvent(new CustomEvent("bormosklad:bridge-status-changed", { detail: next }));
       setBridgeMessage("Интеграция отключена (все данные сохранены)");
       setError(null);
     } catch (err) {
@@ -1055,10 +1057,10 @@ export function IntegrationsScreen({ client }: { client: ApiClient }) {
                 <a
                   href={bridgeStatus.peer_base_url}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="font-medium text-blue-600 hover:underline"
                 >
-                  Открыть BormoStats ↗
+                  Открыть статистику ↗
                 </a>
               )}
             </div>

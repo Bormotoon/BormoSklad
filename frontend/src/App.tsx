@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  BarChart3,
   Boxes,
   Building2,
+  ExternalLink,
   Factory,
   FileText,
   Landmark,
@@ -15,6 +17,7 @@ import {
 import {
   ApiClient,
   type AssortmentItem,
+  type BridgeStatusRecord,
   type Counterparty,
   type DocumentRecord,
   type Organization,
@@ -80,6 +83,7 @@ export function App() {
   const [assortment, setAssortment] = useState<AssortmentItem[]>([]);
   const [balances, setBalances] = useState<StockBalance[]>([]);
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
+  const [bridgeStatsUrl, setBridgeStatsUrl] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const handleLogout = useCallback(() => {
@@ -104,9 +108,38 @@ export function App() {
 
   useEffect(() => {
     const onHashChange = () => setTab(readTabFromHash());
+    const onBridgeChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<BridgeStatusRecord | null>).detail;
+      setBridgeStatsUrl(detail?.connected && detail.peer_base_url ? detail.peer_base_url : null);
+    };
     window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
+    window.addEventListener("bormosklad:bridge-status-changed", onBridgeChange);
+    return () => {
+      window.removeEventListener("hashchange", onHashChange);
+      window.removeEventListener("bormosklad:bridge-status-changed", onBridgeChange);
+    };
   }, []);
+
+  useEffect(() => {
+    if (!client) {
+      setBridgeStatsUrl(null);
+      return;
+    }
+    let cancelled = false;
+    void client
+      .getBridgeStatus()
+      .then((st) => {
+        if (!cancelled) {
+          setBridgeStatsUrl(st.connected && st.peer_base_url ? st.peer_base_url : null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setBridgeStatsUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
 
   const refreshStatic = useCallback(async () => {
     if (!client) return;
@@ -276,6 +309,19 @@ export function App() {
             </nav>
           </div>
           <div className="flex items-center gap-3">
+            {bridgeStatsUrl && (
+              <a
+                href={bridgeStatsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Открыть BormoStats в новой вкладке"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
+              >
+                <BarChart3 className="h-3.5 w-3.5" />
+                Открыть статистику
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
             <div className="flex items-center gap-1.5 text-sm">
               <WarehouseIcon className="h-4 w-4 text-slate-500" />
               <select
