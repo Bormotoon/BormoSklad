@@ -383,15 +383,18 @@ async def import_bank_statement_in_tx(
             (tenant_id,),
         )
         if await cur_bridge.fetchone() is not None:
+            sorted_pids = sorted({str(pid) for pid in out_payment_ids})
+            batch_key = f"{sorted_pids[0]}:{len(sorted_pids)}"
             await enqueue_task(
                 conn,
                 queue_name="integrations",
                 task_name="integrations.bridge_push_opex",
                 args={
                     "tenant_id": str(tenant_id),
-                    "payment_ids": [str(pid) for pid in out_payment_ids],
+                    "payment_ids": sorted_pids,
                 },
-                queueing_lock=f"bridge_opex:{tenant_id}",
+                lock=f"bridge_opex:{tenant_id}",
+                queueing_lock=f"bridge_opex:{tenant_id}:{batch_key}",
             )
 
     return BankImportResult(

@@ -59,11 +59,17 @@ def generate_pairing_code(
     """Generate a single-use HMAC-signed pairing code `bbp_<payload>.<sig>`."""
     now = datetime.now(UTC)
     expires_at = now + timedelta(seconds=ttl_seconds)
+    settings = get_settings()
+    resolved_url = (
+        base_url
+        if base_url is not None
+        else (settings.bridge_self_url.strip() or settings.base_url)
+    )
     payload = {
         "tid": str(tenant_id),
         "jti": uuid7().hex,
         "exp": int(expires_at.timestamp()),
-        "url": (base_url if base_url is not None else get_settings().base_url).strip().rstrip("/"),
+        "url": resolved_url.strip().rstrip("/"),
     }
     raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     b64_payload = base64.urlsafe_b64encode(raw_json).decode("ascii").rstrip("=")
@@ -90,6 +96,35 @@ def peek_pairing_code_payload(pairing_code: str) -> dict[str, Any]:
     except (ValueError, TypeError) as exc:
         raise PermissionDeniedError("Malformed bridge pairing code payload") from exc
     return cast("dict[str, Any]", data)
+
+
+async def verify_and_consume_peer_pairing_code(
+    conn: AsyncConnection,
+    pairing_code: str,
+    *,
+    secret: str | None = None,
+) -> dict[str, Any]:
+    """Verify HMAC (shared secret), TTL, and single-use JTI for a peer pairing code."""
+    cleaned = pairing_code.strip()
+    if not cleaned.startswith(_PAIRING_PREFIX) or "." not in cleaned:
+        raise PermissionDeniedError("Invalid bridge pairing code format")
+    body = cleaned.removeprefix(_PAIRING_PREFIX)
+    b64_payload, sig = body.split(".", 1)
+
+    shared = (secret if secret is not None else get_settings().bridge_shared_secret).strip()
+    if not shared:
+        raise PermissionDeniedError(
+            "BORMO_BRIDGE_SHARED_SECRET is required to verify peer-issued pairing codes"
+        )
+    expected_sig = hmac.new(
+        shared.encode("utf-8"), b64_payload.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        raise PermissionDeniedError("Invalid peer bridge pairing code signature")
+
+    pairing_payload = peek_pairing_code_payload(cleaned)
+    await consume_peer_pairing_code_nonce(conn, pairing_payload)
+    return pairing_payload
 
 
 async def consume_peer_pairing_code_nonce(
@@ -205,7 +240,7 @@ async def validate_bridge_peer_url(
     url: str,
     *,
     allow_private: bool | None = None,
-    resolve_dns: bool = False,
+    resolve_dns: bool | None = None,
 ) -> str:
     """Validate peer base URL, unconditionally blocking cloud metadata and control chars."""
     cleaned = url.strip().rstrip("/")
@@ -223,6 +258,8 @@ async def validate_bridge_peer_url(
         ip = None
     if ip is not None:
         v4 = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+        if str(v4) in _CLOUD_METADATA_HOSTS:
+            raise ValueError("peer_base_url cannot target cloud metadata endpoints")
         if v4.is_link_local or v4.is_multicast or v4.is_unspecified:
             raise ValueError("peer_base_url cannot target link-local or reserved IP")
 
@@ -230,7 +267,8 @@ async def validate_bridge_peer_url(
         get_settings().bridge_allow_private_targets if allow_private is None else allow_private
     )
     if not use_private:
-        if resolve_dns:
+        should_resolve = True if resolve_dns is None else resolve_dns
+        if should_resolve:
             await resolve_webhook_target(cleaned)
         else:
             from bormosklad.modules.integrations.webhooks import validate_webhook_target_ip
@@ -425,38 +463,51 @@ async def upsert_bridge_sku_links(
     if not links:
         return 0
     now = datetime.now(UTC)
-    count = 0
-    for link in links:
-        await conn.execute(
-            """
-            INSERT INTO bridge_sku_links (
-                id, tenant_id, assortment_id, offer_id, marketplace,
-                external_product_id, auto_linked, updated_at
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (tenant_id, marketplace, offer_id)
-            DO UPDATE SET
-                assortment_id = EXCLUDED.assortment_id,
-                external_product_id = COALESCE(
-                    EXCLUDED.external_product_id,
-                    bridge_sku_links.external_product_id
-                ),
-                auto_linked = EXCLUDED.auto_linked,
-                updated_at = EXCLUDED.updated_at
-            """,
-            (
-                uuid7(),
-                tenant_id,
-                link.assortment_id,
-                link.offer_id,
-                link.marketplace,
-                link.external_product_id,
-                link.auto_linked,
-                now,
-            ),
+    ids = [uuid7() for _ in links]
+    assortment_ids = [link.assortment_id for link in links]
+    offer_ids = [link.offer_id for link in links]
+    marketplaces = [link.marketplace for link in links]
+    external_ids = [link.external_product_id for link in links]
+    auto_flags = [link.auto_linked for link in links]
+    await conn.execute(
+        """
+        INSERT INTO bridge_sku_links (
+            id, tenant_id, assortment_id, offer_id, marketplace,
+            external_product_id, auto_linked, updated_at
         )
-        count += 1
-    return count
+        SELECT
+            u.id, %s, u.assortment_id, u.offer_id, u.marketplace,
+            u.external_product_id, u.auto_linked, %s
+        FROM unnest(
+            %s::uuid[],
+            %s::uuid[],
+            %s::text[],
+            %s::text[],
+            %s::text[],
+            %s::boolean[]
+        ) AS u(id, assortment_id, offer_id, marketplace, external_product_id, auto_linked)
+        ON CONFLICT (tenant_id, marketplace, offer_id)
+        DO UPDATE SET
+            assortment_id = EXCLUDED.assortment_id,
+            external_product_id = COALESCE(
+                EXCLUDED.external_product_id,
+                bridge_sku_links.external_product_id
+            ),
+            auto_linked = EXCLUDED.auto_linked,
+            updated_at = EXCLUDED.updated_at
+        """,
+        (
+            tenant_id,
+            now,
+            ids,
+            assortment_ids,
+            offer_ids,
+            marketplaces,
+            external_ids,
+            auto_flags,
+        ),
+    )
+    return len(links)
 
 
 async def count_bridge_links_and_fbo_warehouses(

@@ -1,6 +1,6 @@
 [project]
 name = "bormosklad"
-version = "1.0.0"
+version = "1.1.0"
 description = "BormoSklad — self-hosted open-source MoySklad-compatible inventory, trade, retail, and light MRP platform (Python + Rust + PostgreSQL 18+)"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"

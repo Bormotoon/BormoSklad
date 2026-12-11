@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import logging
 import secrets
-from datetime import date
+import time
+from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID
 
+import httpx
+import orjson
 from fastapi import APIRouter, Depends, Header, Query, Request, status
 from psycopg.rows import dict_row
 
@@ -40,7 +45,6 @@ from bormosklad.modules.integrations.bormostats_bridge.schemas import (
     BridgeSyncSummary,
 )
 from bormosklad.modules.integrations.bormostats_bridge.service import (
-    consume_peer_pairing_code_nonce,
     count_bridge_links_and_fbo_warehouses,
     disconnect_bridge_connection,
     extract_bridge_credentials,
@@ -51,19 +55,23 @@ from bormosklad.modules.integrations.bormostats_bridge.service import (
     upsert_bridge_connection,
     validate_bridge_peer_url,
     verify_and_consume_pairing_code,
+    verify_and_consume_peer_pairing_code,
     verify_bridge_signature,
 )
 from bormosklad.services.bridge_sync import (
     auto_link_catalog_skus_in_tx,
     build_bridge_opex_payload_in_tx,
+    build_bridge_peer_headers,
     compute_bridge_sku_cogs_in_tx,
     create_erp_draft_from_bridge_in_tx,
+    fetch_peer_catalog_cards_with_pool,
     import_bridge_realization_in_tx,
-    push_bridge_cogs_to_peer,
-    push_bridge_opex_to_peer,
+    push_bridge_cogs_with_pool,
+    push_bridge_opex_with_pool,
     sync_fbo_mirror_stocks_in_tx,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/integrations/bridge", tags=["bridge"])
 
 
@@ -128,6 +136,24 @@ async def _authenticate_bridge_peer(
             hmac_secret = str(creds.get("hmac_secret") or "")
             if not verify_bridge_signature(hmac_secret, ts, raw_body, x_bridge_sig):
                 raise AuthenticationError("Invalid bridge HMAC signature")
+            if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                replay_jti = (
+                    "hmac:"
+                    + hashlib.sha256(f"{tenant_id}:{ts}:{x_bridge_sig}".encode()).hexdigest()[:40]
+                )
+                nonce_exp = datetime.now(UTC) + timedelta(seconds=310)
+                await conn.execute("DELETE FROM vendor_jti_nonces WHERE expires_at <= NOW()")
+                cur_nonce = await conn.execute(
+                    """
+                    INSERT INTO vendor_jti_nonces (jti, expires_at)
+                    VALUES (%s, %s)
+                    ON CONFLICT (jti) DO NOTHING
+                    RETURNING jti
+                    """,
+                    (replay_jti, nonce_exp),
+                )
+                if await cur_nonce.fetchone() is None:
+                    raise AuthenticationError("Bridge HMAC replay detected")
         return AuthContext(
             tenant_id=tenant_id,
             actor_id=None,
@@ -161,7 +187,7 @@ async def discover_bridge() -> BridgeDiscoverResponse:
     settings = get_settings()
     return BridgeDiscoverResponse(
         product="bormosklad",
-        version="1.0.0",
+        version="1.1.0",
         bridge_protocol="v1",
         auto_link_ready=bool(settings.bormostats_peer_url.strip()),
     )
@@ -258,7 +284,7 @@ async def connect_bridge(
                     expected_tenant_id=tenant_id,
                 )
             else:
-                await consume_peer_pairing_code_nonce(conn, pairing_payload)
+                await verify_and_consume_peer_pairing_code(conn, payload.pairing_code)
 
         bridge_token = issue_scoped_token(
             tenant_id=tenant_id,
@@ -299,6 +325,7 @@ async def connect_bridge(
 
     return BridgeConnectResponse(
         **status_read.model_dump(),
+        tenant_id=tenant_id,
         bridge_token=bridge_token,
         hmac_secret=hmac_secret,
         local_token_jti=local_jti,
@@ -308,12 +335,42 @@ async def connect_bridge(
 @router.put("/options", response_model=BridgeStatusRead)
 async def update_bridge_options(
     pool: DbPoolDep,
-    auth: Annotated[AuthContext, Depends(require_scope("integrations:write"))],
+    auth: BridgePeerAuthDep,
     payload: BridgeSyncOptions,
+    x_bridge_origin: Annotated[str | None, Header(alias="X-BormoBridge-Origin")] = None,
 ) -> BridgeStatusRead:
+    if not has_scope(auth, "integrations:write"):
+        raise PermissionDeniedError("Missing required scope: integrations:write")
+    peer_notify: tuple[str, str, str, str] | None = None
     async with tenant_tx(pool, auth.tenant_id) as conn:
-        await update_bridge_sync_options(conn, auth.tenant_id, payload)
-        return await _build_status_read(conn, auth.tenant_id)
+        rec = await update_bridge_sync_options(conn, auth.tenant_id, payload)
+        status_read = await _build_status_read(conn, auth.tenant_id)
+        if rec is not None and rec.status == "ACTIVE" and x_bridge_origin != "bormostats":
+            creds = extract_bridge_credentials(rec)
+            peer_notify = (
+                rec.peer_base_url,
+                rec.peer_organization_id,
+                str(creds.get("hmac_secret") or ""),
+                str(creds.get("peer_api_key") or ""),
+            )
+    if peer_notify is not None:
+        peer_url, org_id, hmac_secret, peer_api_key = peer_notify
+        try:
+            validated_url = await validate_bridge_peer_url(peer_url)
+            body = orjson.dumps(payload.model_dump())
+            headers = build_bridge_peer_headers(
+                hmac_secret, peer_api_key, body, organization_id=org_id
+            )
+            headers["X-BormoBridge-Origin"] = "bormosklad"
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                await client.put(
+                    f"{validated_url}/api/v1/bridge/options",
+                    content=body,
+                    headers=headers,
+                )
+        except Exception as exc:
+            logger.warning("Bridge peer options sync failed: %s", exc)
+    return status_read
 
 
 @router.post("/sync-now", response_model=BridgeSyncSummary)
@@ -321,32 +378,106 @@ async def sync_bridge_now(
     pool: DbPoolDep,
     auth: Annotated[AuthContext, Depends(require_scope("integrations:write"))],
 ) -> BridgeSyncSummary:
+    peer_cards = await fetch_peer_catalog_cards_with_pool(pool, auth.tenant_id)
     async with tenant_tx(pool, auth.tenant_id) as conn:
-        linked = await auto_link_catalog_skus_in_tx(conn, auth.tenant_id)
-        cogs_cnt, cogs_pushed = await push_bridge_cogs_to_peer(conn, auth.tenant_id)
-        opex_cnt, opex_pushed = await push_bridge_opex_to_peer(conn, auth.tenant_id)
-        rec = await get_bridge_connection(conn, auth.tenant_id)
-        return BridgeSyncSummary(
-            status="ok" if rec and rec.status == "ACTIVE" else "disconnected",
-            linked_skus=linked,
-            cogs_items=cogs_cnt,
-            opex_items=opex_cnt,
-            pushed_to_peer=cogs_pushed or opex_pushed,
-            error=rec.last_error if rec else None,
+        linked = await auto_link_catalog_skus_in_tx(
+            conn, auth.tenant_id, peer_cards=peer_cards or None
         )
+    cogs_cnt, cogs_pushed = await push_bridge_cogs_with_pool(pool, auth.tenant_id)
+    opex_cnt, opex_pushed = await push_bridge_opex_with_pool(pool, auth.tenant_id)
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        rec = await get_bridge_connection(conn, auth.tenant_id)
+    return BridgeSyncSummary(
+        status="ok" if rec and rec.status == "ACTIVE" else "disconnected",
+        linked_skus=linked,
+        cogs_items=cogs_cnt,
+        opex_items=opex_cnt,
+        pushed_to_peer=cogs_pushed or opex_pushed,
+        error=rec.last_error if rec else None,
+    )
+
+
+@router.post("/ping")
+async def ping_bridge_peer(
+    pool: DbPoolDep,
+    auth: Annotated[AuthContext, Depends(require_scope("integrations:read"))],
+) -> dict[str, Any]:
+    """Check live connectivity to BormoStats peer and measure roundtrip latency."""
+    settings = get_settings()
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        rec = await get_bridge_connection(conn, auth.tenant_id)
+        peer_url = rec.peer_base_url if rec else settings.bormostats_peer_url.strip()
+        creds = extract_bridge_credentials(rec) if rec else {}
+        org_id = rec.peer_organization_id if rec else ""
+    if not peer_url:
+        return {"ok": False, "error": "BormoStats peer URL is not configured"}
+    t0 = time.perf_counter()
+    try:
+        validated = await validate_bridge_peer_url(peer_url)
+        headers = build_bridge_peer_headers(
+            str(creds.get("hmac_secret") or ""),
+            str(creds.get("peer_api_key") or ""),
+            b"",
+            organization_id=org_id or None,
+        )
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(f"{validated}/api/v1/bridge/discover", headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        return {"ok": True, "latency_ms": round((time.perf_counter() - t0) * 1000, 1), "peer": data}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "error": str(exc)[:300],
+        }
 
 
 @router.post("/disconnect", response_model=BridgeStatusRead)
 async def disconnect_bridge(
     pool: DbPoolDep,
     auth: BridgePeerAuthDep,
+    x_bridge_origin: Annotated[str | None, Header(alias="X-BormoBridge-Origin")] = None,
 ) -> BridgeStatusRead:
-    """1-Click Unlink: revoke service token and pause/disconnect without deleting data."""
+    """1-Click Unlink: revoke service token, notify peer, and preserve all data."""
     if not has_scope(auth, "integrations:write"):
         raise PermissionDeniedError("Missing required scope: integrations:write")
+    peer_notify: tuple[str, str, str, str] | None = None
     async with tenant_tx(pool, auth.tenant_id) as conn:
+        existing = await get_bridge_connection(conn, auth.tenant_id)
+        if (
+            existing is not None
+            and existing.status == "ACTIVE"
+            and x_bridge_origin != "bormostats"
+        ):
+            creds = extract_bridge_credentials(existing)
+            peer_notify = (
+                existing.peer_base_url,
+                existing.peer_organization_id,
+                str(creds.get("hmac_secret") or ""),
+                str(creds.get("peer_api_key") or ""),
+            )
         await disconnect_bridge_connection(conn, auth.tenant_id)
-        return await _build_status_read(conn, auth.tenant_id)
+        status_read = await _build_status_read(conn, auth.tenant_id)
+
+    if peer_notify is not None:
+        peer_url, org_id, hmac_secret, peer_api_key = peer_notify
+        try:
+            validated_url = await validate_bridge_peer_url(peer_url)
+            body = orjson.dumps({"tenant_id": str(auth.tenant_id)})
+            headers = build_bridge_peer_headers(
+                hmac_secret, peer_api_key, body, organization_id=org_id
+            )
+            headers["X-BormoBridge-Origin"] = "bormosklad"
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                await client.post(
+                    f"{validated_url}/api/v1/bridge/disconnect",
+                    content=body,
+                    headers=headers,
+                )
+        except Exception as exc:
+            logger.warning("Bridge peer disconnect notify failed: %s", exc)
+    return status_read
 
 
 @router.get("/cogs", response_model=list[BridgeSkuCogsItem])
@@ -379,6 +510,8 @@ async def get_bridge_opex(
     auth: BridgePeerAuthDep,
     date_from: Annotated[date | None, Query()] = None,
     date_to: Annotated[date | None, Query()] = None,
+    updated_since: Annotated[datetime | None, Query()] = None,
+    include_deleted: Annotated[bool, Query()] = False,
 ) -> list[BridgeOpexExpenseItem]:
     if not has_scope(auth, "integrations:read"):
         raise PermissionDeniedError("Missing required scope: integrations:read")
@@ -388,6 +521,8 @@ async def get_bridge_opex(
             auth.tenant_id,
             date_from=date_from,
             date_to=date_to,
+            updated_since=updated_since,
+            include_deleted=include_deleted,
         )
 
 
@@ -427,6 +562,59 @@ async def post_bridge_erp_draft(
         return await create_erp_draft_from_bridge_in_tx(conn, auth.tenant_id, payload)
 
 
+async def _delegate_fbs_items(
+    pool: DbPoolDep,
+    tenant_id: UUID,
+    items: list[BridgeFbsStockDelegateRequest],
+) -> dict[str, Any]:
+    provider_map = {"wb": "wildberries", "ozon": "ozon", "ym": "yandex_market"}
+    channel_ids: set[UUID] = set()
+    async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        for payload in items:
+            provider = provider_map[payload.marketplace]
+            await cur.execute(
+                """
+                UPDATE stock_sync_state AS s
+                SET target_qty = %s,
+                    version = s.version + 1,
+                    updated_at = NOW()
+                FROM marketplace_channels AS mc, warehouses AS w
+                WHERE s.tenant_id = %s
+                  AND s.external_sku = %s
+                  AND mc.tenant_id = s.tenant_id
+                  AND mc.id = s.channel_id
+                  AND mc.provider = %s
+                  AND mc.enabled = TRUE
+                  AND w.tenant_id = s.tenant_id
+                  AND w.id = s.warehouse_id
+                  AND w.is_fbo_mirror IS FALSE
+                  AND (%s::uuid IS NULL OR s.warehouse_id = %s)
+                RETURNING s.channel_id
+                """,
+                (
+                    payload.target_qty,
+                    tenant_id,
+                    payload.offer_id,
+                    provider,
+                    payload.warehouse_id,
+                    payload.warehouse_id,
+                ),
+            )
+            for r in await cur.fetchall():
+                channel_ids.add(UUID(str(r["channel_id"])))
+        sorted_channels = sorted(channel_ids, key=str)
+        for ch_id in sorted_channels:
+            await enqueue_task(
+                conn,
+                queue_name="marketplaces",
+                task_name="integrations.sync_marketplace_channel",
+                args={"tenant_id": str(tenant_id), "channel_id": str(ch_id)},
+                queueing_lock=f"q:mp_sync:{tenant_id}:{ch_id}",
+            )
+    status_str = "queued" if channel_ids else "no_matching_channel"
+    return {"status": status_str, "channels": len(channel_ids), "items": len(items)}
+
+
 @router.post("/fbs-stock-delegate", status_code=status.HTTP_200_OK)
 async def post_bridge_fbs_stock_delegate(
     pool: DbPoolDep,
@@ -436,38 +624,17 @@ async def post_bridge_fbs_stock_delegate(
     """Delegate FBS stock update from BormoStats through versioned `stock_sync_state`."""
     if not has_scope(auth, "integrations:write"):
         raise PermissionDeniedError("Missing required scope: integrations:write")
-    provider_map = {"wb": "wildberries", "ozon": "ozon", "ym": "yandex_market"}
-    provider = provider_map[payload.marketplace]
-    async with tenant_tx(pool, auth.tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(
-            """
-            UPDATE stock_sync_state AS s
-            SET target_qty = %s,
-                version = s.version + 1,
-                updated_at = NOW()
-            FROM marketplace_channels AS mc, warehouses AS w
-            WHERE s.tenant_id = %s
-              AND s.external_sku = %s
-              AND mc.tenant_id = s.tenant_id
-              AND mc.id = s.channel_id
-              AND mc.provider = %s
-              AND mc.enabled = TRUE
-              AND w.tenant_id = s.tenant_id
-              AND w.id = s.warehouse_id
-              AND w.is_fbo_mirror IS FALSE
-            RETURNING s.channel_id
-            """,
-            (payload.target_qty, auth.tenant_id, payload.offer_id, provider),
-        )
-        rows = await cur.fetchall()
-        channel_ids = sorted({UUID(str(r["channel_id"])) for r in rows}, key=str)
-        for ch_id in channel_ids:
-            await enqueue_task(
-                conn,
-                queue_name="marketplaces",
-                task_name="integrations.sync_marketplace_channel",
-                args={"tenant_id": str(auth.tenant_id), "channel_id": str(ch_id)},
-                queueing_lock=f"q:mp_sync:{auth.tenant_id}:{ch_id}",
-            )
-    status_str = "queued" if channel_ids else "no_matching_channel"
-    return {"status": status_str, "channels": len(channel_ids)}
+    res = await _delegate_fbs_items(pool, auth.tenant_id, [payload])
+    return {"status": res["status"], "channels": res["channels"]}
+
+
+@router.post("/fbs-stock-delegate-batch", status_code=status.HTTP_200_OK)
+async def post_bridge_fbs_stock_delegate_batch(
+    pool: DbPoolDep,
+    auth: BridgePeerAuthDep,
+    items: list[BridgeFbsStockDelegateRequest],
+) -> dict[str, Any]:
+    """Batch-delegate FBS stock updates from BormoStats in a single HTTP roundtrip."""
+    if not has_scope(auth, "integrations:write"):
+        raise PermissionDeniedError("Missing required scope: integrations:write")
+    return await _delegate_fbs_items(pool, auth.tenant_id, items)

@@ -185,12 +185,14 @@ async def create_payment(
                 (payload.article_id, tenant_id),
             )
             if await cur_bridge.fetchone() is not None:
+                pid_str = str(row["id"])
                 await enqueue_task(
                     conn,
                     queue_name="integrations",
                     task_name="integrations.bridge_push_opex",
-                    args={"tenant_id": str(tenant_id), "payment_ids": [str(row["id"])]},
-                    queueing_lock=f"bridge_opex:{tenant_id}",
+                    args={"tenant_id": str(tenant_id), "payment_ids": [pid_str]},
+                    lock=f"bridge_opex:{tenant_id}",
+                    queueing_lock=f"bridge_opex:{tenant_id}:{pid_str}",
                 )
 
         return PaymentRead.model_validate(row)

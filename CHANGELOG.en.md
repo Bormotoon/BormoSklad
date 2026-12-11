@@ -5,6 +5,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 [Русская версия](CHANGELOG.md)
 
+## [1.1.0] — 2026-12-11
+
+**BormoBridge ↔ BormoStats security, performance, and reliability upgrade (HTTP moved outside PostgreSQL transactions, batched SQL, batch FBS delegation, PIM catalog sync, and diagnostics).**
+
+### Added
+
+- **Batch FBS delegation & diagnostics:**
+  - `POST /api/v2/integrations/bridge/fbs-stock-delegate-batch`, `warehouse_id` filtering, and dedicated `delegate_fbs_stocks` toggle.
+  - `POST /api/v2/integrations/bridge/ping` and frontend `pingBridge()` for live peer health and latency checks.
+- **PIM catalog enrichment:** `fetch_peer_catalog_cards_with_pool` fetches marketplace cards/barcodes from BormoStats during initial reconcile and `/sync-now`.
+- **OPEX tombstones & incremental pull:** `include_deleted` and `updated_since` query parameters on `GET /api/v2/integrations/bridge/opex` plus `is_deleted` on `BridgeOpexExpenseItem`.
+- **Configuration & handshake:** added `BORMO_BRIDGE_SELF_URL` and `tenant_id` in `BridgeConnectResponse`.
+
+### Changed & Fixed
+
+- **Security:** enforced shared-secret HMAC verification for peer pairing codes (`verify_and_consume_peer_pairing_code`), added `vendor_jti_nonces` HMAC replay protection on mutating endpoints, and tightened SSRF protection (IPv4-mapped IPv6 + DNS resolution).
+- **Data integrity:**
+  - Fixed Procrastinate outbox `queueing_lock` collisions that could drop incremental COGS/OPEX updates (`lock` per tenant + batch-hashed `queueing_lock`).
+  - `sync_fbo_mirror_stocks_in_tx` now zeroes depleted SKUs on FBO mirror warehouses.
+  - Fixed `import_bridge_realization_in_tx` unit pricing (`gross_sales_minor / qty_sold`) and preserved net-return lines in `attributes_json["return_lines"]`.
+- **Performance & state sync:**
+  - Moved outbound HTTP pushes outside PostgreSQL transactions (`push_bridge_cogs_with_pool`, `push_bridge_opex_with_pool`) with 1,000-item chunking and retry/backoff.
+  - Replaced N+1 SQL loops in COGS calculation (`_batch_compute_non_bundle_costs`), `upsert_bridge_sku_links`, and `sync_fbo_mirror_stocks_in_tx` with batched `ANY` / `UNNEST` queries.
+  - Added bidirectional `PUT /options` and `POST /disconnect` sync with `X-BormoBridge-Origin` loop protection.
+
 ## [1.0.0] — 2026-12-11
 
 First public release of **BormoSklad** — an open-source, self-hosted inventory, trade, retail, and light MRP platform powered by **Python 3.13/3.14 + Rust (PyO3/Maturin) + PostgreSQL 18+**.

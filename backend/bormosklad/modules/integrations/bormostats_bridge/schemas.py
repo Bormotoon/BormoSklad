@@ -21,6 +21,7 @@ BridgeMarketplace = Literal["wb", "ozon", "ym"]
 class BridgeSyncOptions(BaseModel):
     sync_cogs: bool = True
     sync_fbo_stocks: bool = True
+    delegate_fbs_stocks: bool = True
     sync_realization: bool = True
     sync_opex_expenses: bool = True
     sync_supply_planning: bool = True
@@ -29,7 +30,7 @@ class BridgeSyncOptions(BaseModel):
 
 class BridgeDiscoverResponse(BaseModel):
     product: Literal["bormosklad"] = "bormosklad"
-    version: str = "1.0.0"
+    version: str = "1.1.0"
     bridge_protocol: Literal["v1"] = "v1"
     auto_link_ready: bool = False
 
@@ -62,6 +63,7 @@ class BridgeStatusRead(BaseModel):
 
 
 class BridgeConnectResponse(BridgeStatusRead):
+    tenant_id: UUID | None = None
     bridge_token: str | None = None
     hmac_secret: str | None = None
     local_token_jti: str | None = None
@@ -153,6 +155,7 @@ class BridgeOpexExpenseItem(BaseModel):
     expense_date: str
     month: str
     description: str
+    is_deleted: bool = False
 
 
 class BridgeFbsStockDelegateRequest(BaseModel):

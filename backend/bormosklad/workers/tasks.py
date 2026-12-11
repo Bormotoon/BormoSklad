@@ -44,9 +44,10 @@ from bormosklad.modules.inventory.repository import lock_stock_balances
 from bormosklad.modules.reporting.olap import ClickHouseTier3Exporter, build_olap_profit_mart
 from bormosklad.services.bridge_sync import (
     auto_link_catalog_skus_in_tx,
+    fetch_peer_catalog_cards_with_pool,
     maybe_enqueue_bridge_sku_sync,
-    push_bridge_cogs_to_peer,
-    push_bridge_opex_to_peer,
+    push_bridge_cogs_with_pool,
+    push_bridge_opex_with_pool,
 )
 from bormosklad.services.posting import create_document_in_tx
 from bormosklad.workers.app import worker_app
@@ -695,14 +696,17 @@ async def bridge_push_cogs(
     pool: AsyncConnectionPool[AsyncConnection] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Push updated FIFO/AVCO & replacement COGS to BormoStats."""
+    """Push updated FIFO/AVCO & replacement COGS to BormoStats (HTTP outside PG tx)."""
     t_id = UUID(tenant_id)
     a_ids = [UUID(aid) for aid in assortment_ids] if assortment_ids else None
     active_pool = pool if pool is not None else await get_worker_pool()
-    async with tenant_tx(active_pool, t_id) as conn:
-        count, pushed = await push_bridge_cogs_to_peer(
-            conn, t_id, assortment_ids=a_ids, transport=transport
-        )
+    count, pushed = await push_bridge_cogs_with_pool(
+        active_pool,
+        t_id,
+        assortment_ids=a_ids,
+        transport=transport,
+        raise_on_error=True,
+    )
     return {"items": count, "pushed": pushed}
 
 
@@ -714,14 +718,17 @@ async def bridge_push_opex(
     pool: AsyncConnectionPool[AsyncConnection] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Push OPEX payments to BormoStats P&L."""
+    """Push OPEX payments to BormoStats P&L (HTTP outside PG tx)."""
     t_id = UUID(tenant_id)
     p_ids = [UUID(pid) for pid in payment_ids] if payment_ids else None
     active_pool = pool if pool is not None else await get_worker_pool()
-    async with tenant_tx(active_pool, t_id) as conn:
-        count, pushed = await push_bridge_opex_to_peer(
-            conn, t_id, payment_ids=p_ids, transport=transport
-        )
+    count, pushed = await push_bridge_opex_with_pool(
+        active_pool,
+        t_id,
+        payment_ids=p_ids,
+        transport=transport,
+        raise_on_error=True,
+    )
     return {"items": count, "pushed": pushed}
 
 
@@ -735,10 +742,19 @@ async def bridge_initial_reconcile(
     """Run initial catalog auto-linking, COGS push, and OPEX push after 1-Click Link."""
     t_id = UUID(tenant_id)
     active_pool = pool if pool is not None else await get_worker_pool()
+    peer_cards = await fetch_peer_catalog_cards_with_pool(
+        active_pool, t_id, transport=transport
+    )
     async with tenant_tx(active_pool, t_id) as conn:
-        linked = await auto_link_catalog_skus_in_tx(conn, t_id)
-        cogs_cnt, cogs_pushed = await push_bridge_cogs_to_peer(conn, t_id, transport=transport)
-        opex_cnt, opex_pushed = await push_bridge_opex_to_peer(conn, t_id, transport=transport)
+        linked = await auto_link_catalog_skus_in_tx(
+            conn, t_id, peer_cards=peer_cards or None
+        )
+    cogs_cnt, cogs_pushed = await push_bridge_cogs_with_pool(
+        active_pool, t_id, transport=transport
+    )
+    opex_cnt, opex_pushed = await push_bridge_opex_with_pool(
+        active_pool, t_id, transport=transport
+    )
     return {
         "linked_skus": linked,
         "cogs_items": cogs_cnt,

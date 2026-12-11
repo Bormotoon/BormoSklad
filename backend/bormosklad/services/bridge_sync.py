@@ -6,6 +6,8 @@ without violating `import-linter` bounded-context isolation rules.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import time
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -47,10 +49,13 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from psycopg import AsyncConnection
+    from psycopg_pool import AsyncConnectionPool
 
 _MINOR_SCALE = Decimal("10000")
 _RUB_QUANT = Decimal("0.0001")
 _OPEX_QUANT = Decimal("0.01")
+_BRIDGE_PUSH_CHUNK_SIZE = 1000
+_BRIDGE_HTTP_MAX_RETRIES = 3
 
 _PROVIDER_TO_BRIDGE_MP: dict[str, str] = {
     "wildberries": "wb",
@@ -381,6 +386,174 @@ async def _compute_single_assortment_costs(
         return acc_minor, rep_minor, avail_qty, intransit_qty
 
 
+async def _batch_compute_non_bundle_costs(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    assortment_ids: Sequence[UUID],
+    *,
+    allowed_warehouse_ids: frozenset[UUID] | None = None,
+) -> tuple[dict[UUID, tuple[MinorMoney, MinorMoney, Decimal, Decimal]], set[UUID]]:
+    """Batch-compute costs for non-bundle assortment IDs in 5 SQL queries (no N+1).
+
+    Returns `(resolved_costs_by_id, bundle_ids)`.
+    """
+    unique_ids = list(dict.fromkeys(assortment_ids))
+    if not unique_ids:
+        return {}, set()
+
+    allowed_arr = list(allowed_warehouse_ids) if allowed_warehouse_ids is not None else None
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            """
+            SELECT id, kind, buy_price_minor
+            FROM assortment
+            WHERE tenant_id = %s AND id = ANY(%s)
+            """,
+            (tenant_id, unique_ids),
+        )
+        assort_rows = {UUID(str(r["id"])): r for r in await cur.fetchall()}
+
+        bundle_ids = {aid for aid, r in assort_rows.items() if str(r["kind"]) == "bundle"}
+        non_bundle_ids = [aid for aid in unique_ids if aid in assort_rows and aid not in bundle_ids]
+        if not non_bundle_ids:
+            return {}, bundle_ids
+
+        params = (tenant_id, non_bundle_ids, allowed_arr, allowed_arr)
+        await cur.execute(
+            """
+            SELECT
+                sb.assortment_id,
+                COALESCE(SUM(sb.stock_qty), 0) AS stock_qty,
+                COALESCE(SUM(sb.available_qty), 0) AS available_qty,
+                COALESCE(SUM(sb.intransit_qty), 0) AS intransit_qty,
+                COALESCE(SUM(sb.total_cost_minor), 0) AS total_cost_minor
+            FROM stock_balances AS sb
+            JOIN warehouses AS w
+              ON w.tenant_id = sb.tenant_id AND w.id = sb.warehouse_id
+            WHERE sb.tenant_id = %s
+              AND sb.assortment_id = ANY(%s)
+              AND w.is_fbo_mirror IS FALSE
+              AND w.archived IS FALSE
+              AND (%s::uuid[] IS NULL OR w.id = ANY(%s))
+            GROUP BY sb.assortment_id
+            """,
+            params,
+        )
+        bal_by_id = {UUID(str(r["assortment_id"])): r for r in await cur.fetchall()}
+
+        zero_stock_ids = [
+            aid
+            for aid in non_bundle_ids
+            if Decimal(str(bal_by_id[aid]["stock_qty"])) <= Decimal("0")
+            if aid in bal_by_id
+        ] + [aid for aid in non_bundle_ids if aid not in bal_by_id]
+
+        last_out_by_id: dict[UUID, dict[str, Any]] = {}
+        if zero_stock_ids:
+            await cur.execute(
+                """
+                SELECT DISTINCT ON (sl.assortment_id)
+                    sl.assortment_id, sl.computed_cost_minor, sl.qty_delta
+                FROM stock_ledger AS sl
+                JOIN warehouses AS w
+                  ON w.tenant_id = sl.tenant_id AND w.id = sl.warehouse_id
+                WHERE sl.tenant_id = %s
+                  AND sl.assortment_id = ANY(%s)
+                  AND sl.direction = -1
+                  AND sl.is_active IS TRUE
+                  AND sl.qty_delta <> 0
+                  AND w.is_fbo_mirror IS FALSE
+                  AND w.archived IS FALSE
+                  AND (%s::uuid[] IS NULL OR w.id = ANY(%s))
+                ORDER BY sl.assortment_id, sl.moment DESC, sl.seq_id DESC
+                """,
+                (tenant_id, zero_stock_ids, allowed_arr, allowed_arr),
+            )
+            last_out_by_id = {UUID(str(r["assortment_id"])): r for r in await cur.fetchall()}
+
+        await cur.execute(
+            """
+            SELECT DISTINCT ON (f.assortment_id)
+                f.assortment_id, f.unit_cost_minor
+            FROM fifo_cost_layers AS f
+            JOIN warehouses AS w
+              ON w.tenant_id = f.tenant_id AND w.id = f.warehouse_id
+            WHERE f.tenant_id = %s
+              AND f.assortment_id = ANY(%s)
+              AND f.remaining_qty > 0
+              AND w.is_fbo_mirror IS FALSE
+              AND w.archived IS FALSE
+              AND (%s::uuid[] IS NULL OR w.id = ANY(%s))
+            ORDER BY f.assortment_id, f.receipt_moment DESC, f.source_ledger_seq DESC
+            """,
+            params,
+        )
+        fifo_by_id = {
+            UUID(str(r["assortment_id"])): int(r["unit_cost_minor"]) for r in await cur.fetchall()
+        }
+
+        no_fifo_ids = [aid for aid in non_bundle_ids if fifo_by_id.get(aid, 0) == 0]
+        inward_by_id: dict[UUID, int] = {}
+        if no_fifo_ids:
+            await cur.execute(
+                """
+                SELECT DISTINCT ON (sl.assortment_id)
+                    sl.assortment_id, sl.inward_unit_cost_minor
+                FROM stock_ledger AS sl
+                JOIN warehouses AS w
+                  ON w.tenant_id = sl.tenant_id AND w.id = sl.warehouse_id
+                WHERE sl.tenant_id = %s
+                  AND sl.assortment_id = ANY(%s)
+                  AND sl.direction = 1
+                  AND sl.is_active IS TRUE
+                  AND sl.inward_unit_cost_minor IS NOT NULL
+                  AND w.is_fbo_mirror IS FALSE
+                  AND w.archived IS FALSE
+                  AND (%s::uuid[] IS NULL OR w.id = ANY(%s))
+                ORDER BY sl.assortment_id, sl.moment DESC, sl.seq_id DESC
+                """,
+                (tenant_id, no_fifo_ids, allowed_arr, allowed_arr),
+            )
+            inward_by_id = {
+                UUID(str(r["assortment_id"])): int(r["inward_unit_cost_minor"])
+                for r in await cur.fetchall()
+                if r["inward_unit_cost_minor"] is not None
+            }
+
+    resolved: dict[UUID, tuple[MinorMoney, MinorMoney, Decimal, Decimal]] = {}
+    for aid in non_bundle_ids:
+        bal = bal_by_id.get(aid)
+        stock_qty = Decimal(str(bal["stock_qty"])) if bal else Decimal("0")
+        avail_qty = Decimal(str(bal["available_qty"])) if bal else Decimal("0")
+        intransit_qty = Decimal(str(bal["intransit_qty"])) if bal else Decimal("0")
+        total_cost_minor = int(bal["total_cost_minor"]) if bal else 0
+        buy_price_minor = int(assort_rows[aid]["buy_price_minor"] or 0)
+
+        if stock_qty > Decimal("0"):
+            acc_minor = MinorMoney(
+                int(
+                    (Decimal(total_cost_minor) / stock_qty).quantize(
+                        Decimal("1"), rounding=ROUND_HALF_UP
+                    )
+                )
+            )
+        else:
+            last_out = last_out_by_id.get(aid)
+            if last_out is not None and Decimal(str(last_out["qty_delta"])) != Decimal("0"):
+                unit_dec = abs(Decimal(int(last_out["computed_cost_minor"]))) / abs(
+                    Decimal(str(last_out["qty_delta"]))
+                )
+                acc_minor = MinorMoney(int(unit_dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
+            else:
+                acc_minor = MinorMoney(buy_price_minor)
+
+        latest_inward_minor = fifo_by_id.get(aid, 0) or inward_by_id.get(aid, 0)
+        rep_minor = MinorMoney(max(acc_minor, latest_inward_minor, buy_price_minor))
+        resolved[aid] = (acc_minor, rep_minor, avail_qty, intransit_qty)
+
+    return resolved, bundle_ids
+
+
 async def compute_bridge_sku_cogs_in_tx(
     conn: AsyncConnection,
     tenant_id: UUID,
@@ -396,7 +569,13 @@ async def compute_bridge_sku_cogs_in_tx(
         links = [lnk for lnk in links if lnk.assortment_id in filter_set]
 
     day_val = effective_day or datetime.now(UTC).date()
-    cost_cache: dict[UUID, tuple[MinorMoney, MinorMoney, Decimal, Decimal]] = {}
+    all_aids = list(dict.fromkeys(lnk.assortment_id for lnk in links))
+    cost_cache, _bundle_ids = await _batch_compute_non_bundle_costs(
+        conn,
+        tenant_id,
+        all_aids,
+        allowed_warehouse_ids=allowed_warehouse_ids,
+    )
     items: list[BridgeSkuCogsItem] = []
 
     for lnk in links:
@@ -498,43 +677,106 @@ async def sync_fbo_mirror_stocks_in_tx(
     wh_by_mp: dict[str, UUID] = {}
     updates: dict[tuple[UUID, UUID], Qty] = {}
 
+    unique_offers = sorted({item.offer_id for item in items if item.offer_id})
+    link_map: dict[tuple[str, str], UUID] = {}
+    fallback_map: dict[str, UUID] = {}
+    if unique_offers:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT marketplace, offer_id, assortment_id
+                FROM bridge_sku_links
+                WHERE tenant_id = %s AND offer_id = ANY(%s)
+                """,
+                (tenant_id, unique_offers),
+            )
+            for row in await cur.fetchall():
+                link_map[(str(row["marketplace"]), str(row["offer_id"]))] = UUID(
+                    str(row["assortment_id"])
+                )
+            await cur.execute(
+                """
+                SELECT id, article, code
+                FROM assortment
+                WHERE tenant_id = %s
+                  AND archived = FALSE
+                  AND (article = ANY(%s) OR code = ANY(%s))
+                """,
+                (tenant_id, unique_offers, unique_offers),
+            )
+            for row in await cur.fetchall():
+                aid_val = UUID(str(row["id"]))
+                art = str(row["article"] or "").strip()
+                code = str(row["code"] or "").strip()
+                if art:
+                    fallback_map.setdefault(art, aid_val)
+                if code:
+                    fallback_map.setdefault(code, aid_val)
+
     for item in items:
         if item.marketplace not in wh_by_mp:
             wh_by_mp[item.marketplace] = await _get_or_create_fbo_mirror_warehouse(
                 conn, tenant_id, item.marketplace
             )
         wh_id = wh_by_mp[item.marketplace]
-        aid = await _resolve_offer_assortment_id(conn, tenant_id, item.marketplace, item.offer_id)
+        aid = (
+            link_map.get((item.marketplace, item.offer_id))
+            or link_map.get(("*", item.offer_id))
+            or fallback_map.get(item.offer_id)
+        )
         if aid is None:
             continue
         key = (wh_id, aid)
         updates[key] = Qty(updates.get(key, Decimal("0")) + item.stock_qty)
 
+    incoming_count = len(updates)
+    zeroed_count = 0
+    if wh_by_mp:
+        wh_ids = list(wh_by_mp.values())
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT warehouse_id, assortment_id
+                FROM stock_balances
+                WHERE tenant_id = %s
+                  AND warehouse_id = ANY(%s)
+                  AND stock_qty <> 0
+                """,
+                (tenant_id, wh_ids),
+            )
+            for row in await cur.fetchall():
+                stale_key = (UUID(str(row["warehouse_id"])), UUID(str(row["assortment_id"])))
+                if stale_key not in updates:
+                    updates[stale_key] = Qty(Decimal("0"))
+                    zeroed_count += 1
+
     if not updates:
-        return {"status": "ok", "updated": 0}
+        return {"status": "ok", "updated": 0, "zeroed": 0}
 
     sorted_keys = sorted(updates.keys(), key=lambda pair: (str(pair[0]), str(pair[1])))
     await lock_stock_balances(conn, tenant_id, sorted_keys)
 
     now = datetime.now(UTC)
-    for wh_id, aid in sorted_keys:
-        qty_val = updates[(wh_id, aid)]
-        await conn.execute(
-            """
-            INSERT INTO stock_balances (
-                tenant_id, warehouse_id, assortment_id,
-                stock_qty, reserve_qty, intransit_qty, total_cost_minor, last_moment
-            )
-            VALUES (%s, %s, %s, %s, 0, 0, 0, %s)
-            ON CONFLICT (tenant_id, warehouse_id, assortment_id)
-            DO UPDATE SET
-                stock_qty = EXCLUDED.stock_qty,
-                last_moment = EXCLUDED.last_moment
-            """,
-            (tenant_id, wh_id, aid, qty_val, now),
+    wh_ids_arr = [wh_id for wh_id, _ in sorted_keys]
+    aids_arr = [aid for _, aid in sorted_keys]
+    qtys_arr = [updates[(wh_id, aid)] for wh_id, aid in sorted_keys]
+    await conn.execute(
+        """
+        INSERT INTO stock_balances (
+            tenant_id, warehouse_id, assortment_id,
+            stock_qty, reserve_qty, intransit_qty, total_cost_minor, last_moment
         )
+        SELECT %s, u.wh_id, u.aid, u.qty, 0, 0, 0, %s
+        FROM unnest(%s::uuid[], %s::uuid[], %s::numeric[]) AS u(wh_id, aid, qty)
+        ON CONFLICT (tenant_id, warehouse_id, assortment_id)
+        DO UPDATE SET
+            stock_qty = EXCLUDED.stock_qty,
+            last_moment = EXCLUDED.last_moment
+        """,
+        (tenant_id, now, wh_ids_arr, aids_arr, qtys_arr),
+    )
 
-    return {"status": "ok", "updated": len(sorted_keys)}
+    return {"status": "ok", "updated": incoming_count, "zeroed": zeroed_count}
 
 
 async def import_bridge_realization_in_tx(
@@ -642,26 +884,40 @@ async def import_bridge_realization_in_tx(
                 )
 
     doc_lines: list[DocumentLineCreate] = []
+    return_lines: list[dict[str, Any]] = []
     total_commission_minor = 0
     total_logistics_minor = 0
     for ln in payload.lines:
-        net_qty = ln.qty_sold - ln.qty_returned
-        if net_qty <= 0:
-            continue
         aid = await _resolve_offer_assortment_id(
             conn, tenant_id, payload.marketplace, ln.external_sku
         )
         if aid is None:
             continue
+        total_commission_minor += int(ln.commission_minor)
+        total_logistics_minor += int(ln.logistics_minor)
+        net_qty = ln.qty_sold - ln.qty_returned
+        if net_qty <= 0:
+            if ln.qty_returned > 0:
+                return_lines.append(
+                    {
+                        "assortment_id": str(aid),
+                        "external_sku": ln.external_sku,
+                        "qty_sold": str(ln.qty_sold),
+                        "qty_returned": str(ln.qty_returned),
+                        "net_return_qty": str(abs(net_qty)),
+                    }
+                )
+            continue
+        # Unit price is derived from gross sales divided by gross qty_sold (not net_qty),
+        # preventing artificial price inflation when returns are present in the same period.
+        denom = ln.qty_sold if ln.qty_sold > 0 else net_qty
         unit_price_minor = MinorMoney(
             int(
-                (Decimal(int(ln.gross_sales_minor)) / net_qty).quantize(
+                (Decimal(int(ln.gross_sales_minor)) / denom).quantize(
                     Decimal("1"), rounding=ROUND_HALF_UP
                 )
             )
         )
-        total_commission_minor += int(ln.commission_minor)
-        total_logistics_minor += int(ln.logistics_minor)
         doc_lines.append(
             DocumentLineCreate(
                 assortment_id=aid,
@@ -682,6 +938,15 @@ async def import_bridge_realization_in_tx(
         59,
         tzinfo=UTC,
     )
+    doc_attrs: dict[str, Any] = {
+        "marketplace": payload.marketplace,
+        "account_id": payload.account_id,
+        "period_key": payload.period_key,
+        "commission_minor": total_commission_minor,
+        "logistics_minor": total_logistics_minor,
+    }
+    if return_lines:
+        doc_attrs["return_lines"] = return_lines
     doc = await create_document_in_tx(
         conn,
         tenant_id,
@@ -694,13 +959,7 @@ async def import_bridge_realization_in_tx(
             counterparty_id=cp_id,
             warehouse_id=warehouse_id,
             overhead_minor=MinorMoney(total_commission_minor + total_logistics_minor),
-            attributes_json={
-                "marketplace": payload.marketplace,
-                "account_id": payload.account_id,
-                "period_key": payload.period_key,
-                "commission_minor": total_commission_minor,
-                "logistics_minor": total_logistics_minor,
-            },
+            attributes_json=doc_attrs,
             sync_id=sync_id,
             positions=doc_lines,
         ),
@@ -720,9 +979,11 @@ async def build_bridge_opex_payload_in_tx(
     *,
     date_from: date | None = None,
     date_to: date | None = None,
+    updated_since: datetime | None = None,
     payment_ids: Sequence[UUID] | None = None,
+    include_deleted: bool = False,
 ) -> list[BridgeOpexExpenseItem]:
-    """Export posted outgoing OPEX payments where `include_in_mp_pnl = TRUE`."""
+    """Export outgoing OPEX payments (`include_in_mp_pnl = TRUE`), optionally with tombstones."""
     dt_from = (
         datetime(date_from.year, date_from.month, date_from.day, tzinfo=UTC)
         if date_from is not None
@@ -734,6 +995,7 @@ async def build_bridge_opex_payload_in_tx(
         else None
     )
     pids_arr = list(payment_ids) if payment_ids else None
+    emit_tombstones = include_deleted or (pids_arr is not None)
 
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
@@ -744,21 +1006,41 @@ async def build_bridge_opex_payload_in_tx(
                 fl.moment,
                 fl.amount_minor,
                 fl.purpose,
+                fl.applicable,
+                fl.is_active,
+                COALESCE(pa.include_in_mp_pnl, TRUE) AS include_in_mp_pnl,
                 COALESCE(pa.name, 'Прочие операционные расходы') AS article_name
             FROM finance_ledger AS fl
             LEFT JOIN payment_articles AS pa
               ON pa.tenant_id = fl.tenant_id AND pa.id = fl.article_id
             WHERE fl.tenant_id = %s
               AND fl.doc_type IN ('paymentout', 'cashout')
-              AND fl.applicable IS TRUE
-              AND fl.is_active IS TRUE
-              AND COALESCE(pa.include_in_mp_pnl, TRUE) IS TRUE
+              AND (
+                  %s IS TRUE
+                  OR (
+                      fl.applicable IS TRUE
+                      AND fl.is_active IS TRUE
+                      AND COALESCE(pa.include_in_mp_pnl, TRUE) IS TRUE
+                  )
+              )
               AND (%s::timestamptz IS NULL OR fl.moment >= %s)
               AND (%s::timestamptz IS NULL OR fl.moment <= %s)
+              AND (%s::timestamptz IS NULL OR fl.updated_at >= %s)
               AND (%s::uuid[] IS NULL OR fl.id = ANY(%s))
             ORDER BY fl.moment ASC, fl.id ASC
             """,
-            (tenant_id, dt_from, dt_from, dt_to, dt_to, pids_arr, pids_arr),
+            (
+                tenant_id,
+                emit_tombstones,
+                dt_from,
+                dt_from,
+                dt_to,
+                dt_to,
+                updated_since,
+                updated_since,
+                pids_arr,
+                pids_arr,
+            ),
         )
         rows = await cur.fetchall()
 
@@ -767,7 +1049,16 @@ async def build_bridge_opex_payload_in_tx(
         moment_dt = row["moment"]
         assert isinstance(moment_dt, datetime)
         exp_date = moment_dt.astimezone(UTC).date().isoformat()
-        amount_rub = minor_to_rub_decimal(int(row["amount_minor"]), quant=_OPEX_QUANT)
+        is_deleted = not (
+            bool(row["applicable"])
+            and bool(row["is_active"])
+            and bool(row["include_in_mp_pnl"])
+        )
+        amount_rub = (
+            Decimal("0.00")
+            if is_deleted
+            else minor_to_rub_decimal(int(row["amount_minor"]), quant=_OPEX_QUANT)
+        )
         purpose = str(row["purpose"] or "").strip()
         doc_num = str(row["doc_number"])
         out.append(
@@ -778,6 +1069,7 @@ async def build_bridge_opex_payload_in_tx(
                 expense_date=exp_date,
                 month=exp_date[:7],
                 description=purpose or f"Документ {doc_num}",
+                is_deleted=is_deleted,
             )
         )
     return out
@@ -915,15 +1207,19 @@ async def maybe_enqueue_bridge_sku_sync(
         for row in await cur.fetchall():
             affected.add(UUID(str(row[0])))
 
+    sorted_ids = [str(a) for a in sorted(affected, key=str)]
+    batch_hash = hashlib.sha256(",".join(sorted_ids).encode("ascii")).hexdigest()[:16]
+
     await enqueue_task(
         conn,
         queue_name="integrations",
         task_name="integrations.bridge_push_cogs",
         args={
             "tenant_id": str(tenant_id),
-            "assortment_ids": [str(a) for a in sorted(affected, key=str)],
+            "assortment_ids": sorted_ids,
         },
-        queueing_lock=f"bridge_cogs:{tenant_id}",
+        lock=f"bridge_cogs:{tenant_id}",
+        queueing_lock=f"bridge_cogs:{tenant_id}:{batch_hash}",
     )
 
 
@@ -942,15 +1238,19 @@ async def maybe_enqueue_bridge_opex_sync(
     if not opts.sync_opex_expenses:
         return
 
+    sorted_pids = [str(p) for p in sorted(set(payment_ids), key=str)]
+    batch_hash = hashlib.sha256(",".join(sorted_pids).encode("ascii")).hexdigest()[:16]
+
     await enqueue_task(
         conn,
         queue_name="integrations",
         task_name="integrations.bridge_push_opex",
         args={
             "tenant_id": str(tenant_id),
-            "payment_ids": [str(p) for p in payment_ids],
+            "payment_ids": sorted_pids,
         },
-        queueing_lock=f"bridge_opex:{tenant_id}",
+        lock=f"bridge_opex:{tenant_id}",
+        queueing_lock=f"bridge_opex:{tenant_id}:{batch_hash}",
     )
 
 
@@ -972,6 +1272,63 @@ def build_bridge_peer_headers(
         headers["X-API-Key"] = peer_api_key
         headers["Authorization"] = f"Bearer {peer_api_key}"
     return headers
+
+
+async def _post_bridge_chunks_to_peer(
+    peer_url: str,
+    endpoint_path: str,
+    organization_id: str,
+    serialized_items: list[dict[str, Any]],
+    *,
+    hmac_secret: str,
+    peer_api_key: str,
+    chunk_size: int = _BRIDGE_PUSH_CHUNK_SIZE,
+    max_retries: int = _BRIDGE_HTTP_MAX_RETRIES,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
+    """POST items to BormoStats in bounded chunks with retry/backoff on transient failures."""
+    async with httpx.AsyncClient(timeout=15.0, transport=transport) as client:
+        for offset in range(0, len(serialized_items), chunk_size):
+            chunk = serialized_items[offset : offset + chunk_size]
+            body = orjson.dumps(
+                {
+                    "organization_id": organization_id,
+                    "items": chunk,
+                }
+            )
+            last_exc: Exception | None = None
+            for attempt in range(max_retries):
+                headers = build_bridge_peer_headers(
+                    hmac_secret,
+                    peer_api_key,
+                    body,
+                    organization_id=organization_id,
+                )
+                try:
+                    resp = await client.post(
+                        f"{peer_url}{endpoint_path}",
+                        content=body,
+                        headers=headers,
+                    )
+                    if resp.status_code >= 500 and attempt < max_retries - 1:
+                        last_exc = httpx.HTTPStatusError(
+                            f"Peer returned {resp.status_code}",
+                            request=resp.request,
+                            response=resp,
+                        )
+                        await asyncio.sleep(0.5 * (2**attempt))
+                        continue
+                    resp.raise_for_status()
+                    last_exc = None
+                    break
+                except (httpx.TransportError, httpx.TimeoutException) as exc:
+                    last_exc = exc
+                    if attempt < max_retries - 1:
+                        await asyncio.sleep(0.5 * (2**attempt))
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
 
 
 async def push_bridge_cogs_to_peer(
@@ -997,28 +1354,18 @@ async def push_bridge_cogs_to_peer(
     creds = extract_bridge_credentials(conn_rec)
     hmac_secret = str(creds.get("hmac_secret") or "")
     peer_api_key = str(creds.get("peer_api_key") or "")
-
-    body = orjson.dumps(
-        {
-            "organization_id": conn_rec.peer_organization_id,
-            "items": [item.model_dump(mode="json") for item in items],
-        }
-    )
-    headers = build_bridge_peer_headers(
-        hmac_secret,
-        peer_api_key,
-        body,
-        organization_id=conn_rec.peer_organization_id,
-    )
+    serialized = [item.model_dump(mode="json") for item in items]
 
     try:
-        async with httpx.AsyncClient(timeout=10.0, transport=transport) as client:
-            resp = await client.post(
-                f"{peer_url}/api/v1/bridge/cogs",
-                content=body,
-                headers=headers,
-            )
-            resp.raise_for_status()
+        await _post_bridge_chunks_to_peer(
+            peer_url,
+            "/api/v1/bridge/cogs",
+            conn_rec.peer_organization_id,
+            serialized,
+            hmac_secret=hmac_secret,
+            peer_api_key=peer_api_key,
+            transport=transport,
+        )
         await mark_bridge_sync_result(conn, tenant_id, last_error=None)
         return len(items), True
     except Exception as exc:
@@ -1049,30 +1396,165 @@ async def push_bridge_opex_to_peer(
     creds = extract_bridge_credentials(conn_rec)
     hmac_secret = str(creds.get("hmac_secret") or "")
     peer_api_key = str(creds.get("peer_api_key") or "")
-
-    body = orjson.dumps(
-        {
-            "organization_id": conn_rec.peer_organization_id,
-            "items": [item.model_dump(mode="json") for item in items],
-        }
-    )
-    headers = build_bridge_peer_headers(
-        hmac_secret,
-        peer_api_key,
-        body,
-        organization_id=conn_rec.peer_organization_id,
-    )
+    serialized = [item.model_dump(mode="json") for item in items]
 
     try:
-        async with httpx.AsyncClient(timeout=10.0, transport=transport) as client:
-            resp = await client.post(
-                f"{peer_url}/api/v1/bridge/opex",
-                content=body,
-                headers=headers,
-            )
-            resp.raise_for_status()
+        await _post_bridge_chunks_to_peer(
+            peer_url,
+            "/api/v1/bridge/opex",
+            conn_rec.peer_organization_id,
+            serialized,
+            hmac_secret=hmac_secret,
+            peer_api_key=peer_api_key,
+            transport=transport,
+        )
         await mark_bridge_sync_result(conn, tenant_id, last_error=None)
         return len(items), True
     except Exception as exc:
         await mark_bridge_sync_result(conn, tenant_id, last_error=str(exc)[:500])
         return len(items), False
+
+
+async def fetch_peer_catalog_cards_with_pool(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch marketplace catalog cards from BormoStats for PIM enrichment (HTTP outside PG tx)."""
+    from bormosklad.core.db import tenant_tx
+
+    async with tenant_tx(pool, tenant_id) as conn:
+        conn_rec = await get_bridge_connection(conn, tenant_id)
+        if conn_rec is None or conn_rec.status != "ACTIVE":
+            return []
+        opts = BridgeSyncOptions.model_validate(conn_rec.sync_options_json)
+        if not opts.sync_pim_catalog:
+            return []
+        peer_url = await validate_bridge_peer_url(conn_rec.peer_base_url)
+        creds = extract_bridge_credentials(conn_rec)
+        org_id = conn_rec.peer_organization_id
+
+    hmac_secret = str(creds.get("hmac_secret") or "")
+    peer_api_key = str(creds.get("peer_api_key") or "")
+    headers = build_bridge_peer_headers(
+        hmac_secret, peer_api_key, b"", organization_id=org_id
+    )
+    try:
+        async with httpx.AsyncClient(timeout=15.0, transport=transport) as client:
+            resp = await client.get(
+                f"{peer_url}/api/v1/bridge/catalog-cards",
+                headers=headers,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        raw_items = data.get("items", []) if isinstance(data, dict) else data
+        return [item for item in raw_items if isinstance(item, dict)]
+    except Exception:
+        return []
+
+
+async def push_bridge_cogs_with_pool(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    assortment_ids: Sequence[UUID] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    raise_on_error: bool = False,
+) -> tuple[int, bool]:
+    """Compute COGS in a short tx, push over HTTP outside PostgreSQL tx, then record status."""
+    from bormosklad.core.db import tenant_tx
+
+    async with tenant_tx(pool, tenant_id) as conn:
+        conn_rec = await get_bridge_connection(conn, tenant_id)
+        if conn_rec is None or conn_rec.status != "ACTIVE":
+            return 0, False
+        opts = BridgeSyncOptions.model_validate(conn_rec.sync_options_json)
+        if not opts.sync_cogs:
+            return 0, False
+        items = await compute_bridge_sku_cogs_in_tx(
+            conn, tenant_id, assortment_ids=assortment_ids
+        )
+        if not items:
+            return 0, False
+        peer_url = await validate_bridge_peer_url(conn_rec.peer_base_url)
+        creds = extract_bridge_credentials(conn_rec)
+        org_id = conn_rec.peer_organization_id
+        serialized = [item.model_dump(mode="json") for item in items]
+
+    hmac_secret = str(creds.get("hmac_secret") or "")
+    peer_api_key = str(creds.get("peer_api_key") or "")
+    err_msg: str | None = None
+    caught: Exception | None = None
+    try:
+        await _post_bridge_chunks_to_peer(
+            peer_url,
+            "/api/v1/bridge/cogs",
+            org_id,
+            serialized,
+            hmac_secret=hmac_secret,
+            peer_api_key=peer_api_key,
+            transport=transport,
+        )
+    except Exception as exc:
+        err_msg = str(exc)[:500]
+        caught = exc
+
+    async with tenant_tx(pool, tenant_id) as conn:
+        await mark_bridge_sync_result(conn, tenant_id, last_error=err_msg)
+
+    if caught is not None and raise_on_error:
+        raise caught
+    return len(serialized), err_msg is None
+
+
+async def push_bridge_opex_with_pool(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    *,
+    payment_ids: Sequence[UUID] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    raise_on_error: bool = False,
+) -> tuple[int, bool]:
+    """Compute OPEX in a short tx, push over HTTP outside PostgreSQL tx, then record status."""
+    from bormosklad.core.db import tenant_tx
+
+    async with tenant_tx(pool, tenant_id) as conn:
+        conn_rec = await get_bridge_connection(conn, tenant_id)
+        if conn_rec is None or conn_rec.status != "ACTIVE":
+            return 0, False
+        opts = BridgeSyncOptions.model_validate(conn_rec.sync_options_json)
+        if not opts.sync_opex_expenses:
+            return 0, False
+        items = await build_bridge_opex_payload_in_tx(conn, tenant_id, payment_ids=payment_ids)
+        if not items:
+            return 0, False
+        peer_url = await validate_bridge_peer_url(conn_rec.peer_base_url)
+        creds = extract_bridge_credentials(conn_rec)
+        org_id = conn_rec.peer_organization_id
+        serialized = [item.model_dump(mode="json") for item in items]
+
+    hmac_secret = str(creds.get("hmac_secret") or "")
+    peer_api_key = str(creds.get("peer_api_key") or "")
+    err_msg: str | None = None
+    caught: Exception | None = None
+    try:
+        await _post_bridge_chunks_to_peer(
+            peer_url,
+            "/api/v1/bridge/opex",
+            org_id,
+            serialized,
+            hmac_secret=hmac_secret,
+            peer_api_key=peer_api_key,
+            transport=transport,
+        )
+    except Exception as exc:
+        err_msg = str(exc)[:500]
+        caught = exc
+
+    async with tenant_tx(pool, tenant_id) as conn:
+        await mark_bridge_sync_result(conn, tenant_id, last_error=err_msg)
+
+    if caught is not None and raise_on_error:
+        raise caught
+    return len(serialized), err_msg is None

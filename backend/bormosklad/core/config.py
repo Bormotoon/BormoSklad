@@ -84,6 +84,7 @@ class Settings(BaseSettings):
 
     # BormoStats Bridge (BormoBridge v1)
     bormostats_peer_url: str = Field(default="", alias="BORMOSTATS_PEER_URL")
+    bridge_self_url: str = Field(default="", alias="BORMO_BRIDGE_SELF_URL")
     bridge_shared_secret: str = Field(default="", alias="BORMO_BRIDGE_SHARED_SECRET")
     bridge_allow_private_targets: bool = Field(
         default=True, alias="BORMO_BRIDGE_ALLOW_PRIVATE_TARGETS"

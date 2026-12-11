@@ -17,6 +17,7 @@ from bormosklad.modules.integrations.bormostats_bridge.service import (
     peek_pairing_code_payload,
     validate_bridge_peer_url,
     verify_and_consume_pairing_code,
+    verify_and_consume_peer_pairing_code,
     verify_bridge_signature,
 )
 from bormosklad.services.bridge_sync import build_bridge_peer_headers, minor_to_rub_decimal
@@ -135,6 +136,83 @@ async def test_validate_bridge_peer_url_ssrf_protection() -> None:
         await validate_bridge_peer_url("file:///etc/passwd", allow_private=True)
     with pytest.raises(ValueError, match="Invalid peer_base_url"):
         await validate_bridge_peer_url("http://bormostats:8001\nX-Evil: 1", allow_private=True)
+    with pytest.raises(ValueError, match="cloud metadata"):
+        await validate_bridge_peer_url(
+            "http://[::ffff:169.254.169.254]/latest/meta-data/", allow_private=True
+        )
+
+
+async def test_peer_pairing_code_requires_valid_shared_secret_signature() -> None:
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    shared = "shared-secret-between-stats-and-sklad"
+    payload = {
+        "org_id": "org-1",
+        "url": "http://bormostats:8001",
+        "jti": "peer-jti-001",
+        "exp": int(datetime.now(UTC).timestamp()) + 300,
+    }
+    b64 = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    sig = hmac.new(shared.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    code = f"bbp_{b64}.{sig}"
+
+    conn = _FakeConn()
+    with pytest.raises(PermissionDeniedError, match="BORMO_BRIDGE_SHARED_SECRET"):
+        await verify_and_consume_peer_pairing_code(conn, code, secret="")  # type: ignore[arg-type]
+
+    with pytest.raises(PermissionDeniedError, match="signature"):
+        await verify_and_consume_peer_pairing_code(
+            conn, f"bbp_{b64}.{'0' * 64}", secret=shared  # type: ignore[arg-type]
+        )
+
+    verified = await verify_and_consume_peer_pairing_code(
+        conn, code, secret=shared  # type: ignore[arg-type]
+    )
+    assert verified["org_id"] == "org-1"
+
+    with pytest.raises(PermissionDeniedError, match="replay"):
+        await verify_and_consume_peer_pairing_code(
+            conn, code, secret=shared  # type: ignore[arg-type]
+        )
+
+
+async def test_post_bridge_chunks_splits_payload_and_retries_5xx() -> None:
+    import httpx
+    import orjson
+
+    from bormosklad.services.bridge_sync import _post_bridge_chunks_to_peer
+
+    received_chunks: list[int] = []
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, json={"detail": "temporary"})
+        data = orjson.loads(request.content)
+        received_chunks.append(len(data["items"]))
+        return httpx.Response(200, json={"status": "ok"})
+
+    items = [{"offer_id": f"SKU-{i}", "cost_price_rub": "10.00"} for i in range(5)]
+    await _post_bridge_chunks_to_peer(
+        "http://bormostats:8001",
+        "/api/v1/bridge/cogs",
+        "org-1",
+        items,
+        hmac_secret="sec",
+        peer_api_key="key",
+        chunk_size=2,
+        max_retries=2,
+        transport=httpx.MockTransport(handler),
+    )
+    assert received_chunks == [2, 2, 1]
+    assert attempts == 4
 
 
 def test_minor_money_to_rub_decimal_zero_float() -> None:

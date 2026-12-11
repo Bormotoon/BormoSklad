@@ -11,6 +11,7 @@ export interface Warehouse {
 export interface BridgeSyncOptions {
   sync_cogs: boolean;
   sync_fbo_stocks: boolean;
+  delegate_fbs_stocks?: boolean;
   sync_realization: boolean;
   sync_opex_expenses: boolean;
   sync_supply_planning: boolean;
@@ -860,6 +861,10 @@ export class ApiClient {
 
   syncBridgeNow(): Promise<BridgeSyncSummary> {
     return this.request("/integrations/bridge/sync-now", { method: "POST" });
+  }
+
+  pingBridge(): Promise<{ ok: boolean; latency_ms?: number; error?: string }> {
+    return this.request("/integrations/bridge/ping", { method: "POST" });
   }
 
   disconnectBridge(): Promise<BridgeStatusRecord> {

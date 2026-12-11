@@ -350,6 +350,22 @@ BormoSklad/
 
 ---
 
+## 🔄 Synchronization with BormoStats & Marketplaces (BormoBridge)
+
+**BormoSklad** integrates with **BormoStats** (marketplace analytics & repricer) via the bidirectional **BormoBridge** protocol (1-Click Link in **Integrations**):
+
+- **BormoSklad → BormoStats (event-driven + 30-min reconcile):**
+  - **FIFO/AVCO COGS, replacement cost & ERP stock** — pushed asynchronously via Procrastinate on document posting (in 1,000-item chunks outside PostgreSQL transactions, with retries and lossless per-batch queueing locks).
+  - **Operating expenses (OPEX)** — posted `paymentout`/`cashout` documents and bank statements sync into BormoStats P&L, including cancellation tombstones (`is_deleted`) and incremental `updated_since` polling.
+- **BormoStats → BormoSklad:**
+  - **FBO mirror warehouses (`is_fbo_mirror=True`)** — WB, Ozon, and Yandex Market FBO stocks mirror into ERP every 30 minutes with automatic zeroing of depleted SKUs.
+  - **Realization reports** — idempotently posted as `commissionreportin` with accurate gross unit pricing (`gross / qty_sold`), preserved return lines, commissions, and logistics.
+  - **PIM catalog enrichment** — marketplace product cards and barcodes auto-link SKUs and enrich missing dimensions.
+  - **Replenishment drafts & unified FBS push** — BormoStats creates unposted `purchaseorder` / `move` / `productiontask` drafts and delegates batched FBS stock updates through `/api/v2/integrations/bridge/fbs-stock-delegate-batch` and versioned `stock_sync_state`.
+- **Reliability & security:** `HMAC-SHA256` with `vendor_jti_nonces` replay protection, mandatory shared-secret verification for peer pairing codes, DNS-resolving SSRF guard, bidirectional `options` / `disconnect` sync, and live connectivity checks via `POST /api/v2/integrations/bridge/ping`.
+
+---
+
 ## ⚡ Performance & Benchmarks
 
 Reproducible locally via `make bench` ([`scripts/bench_sla.py`](scripts/bench_sla.py); full report in [`docs/architecture/BENCHMARKS.md`](docs/architecture/BENCHMARKS.md)):

@@ -4,6 +4,31 @@
 
 [English version](CHANGELOG.en.md)
 
+## [1.1.0] — 2026-12-11
+
+**Усиление безопасности, производительности и надёжности BormoBridge ↔ BormoStats (вынос HTTP из транзакций PostgreSQL, батчевые SQL-запросы, пакетный FBS-пуш, PIM-каталог и диагностика).**
+
+### Добавлено
+
+- **Пакетное FBS-делегирование и диагностика:**
+  - Эндпоинт `POST /api/v2/integrations/bridge/fbs-stock-delegate-batch`, поддержка фильтра `warehouse_id` и отдельная опция `delegate_fbs_stocks`.
+  - Эндпоинт `POST /api/v2/integrations/bridge/ping` и клиентский метод `pingBridge()` для проверки связи и задержки.
+- **PIM-синхронизация:** `fetch_peer_catalog_cards_with_pool` загружает карточки и штрихкоды из BormoStats при первичном согласовании и `/sync-now`.
+- **OPEX tombstones и инкрементальность:** параметры `include_deleted` и `updated_since` в `GET /api/v2/integrations/bridge/opex` и поле `is_deleted` в `BridgeOpexExpenseItem`.
+- **Конфигурация и handshake:** добавлены `BORMO_BRIDGE_SELF_URL` и поле `tenant_id` в `BridgeConnectResponse`.
+
+### Изменено и исправлено
+
+- **Безопасность:** обязательная проверка HMAC-подписи peer pairing-кодов (`verify_and_consume_peer_pairing_code`), защита от HMAC-replay на мутирующих запросах через `vendor_jti_nonces`, блокировка IPv4-mapped IPv6 и DNS-резолвинг в `validate_bridge_peer_url`.
+- **Целостность данных:**
+  - Устранена потеря инкрементальных COGS/OPEX-задач в Procrastinate (`lock` для сериализации по тенанту + хэш батча в `queueing_lock`).
+  - `sync_fbo_mirror_stocks_in_tx` обнуляет устаревшие остатки на виртуальных FBO-складах.
+  - В `import_bridge_realization_in_tx` исправлен расчёт цены единицы (`gross_sales_minor / qty_sold`) и сохраняются возвратные строки в `attributes_json["return_lines"]`.
+- **Производительность и синхронизация состояния:**
+  - HTTP-вызовы вынесены из транзакций PostgreSQL (`push_bridge_cogs_with_pool`, `push_bridge_opex_with_pool`), добавлен чанкинг по 1000 записей и ретраи с backoff.
+  - Устранены N+1 SQL-запросы в расчёте COGS (`_batch_compute_non_bundle_costs`), `upsert_bridge_sku_links` и `sync_fbo_mirror_stocks_in_tx` (`ANY` / `UNNEST`).
+  - Добавлена двусторонняя синхронизация `PUT /options` и `POST /disconnect` с защитой от петель (`X-BormoBridge-Origin`).
+
 ## [1.0.0] — 2026-12-11
 
 Первый публичный релиз **BormoSklad** — открытой self-hosted товароучётной, складской, розничной и производственной ERP-платформы на базе **Python 3.13/3.14 + Rust (PyO3/Maturin) + PostgreSQL 18+**.

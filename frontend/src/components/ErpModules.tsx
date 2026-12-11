@@ -817,15 +817,15 @@ export function IntegrationsScreen({ client }: { client: ApiClient }) {
       setFbsShipments(fbs);
       if (bStatus) {
         setBridgeStatus(bStatus);
-        if (!bridgePeerUrl && bStatus.auto_discovered_peer_url) {
-          setBridgePeerUrl(bStatus.auto_discovered_peer_url);
+        if (bStatus.auto_discovered_peer_url) {
+          setBridgePeerUrl((prev) => prev || bStatus.auto_discovered_peer_url || "");
         }
       }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [client, bridgePeerUrl]);
+  }, [client]);
 
   useEffect(() => {
     let cancelled = false;
