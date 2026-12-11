@@ -11,7 +11,7 @@ pub const QTY_SCALE: i128 = 1_000_000;
 
 /// All quantities are scaled by 10^6; all money values are in 1/10,000 currency units (minor).
 /// Zero floating-point arithmetic is enforced via workspace clippy lint `float_arithmetic = "deny"`.
-#[pyclass(get_all)]
+#[pyclass(get_all, from_py_object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CostLayerInput {
     pub layer_seq: i64,
@@ -43,7 +43,7 @@ impl CostLayerInput {
     }
 }
 
-#[pyclass(get_all)]
+#[pyclass(get_all, from_py_object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerMoveInput {
     pub seq_id: i64,
@@ -88,7 +88,7 @@ impl LedgerMoveInput {
     }
 }
 
-#[pyclass(get_all)]
+#[pyclass(get_all, skip_from_py_object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayResult {
     /// `(seq_id, computed_cost_minor, has_negative_cost)`
@@ -481,7 +481,7 @@ pub fn replay_fifo_batch(
     initial_last_outward_unit_cost_minor: i64,
 ) -> PyResult<ReplayResult> {
     // Release the GIL so asyncio / Granian event loops continue serving I/O concurrently.
-    py.allow_threads(|| {
+    py.detach(|| {
         run_deterministic_fifo_with_state(
             initial_layers,
             moves,
@@ -790,7 +790,7 @@ pub fn replay_fefo_batch(
     initial_deficit_qty_scaled: i64,
     initial_last_outward_unit_cost_minor: i64,
 ) -> PyResult<ReplayResult> {
-    py.allow_threads(|| {
+    py.detach(|| {
         run_deterministic_fefo_with_state(
             initial_layers,
             moves,
@@ -814,7 +814,7 @@ pub fn replay_avco_batch(
     moves: Vec<LedgerMoveInput>,
     initial_last_outward_unit_cost_minor: i64,
 ) -> PyResult<ReplayResult> {
-    py.allow_threads(|| {
+    py.detach(|| {
         run_deterministic_avco_with_state(
             initial_qty_scaled,
             initial_cost_minor,
@@ -836,6 +836,6 @@ pub fn allocate_overhead_largest_remainder(
     total_overhead_minor: i64,
     weights: Vec<i64>,
 ) -> PyResult<Vec<i64>> {
-    py.allow_threads(|| allocate_overhead_exact(total_overhead_minor, &weights))
+    py.detach(|| allocate_overhead_exact(total_overhead_minor, &weights))
         .map_err(|err| BormoSkladCostingError::new_err(err.to_string()))
 }

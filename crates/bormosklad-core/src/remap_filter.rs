@@ -3,7 +3,7 @@ use pyo3::prelude::*;
 use crate::RemapFilterSyntaxError;
 
 /// Parsed clause of a `MoySklad` Remap 1.2 `filter=...` query string.
-#[pyclass(get_all)]
+#[pyclass(get_all, skip_from_py_object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilterClause {
     pub field: String,
@@ -140,7 +140,7 @@ pub fn parse_filter_clauses(raw: &str) -> Result<Vec<FilterClause>, String> {
 /// Raises `RemapFilterSyntaxError` if any clause is malformed or has an invalid field name.
 #[pyfunction]
 pub fn parse_remap_filter(py: Python<'_>, raw_filter: &str) -> PyResult<Vec<FilterClause>> {
-    py.allow_threads(|| parse_filter_clauses(raw_filter))
+    py.detach(|| parse_filter_clauses(raw_filter))
         .map_err(RemapFilterSyntaxError::new_err)
 }
 

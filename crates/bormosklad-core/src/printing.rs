@@ -380,7 +380,7 @@ pub fn render_document_pdf<'py>(
     data_json: &str,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let bytes = py
-        .allow_threads(|| build_pdf_bytes(template_name, data_json))
+        .detach(|| build_pdf_bytes(template_name, data_json))
         .map_err(BormoSkladPrintingError::new_err)?;
     Ok(PyBytes::new(py, &bytes))
 }
