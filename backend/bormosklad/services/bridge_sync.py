@@ -1025,7 +1025,7 @@ async def build_bridge_opex_payload_in_tx(
               )
               AND (%s::timestamptz IS NULL OR fl.moment >= %s)
               AND (%s::timestamptz IS NULL OR fl.moment <= %s)
-              AND (%s::timestamptz IS NULL OR fl.updated_at >= %s)
+              AND (%s::timestamptz IS NULL OR fl.created_at >= %s)
               AND (%s::uuid[] IS NULL OR fl.id = ANY(%s))
             ORDER BY fl.moment ASC, fl.id ASC
             """,
