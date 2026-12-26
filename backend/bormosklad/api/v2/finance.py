@@ -7,7 +7,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Query, status
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
@@ -25,20 +25,34 @@ from bormosklad.modules.finance.schemas import (
     PaymentArticleRead,
     PaymentCreate,
     PaymentRead,
+    PaymentUpdate,
     PnlReport,
 )
 from bormosklad.modules.finance.service import (
     create_payment,
     create_payment_article,
+    delete_payment,
     get_cashflow_report,
     get_pnl_report,
     list_counterparty_balances,
     list_payments,
+    update_payment,
 )
 from bormosklad.modules.finance.tables import payment_articles_table
 from bormosklad.modules.iam.rbac import check_employee_abac
 from bormosklad.modules.reporting.olap import build_olap_profit_mart
-from bormosklad.modules.reporting.service import AbcXyzRow, get_abc_xyz_forecast_report
+from bormosklad.modules.reporting.schemas import (
+    CounterpartySettlementRow,
+    ProfitReportRow,
+    TurnoverReportRow,
+)
+from bormosklad.modules.reporting.service import (
+    AbcXyzRow,
+    get_abc_xyz_forecast_report,
+    get_counterparty_settlements_report,
+    get_profitability_report,
+    get_turnover_report,
+)
 
 router = APIRouter(prefix="/finance", tags=["finance"])
 reporting_router = APIRouter(prefix="/reporting", tags=["reporting"])
@@ -104,6 +118,40 @@ async def api_create_payment(
     auth: AuthDep,
 ) -> PaymentRead:
     return await create_payment(pool, auth.tenant_id, payload)
+
+
+@router.put(
+    "/payments/{payment_id}",
+    response_model=PaymentRead,
+    dependencies=[Depends(require_scope("finance:write"))],
+)
+async def api_update_payment(
+    payment_id: UUID,
+    payload: PaymentUpdate,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> PaymentRead | JSONResponse:
+    updated = await update_payment(pool, auth.tenant_id, payment_id, payload)
+    if updated is None:
+        return JSONResponse({"detail": "Payment not found"}, status_code=status.HTTP_404_NOT_FOUND)
+    return updated
+
+
+@router.delete(
+    "/payments/{payment_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+    dependencies=[Depends(require_scope("finance:write"))],
+)
+async def api_delete_payment(
+    payment_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> Response:
+    ok = await delete_payment(pool, auth.tenant_id, payment_id)
+    if not ok:
+        return JSONResponse({"detail": "Payment not found"}, status_code=status.HTTP_404_NOT_FOUND)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get(
@@ -196,6 +244,80 @@ async def api_olap_profit(
             for r in rows
         ]
     return rows
+
+
+async def _resolve_allowed_wh(pool: DbPoolDep, auth: AuthDep) -> list[UUID] | None:
+    if auth.actor_id is None:
+        return None
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        emp = await check_employee_abac(
+            conn,
+            tenant_id=auth.tenant_id,
+            employee_id=auth.actor_id,
+        )
+        return emp.allowed_warehouse_ids or None
+
+
+@reporting_router.get(
+    "/profitability",
+    response_model=list[ProfitReportRow],
+    dependencies=[Depends(require_scope("reporting:read"))],
+)
+async def api_reporting_profitability(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    from_dt: Annotated[datetime | None, Query()] = None,
+    to_dt: Annotated[datetime | None, Query()] = None,
+    group_by: Annotated[str, Query()] = "product",
+) -> list[ProfitReportRow]:
+    allowed_wh = await _resolve_allowed_wh(pool, auth)
+    end = to_dt or datetime.now(UTC)
+    start = from_dt or (end - timedelta(days=30))
+    return await get_profitability_report(
+        pool,
+        auth.tenant_id,
+        start,
+        end,
+        group_by=group_by,
+        can_view_cost=auth.can_view_cost,
+        allowed_warehouse_ids=allowed_wh,
+    )
+
+
+@reporting_router.get(
+    "/turnover",
+    response_model=list[TurnoverReportRow],
+    dependencies=[Depends(require_scope("reporting:read"))],
+)
+async def api_reporting_turnover(
+    pool: DbPoolDep,
+    auth: AuthDep,
+    from_dt: Annotated[datetime | None, Query()] = None,
+    to_dt: Annotated[datetime | None, Query()] = None,
+) -> list[TurnoverReportRow]:
+    allowed_wh = await _resolve_allowed_wh(pool, auth)
+    end = to_dt or datetime.now(UTC)
+    start = from_dt or (end - timedelta(days=30))
+    return await get_turnover_report(
+        pool,
+        auth.tenant_id,
+        start,
+        end,
+        allowed_warehouse_ids=allowed_wh,
+        can_view_cost=auth.can_view_cost,
+    )
+
+
+@reporting_router.get(
+    "/settlements",
+    response_model=list[CounterpartySettlementRow],
+    dependencies=[Depends(require_scope("reporting:read"))],
+)
+async def api_reporting_settlements(
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> list[CounterpartySettlementRow]:
+    return await get_counterparty_settlements_report(pool, auth.tenant_id)
 
 
 class BankExchangeImportRequest(BaseModel):

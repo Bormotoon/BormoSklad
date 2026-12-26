@@ -391,7 +391,8 @@ async def test_phase5_new_doc_types_posting_and_unposting(
                     (tenant.id, cp.id),
                 )
             ).fetchone()
-            assert cp_bal == (200_0000,)
+            # T4.3 unified sign: prior demand (+300) + commissionreportin (+200) = +500
+            assert cp_bal == (500_0000,)
 
         # Unpost commissionreportin -> symmetric rollback of stock & counterparty balance
         await update_document(app_pool, tenant.id, comm_in.id, DocumentUpdate(applicable=False))
@@ -411,7 +412,8 @@ async def test_phase5_new_doc_types_posting_and_unposting(
                     (tenant.id, cp.id),
                 )
             ).fetchone()
-            assert cp_bal == (0,)
+            # After unposting commissionreportin -> back to prior demand (+300)
+            assert cp_bal == (300_0000,)
 
         # 4. internalorder with reserve -> linked move releases reserve
         int_ord = await create_document(

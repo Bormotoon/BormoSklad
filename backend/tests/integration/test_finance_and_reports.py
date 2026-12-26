@@ -135,7 +135,8 @@ async def test_finance_settlements_cashflow_pnl_and_reports(
 
         cp_bals = await list_counterparty_balances(app_pool, tenant.id)
         assert len(cp_bals) == 1
-        assert cp_bals[0].balance_minor == 1000_0000
+        # Unified T4.3 sign convention: demand (+1000) + paymentin (-1000) = 0 debt
+        assert cp_bals[0].balance_minor == 0
 
         cf = await get_cashflow_report(
             app_pool, tenant.id, t0 - timedelta(days=1), t1 + timedelta(days=1)
@@ -265,3 +266,354 @@ async def test_bank_exchange_import_idempotent_and_links_document(
             await conn.execute("DELETE FROM counterparties WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM organizations WHERE tenant_id = %s", (tenant.id,))
             await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
+
+
+@pytest.mark.integration
+async def test_f4_multicurrency_usd_jpy_pnl_profit_settlements_olap(
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    from bormosklad.core.db import tenant_tx
+    from bormosklad.core.money import MinorMoney, Qty
+    from bormosklad.core.uuid7 import uuid7
+    from bormosklad.modules.catalog.schemas import AssortmentCreate, WarehouseCreate
+    from bormosklad.modules.catalog.service import create_assortment, create_warehouse
+    from bormosklad.modules.docs.schemas import DocumentCreate, DocumentLineCreate
+    from bormosklad.modules.finance.schemas import PaymentCreate, PaymentUpdate
+    from bormosklad.modules.finance.service import (
+        create_payment,
+        delete_payment,
+        get_pnl_report,
+        list_counterparty_balances,
+        update_payment,
+    )
+    from bormosklad.modules.iam.schemas import TenantCreate
+    from bormosklad.modules.iam.service import create_tenant
+    from bormosklad.modules.reporting.olap import build_olap_profit_mart
+    from bormosklad.modules.reporting.service import (
+        get_counterparty_settlements_report,
+        get_profitability_report,
+    )
+    from bormosklad.services.posting import create_document
+
+    tenant = await create_tenant(
+        admin_pool,
+        TenantCreate(name="F4 MultiCurr Corp", slug=f"f4-mc-{uuid7().hex[-8:]}"),
+    )
+    t_id = tenant.id
+    wh = await create_warehouse(app_pool, t_id, WarehouseCreate(name="F4 WH"))
+    item = await create_assortment(app_pool, t_id, AssortmentCreate(name="F4 SKU", kind="product"))
+    org_id = uuid7()
+    cp_id = uuid7()
+    async with tenant_tx(app_pool, t_id) as conn:
+        await conn.execute(
+            "INSERT INTO organizations (id, tenant_id, name) VALUES (%s, %s, 'F4 Org')",
+            (org_id, t_id),
+        )
+        await conn.execute(
+            "INSERT INTO counterparties (id, tenant_id, name) VALUES (%s, %s, 'F4 CP')",
+            (cp_id, t_id),
+        )
+        await conn.execute(
+            """
+            INSERT INTO currencies (id, tenant_id, code, name, rate, multiplicity, is_indirect)
+            VALUES
+                (%s, %s, 'USD', 'US Dollar', 100.0, 1, FALSE),
+                (%s, %s, 'JPY', 'Japanese Yen', 60.0, 100, FALSE)
+            """,
+            (uuid7(), t_id, uuid7(), t_id),
+        )
+
+    now = datetime.now(UTC)
+    # Supply 10 units @ 100.00 RUB each (100_000 minor = 1000.00 RUB total)
+    await create_document(
+        app_pool,
+        t_id,
+        DocumentCreate(
+            doc_type="supply",
+            doc_number="SUP-F4",
+            organization_id=org_id,
+            warehouse_id=wh.id,
+            counterparty_id=cp_id,
+            moment=now - timedelta(hours=3),
+            applicable=True,
+            positions=[
+                DocumentLineCreate(
+                    assortment_id=item.id,
+                    quantity=Qty(Decimal("10")),
+                    price_minor=MinorMoney(10000),
+                )
+            ],
+        ),
+    )
+    # Demand 1: 1 unit @ 10.00 USD (1000 minor * 100/1 = 100_000 minor = 1000.00 RUB)
+    await create_document(
+        app_pool,
+        t_id,
+        DocumentCreate(
+            doc_type="demand",
+            doc_number="DEM-USD",
+            organization_id=org_id,
+            warehouse_id=wh.id,
+            counterparty_id=cp_id,
+            currency_code="USD",
+            currency_rate=Decimal("100.0"),
+            moment=now - timedelta(hours=2),
+            applicable=True,
+            positions=[
+                DocumentLineCreate(
+                    assortment_id=item.id,
+                    quantity=Qty(Decimal("1")),
+                    price_minor=MinorMoney(1000),
+                )
+            ],
+        ),
+    )
+    # Demand 2: 1 unit @ 100.00 JPY (10_000 minor * 60/100 = 6_000 minor = 60.00 RUB)
+    await create_document(
+        app_pool,
+        t_id,
+        DocumentCreate(
+            doc_type="demand",
+            doc_number="DEM-JPY",
+            organization_id=org_id,
+            warehouse_id=wh.id,
+            counterparty_id=cp_id,
+            currency_code="JPY",
+            currency_rate=Decimal("60.0"),
+            moment=now - timedelta(hours=1),
+            applicable=True,
+            positions=[
+                DocumentLineCreate(
+                    assortment_id=item.id,
+                    quantity=Qty(Decimal("1")),
+                    price_minor=MinorMoney(10000),
+                )
+            ],
+        ),
+    )
+    # Expected total revenue in RUB minor = 100_000 + 6_000 = 106_000
+    from_dt = now - timedelta(days=1)
+    to_dt = now + timedelta(days=1)
+
+    pnl = await get_pnl_report(app_pool, t_id, from_dt, to_dt)
+    assert int(pnl.revenue_minor) == 106_000
+
+    prof = await get_profitability_report(app_pool, t_id, from_dt, to_dt, group_by="product")
+    assert len(prof) == 1
+    assert int(prof[0].revenue_minor) == 106_000
+
+    # ABAC warehouse filter excludes documents from another warehouse
+    other_wh = uuid7()
+    prof_abac = await get_profitability_report(
+        app_pool, t_id, from_dt, to_dt, group_by="product", allowed_warehouse_ids=[other_wh]
+    )
+    assert prof_abac == []
+
+    olap = await build_olap_profit_mart(app_pool, t_id, from_dt, to_dt)
+    assert len(olap) == 1
+    assert int(olap[0]["revenue_minor"]) == 106_000
+
+    # Settlement cycle: paymentin + PUT + DELETE + equality with counterparty_balances
+    pay = await create_payment(
+        app_pool,
+        t_id,
+        PaymentCreate(
+            doc_type="paymentin",
+            doc_number="PIN-F4",
+            organization_id=org_id,
+            counterparty_id=cp_id,
+            amount_minor=MinorMoney(20000),
+            applicable=True,
+        ),
+    )
+    pay2 = await create_payment(
+        app_pool,
+        t_id,
+        PaymentCreate(
+            doc_type="paymentin",
+            doc_number="PIN-F4-2",
+            organization_id=org_id,
+            counterparty_id=cp_id,
+            amount_minor=MinorMoney(5000),
+            applicable=True,
+        ),
+    )
+    await update_payment(app_pool, t_id, pay.id, PaymentUpdate(amount_minor=MinorMoney(15000)))
+    assert await delete_payment(app_pool, t_id, pay2.id) is True
+
+    balances = await list_counterparty_balances(app_pool, t_id)
+    settlements = await get_counterparty_settlements_report(app_pool, t_id)
+    assert len(balances) == 1
+    assert len(settlements) == 1
+    assert int(balances[0].balance_minor) == int(settlements[0].balance_minor)
+    # 106_000 (demands) - 100_000 (supply) - 15_000 (paymentin) = -9_000
+    assert int(balances[0].balance_minor) == -9_000
+
+
+@pytest.mark.integration
+async def test_f4_move_cascade_circular_and_checkpoint_chain(
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    from datetime import UTC, date, datetime
+    from decimal import Decimal
+
+    from bormosklad.core.db import tenant_tx
+    from bormosklad.core.money import MinorMoney, Qty
+    from bormosklad.core.uuid7 import uuid7
+    from bormosklad.modules.catalog.schemas import AssortmentCreate, WarehouseCreate
+    from bormosklad.modules.catalog.service import create_assortment, create_warehouse
+    from bormosklad.modules.costing.checkpoints import (
+        find_clean_checkpoint_before,
+        generate_monthly_checkpoint,
+    )
+    from bormosklad.modules.costing.replay import replay_sku_from_checkpoint
+    from bormosklad.modules.docs.schemas import DocumentCreate, DocumentLineCreate
+    from bormosklad.modules.iam.schemas import TenantCreate
+    from bormosklad.modules.iam.service import create_tenant
+    from bormosklad.modules.inventory.repository import lock_stock_balances
+    from bormosklad.services.posting import create_document
+
+    tenant = await create_tenant(
+        admin_pool,
+        TenantCreate(name="F4 Cascade Corp", slug=f"f4-cas-{uuid7().hex[-8:]}"),
+    )
+    t_id = tenant.id
+    wh1 = await create_warehouse(app_pool, t_id, WarehouseCreate(name="WH1"))
+    wh2 = await create_warehouse(app_pool, t_id, WarehouseCreate(name="WH2"))
+    sku = await create_assortment(
+        app_pool, t_id, AssortmentCreate(name="Cascade SKU", kind="product")
+    )
+    org_id = uuid7()
+    async with tenant_tx(app_pool, t_id) as conn:
+        await conn.execute(
+            "INSERT INTO organizations (id, tenant_id, name) VALUES (%s, %s, 'F4 Org')",
+            (org_id, t_id),
+        )
+
+    # Month N: 2025-01 supply 3 @ 100.00 RUB
+    t_jan = datetime(2025, 1, 10, 12, 0, tzinfo=UTC)
+    await create_document(
+        app_pool,
+        t_id,
+        DocumentCreate(
+            doc_type="supply",
+            doc_number="SUP-JAN",
+            organization_id=org_id,
+            warehouse_id=wh1.id,
+            moment=t_jan,
+            applicable=True,
+            positions=[
+                DocumentLineCreate(
+                    assortment_id=sku.id,
+                    quantity=Qty(Decimal("3")),
+                    price_minor=MinorMoney(10000),
+                )
+            ],
+        ),
+    )
+    # Circular move with indivisible overhead: wh1 -> wh2, then wh2 -> wh1
+    await create_document(
+        app_pool,
+        t_id,
+        DocumentCreate(
+            doc_type="move",
+            doc_number="MOV-1",
+            organization_id=org_id,
+            warehouse_id=wh1.id,
+            target_wh_id=wh2.id,
+            overhead_minor=MinorMoney(101),
+            moment=datetime(2025, 1, 12, 12, 0, tzinfo=UTC),
+            applicable=True,
+            positions=[
+                DocumentLineCreate(
+                    assortment_id=sku.id,
+                    quantity=Qty(Decimal("2")),
+                    price_minor=MinorMoney(0),
+                )
+            ],
+        ),
+    )
+    await create_document(
+        app_pool,
+        t_id,
+        DocumentCreate(
+            doc_type="move",
+            doc_number="MOV-2",
+            organization_id=org_id,
+            warehouse_id=wh2.id,
+            target_wh_id=wh1.id,
+            moment=datetime(2025, 1, 15, 12, 0, tzinfo=UTC),
+            applicable=True,
+            positions=[
+                DocumentLineCreate(
+                    assortment_id=sku.id,
+                    quantity=Qty(Decimal("1")),
+                    price_minor=MinorMoney(0),
+                )
+            ],
+        ),
+    )
+
+    # Month N+1: 2025-02 demand 1 unit from wh1
+    await create_document(
+        app_pool,
+        t_id,
+        DocumentCreate(
+            doc_type="demand",
+            doc_number="DEM-FEB",
+            organization_id=org_id,
+            warehouse_id=wh1.id,
+            moment=datetime(2025, 2, 10, 12, 0, tzinfo=UTC),
+            applicable=True,
+            positions=[
+                DocumentLineCreate(
+                    assortment_id=sku.id,
+                    quantity=Qty(Decimal("1")),
+                    price_minor=MinorMoney(50000),
+                )
+            ],
+        ),
+    )
+
+    # Build clean checkpoint for Jan (Month N), then Feb (Month N+1) on top of Jan
+    async with tenant_tx(app_pool, t_id) as conn:
+        await generate_monthly_checkpoint(
+            conn,
+            tenant_id=t_id,
+            warehouse_id=wh1.id,
+            assortment_id=sku.id,
+            checkpoint_month=date(2025, 1, 1),
+        )
+        cp_jan = await find_clean_checkpoint_before(
+            conn, t_id, wh1.id, sku.id, datetime(2025, 2, 1, tzinfo=UTC)
+        )
+        assert cp_jan is not None
+        assert cp_jan.is_dirty is False
+        assert cp_jan.balance_qty == Decimal("2")
+
+        await generate_monthly_checkpoint(
+            conn,
+            tenant_id=t_id,
+            warehouse_id=wh1.id,
+            assortment_id=sku.id,
+            checkpoint_month=date(2025, 2, 1),
+        )
+        cp_feb = await find_clean_checkpoint_before(
+            conn, t_id, wh1.id, sku.id, datetime(2025, 3, 1, tzinfo=UTC)
+        )
+        assert cp_feb is not None
+        assert cp_feb.is_dirty is False
+        assert cp_feb.balance_qty == Decimal("1")
+        assert cp_feb.checkpoint_month == date(2025, 2, 1)
+
+        # Replay on wh1 terminates cleanly even with circular move history
+        await lock_stock_balances(conn, t_id, [(wh1.id, sku.id)])
+        replayed = await replay_sku_from_checkpoint(
+            conn, tenant_id=t_id, warehouse_id=wh1.id, assortment_id=sku.id, cascade_depth=0
+        )
+        assert replayed >= 0

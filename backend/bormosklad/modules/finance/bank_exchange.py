@@ -356,7 +356,7 @@ async def import_bank_statement_in_tx(
         if doc_type == "paymentout":
             out_payment_ids.append(new_pid)
 
-        delta = int(doc.amount_minor) * direction
+        delta = -int(doc.amount_minor) * direction
         await conn.execute(
             """
             INSERT INTO counterparty_balances (

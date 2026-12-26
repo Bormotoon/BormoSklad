@@ -97,17 +97,30 @@ def test_p1_03_fifo_fast_path_matches_rust_replay_exact_conservation(
             rem = Decimal(layer[1])
             if rem <= 0:
                 continue
-            uc = MinorMoney(int(layer[2]))
+            rem_cost = (
+                int(layer[3])
+                if len(layer) > 3
+                else int(calc_line_cost_minor(rem, MinorMoney(int(layer[2]))))
+            )
             take = min(to_consume, rem)
             new_rem = rem - take
-            lc = int(calc_line_cost_minor(rem, uc)) - int(calc_line_cost_minor(new_rem, uc))
+            if take == rem:
+                lc = rem_cost
+            else:
+                lc = (rem_cost * qty_to_scaled_int(take)) // qty_to_scaled_int(rem)
             consumed_cost += lc
             layer[1] = new_rem
+            if len(layer) > 3:
+                layer[3] = MinorMoney(rem_cost - lc)
+            else:
+                layer.append(MinorMoney(rem_cost - lc))
             to_consume -= take
 
         total_stock -= out_qty
         total_cost = sum(
-            int(calc_line_cost_minor(Decimal(layer[1]), MinorMoney(int(layer[2]))))
+            int(layer[3])
+            if len(layer) > 3
+            else int(calc_line_cost_minor(Decimal(layer[1]), MinorMoney(int(layer[2]))))
             for layer in layers
             if Decimal(layer[1]) > 0
         )

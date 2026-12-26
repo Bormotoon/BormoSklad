@@ -45,6 +45,18 @@ class PaymentCreate(BaseModel):
     sync_id: UUID | None = None
 
 
+class PaymentUpdate(BaseModel):
+    doc_number: str | None = Field(default=None, min_length=1, max_length=64)
+    moment: datetime | None = None
+    applicable: bool | None = None
+    counterparty_id: UUID | None = None
+    contract_id: UUID | None = None
+    article_id: UUID | None = None
+    linked_doc_id: UUID | None = None
+    amount_minor: MinorMoney | None = Field(default=None, ge=0)
+    purpose: str | None = None
+
+
 class PaymentRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

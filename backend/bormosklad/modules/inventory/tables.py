@@ -61,6 +61,7 @@ stock_balances_table = sa.Table(
     sa.Column("total_cost_minor", sa.BigInteger, nullable=False),
     sa.Column("last_moment", sa.DateTime(timezone=True), nullable=True),
     sa.Column("recalc_from", sa.DateTime(timezone=True), nullable=True),
+    sa.Column("recalc_version", sa.BigInteger, nullable=False, server_default="0"),
 )
 
 stock_lot_slot_balances_table = sa.Table(

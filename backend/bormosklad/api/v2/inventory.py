@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -49,6 +50,7 @@ router = APIRouter(prefix="/inventory", tags=["inventory"])
 class LedgerCursorPage(BaseModel):
     items: list[LedgerEntryRead]
     next_cursor: int | None = None
+    next_cursor_moment: datetime | None = None
 
 
 @router.get(
@@ -111,6 +113,7 @@ async def api_list_ledger(
     auth: AuthDep,
     warehouse_id: Annotated[UUID | None, Query()] = None,
     assortment_id: Annotated[UUID | None, Query()] = None,
+    after_moment: Annotated[datetime | None, Query()] = None,
     after_seq_id: Annotated[int | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> LedgerCursorPage | JSONResponse:
@@ -139,14 +142,30 @@ async def api_list_ledger(
             )
         if assortment_id is not None:
             stmt = stmt.where(stock_ledger_table.c.assortment_id == assortment_id)
-        if after_seq_id is not None:
+        if after_moment is not None and after_seq_id is not None:
+            stmt = stmt.where(
+                sa.tuple_(stock_ledger_table.c.moment, stock_ledger_table.c.seq_id)
+                > sa.tuple_(after_moment, after_seq_id)
+            )
+        elif after_moment is not None:
+            stmt = stmt.where(stock_ledger_table.c.moment > after_moment)
+        elif after_seq_id is not None:
             stmt = stmt.where(stock_ledger_table.c.seq_id > after_seq_id)
-        stmt = stmt.order_by(stock_ledger_table.c.seq_id.asc()).limit(limit + 1)
+        stmt = stmt.order_by(
+            stock_ledger_table.c.moment.asc(),
+            stock_ledger_table.c.seq_id.asc(),
+        ).limit(limit + 1)
         rows = await fetch_all_sa(conn, stmt)
 
     items = [LedgerEntryRead.model_validate(r) for r in rows[:limit]]
-    next_cursor = items[-1].seq_id if len(rows) > limit and items else None
-    page = LedgerCursorPage(items=items, next_cursor=next_cursor)
+    has_more = len(rows) > limit and bool(items)
+    next_cursor = items[-1].seq_id if has_more else None
+    next_cursor_moment = items[-1].moment if has_more else None
+    page = LedgerCursorPage(
+        items=items,
+        next_cursor=next_cursor,
+        next_cursor_moment=next_cursor_moment,
+    )
     return mask_v2_payload(page, can_view_cost=auth.can_view_cost)
 
 

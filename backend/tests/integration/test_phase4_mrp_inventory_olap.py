@@ -474,3 +474,226 @@ async def test_f4_01_and_f4_02_metrics_mrp_execution_and_scenarios(
             ):
                 await conn.execute(f"DELETE FROM {tbl} WHERE tenant_id = %s", (tenant.id,))  # noqa: S608
             await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant.id,))
+
+
+@pytest.mark.integration
+async def test_f5_backdated_inventory_mrp_processing_reorder_fbo_and_outbox(
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    from bormosklad.core.db import tenant_tx
+    from bormosklad.core.money import MinorMoney, Qty
+    from bormosklad.core.outbox import enqueue_task
+    from bormosklad.core.uuid7 import uuid7
+    from bormosklad.modules.catalog.schemas import AssortmentCreate, WarehouseCreate
+    from bormosklad.modules.catalog.service import create_assortment, create_warehouse
+    from bormosklad.modules.docs.schemas import DocumentCreate, DocumentLineCreate
+    from bormosklad.modules.iam.schemas import TenantCreate
+    from bormosklad.modules.iam.service import create_tenant
+    from bormosklad.modules.inventory.replenishment_and_waves import (
+        ReorderRuleCreate,
+        create_reorder_rule,
+        evaluate_reorder_rules,
+    )
+    from bormosklad.modules.mrp.service import (
+        ProcessingPlanCreate,
+        create_processing_plan,
+        create_production_task,
+    )
+    from bormosklad.services.bridge_sync import (
+        compute_bridge_sku_cogs_in_tx,
+        sync_fbo_mirror_stocks_in_tx,
+    )
+    from bormosklad.services.posting import create_document, execute_production_task
+
+    tenant = await create_tenant(
+        admin_pool,
+        TenantCreate(name="F5 Full Corp", slug=f"f5-full-{uuid7().hex[-8:]}"),
+    )
+    t_id = tenant.id
+    wh = await create_warehouse(app_pool, t_id, WarehouseCreate(name="F5 Main"))
+    raw = await create_assortment(app_pool, t_id, AssortmentCreate(name="F5 Raw", kind="product"))
+    fin = await create_assortment(app_pool, t_id, AssortmentCreate(name="F5 Fin", kind="product"))
+    org_id = uuid7()
+    async with tenant_tx(app_pool, t_id) as conn:
+        await conn.execute(
+            "INSERT INTO organizations (id, tenant_id, name) VALUES (%s, %s, 'F5 Org')",
+            (org_id, t_id),
+        )
+
+    # 1. Backdated inventory: Day 1 supply 10, Day 3 supply 5 (total now 15).
+    #    Inventory on Day 2 with actual=10 MUST produce delta=0 (not -5)!
+    d1 = datetime(2025, 3, 1, 10, 0, tzinfo=UTC)
+    d2 = datetime(2025, 3, 2, 10, 0, tzinfo=UTC)
+    d3 = datetime(2025, 3, 3, 10, 0, tzinfo=UTC)
+    await create_document(
+        app_pool,
+        t_id,
+        DocumentCreate(
+            doc_type="supply",
+            doc_number="SUP-D1",
+            organization_id=org_id,
+            warehouse_id=wh.id,
+            moment=d1,
+            applicable=True,
+            positions=[
+                DocumentLineCreate(
+                    assortment_id=raw.id,
+                    quantity=Qty(Decimal("10")),
+                    price_minor=MinorMoney(5000000),  # 500.0000 RUB
+                )
+            ],
+        ),
+    )
+    await create_document(
+        app_pool,
+        t_id,
+        DocumentCreate(
+            doc_type="supply",
+            doc_number="SUP-D3",
+            organization_id=org_id,
+            warehouse_id=wh.id,
+            moment=d3,
+            applicable=True,
+            positions=[
+                DocumentLineCreate(
+                    assortment_id=raw.id,
+                    quantity=Qty(Decimal("5")),
+                    price_minor=MinorMoney(5000000),
+                )
+            ],
+        ),
+    )
+    inv_doc = await create_document(
+        app_pool,
+        t_id,
+        DocumentCreate(
+            doc_type="inventory",
+            doc_number="INV-D2",
+            organization_id=org_id,
+            warehouse_id=wh.id,
+            moment=d2,
+            applicable=True,
+            positions=[
+                DocumentLineCreate(
+                    assortment_id=raw.id,
+                    quantity=Qty(Decimal("10")),
+                    price_minor=MinorMoney(5000000),
+                )
+            ],
+        ),
+    )
+    async with tenant_tx(app_pool, t_id) as conn:
+        cur = await conn.execute(
+            "SELECT count(*) FROM stock_ledger WHERE tenant_id = %s AND document_id = %s",
+            (t_id, inv_doc.id),
+        )
+        r = await cur.fetchone()
+        assert r is not None
+        assert int(r[0]) == 0
+
+    # 2. FBO mirror 1000 units MUST NOT dilute COGS (stays exactly 500.0000 = 5_000_000 minor)
+    from bormosklad.modules.integrations.bormostats_bridge.schemas import BridgeFboStockItem
+
+    async with tenant_tx(app_pool, t_id) as conn:
+        await conn.execute(
+            "INSERT INTO bridge_sku_links (id, tenant_id, assortment_id, offer_id, marketplace) "
+            "VALUES (%s, %s, %s, 'OFFER-F5', 'wb')",
+            (uuid7(), t_id, raw.id),
+        )
+        await sync_fbo_mirror_stocks_in_tx(
+            conn,
+            t_id,
+            [
+                BridgeFboStockItem(
+                    account_id="acc-f5",
+                    offer_id="OFFER-F5",
+                    marketplace="wb",
+                    stock_qty=Qty(Decimal("1000")),
+                )
+            ],
+        )
+        cogs = await compute_bridge_sku_cogs_in_tx(conn, t_id, assortment_ids=[raw.id])
+        assert len(cogs) == 1
+        assert cogs[0].accounting_unit_cost_minor is not None
+        assert int(cogs[0].accounting_unit_cost_minor) == 5_000_000
+
+    # 3. Unified MRP: execute_production_task creates ONE 'processing' doc (NO loss/enter)
+    from bormosklad.modules.mrp.service import ProcessingMaterialItem, ProcessingProductItem
+
+    plan = await create_processing_plan(
+        app_pool,
+        t_id,
+        ProcessingPlanCreate(
+            name="F5 Plan",
+            materials=[ProcessingMaterialItem(assortment_id=raw.id, quantity=Qty(Decimal("2")))],
+            products=[
+                ProcessingProductItem(
+                    assortment_id=fin.id, quantity=Qty(Decimal("1")), cost_weight=100
+                )
+            ],
+            processing_overhead_minor=MinorMoney(0),
+        ),
+    )
+    # 4. Reorder rule with MANUFACTURE deducts open production_task quantity
+    await create_reorder_rule(
+        app_pool,
+        t_id,
+        ReorderRuleCreate(
+            warehouse_id=wh.id,
+            assortment_id=fin.id,
+            min_qty=Qty(Decimal("5")),
+            max_qty=Qty(Decimal("10")),
+            multiple_qty=Qty(Decimal("1")),
+            route="MANUFACTURE",
+            plan_id=plan.id,
+        ),
+    )
+    pt = await create_production_task(
+        app_pool,
+        t_id,
+        plan_id=plan.id,
+        organization_id=org_id,
+        warehouse_id=wh.id,
+        target_wh_id=wh.id,
+        volume=Decimal("4"),
+    )
+    evals = await evaluate_reorder_rules(app_pool, t_id, warehouse_id=wh.id)
+    fin_eval = [e for e in evals if e.assortment_id == fin.id]
+    assert len(fin_eval) == 1
+    assert fin_eval[0].order_qty == Decimal("6")  # 10 - (0 + 4)
+
+    done_pt = await execute_production_task(app_pool, t_id, pt.id)
+    assert done_pt.status == "DONE"
+    async with tenant_tx(app_pool, t_id) as conn:
+        cur_p = await conn.execute(
+            "SELECT doc_type FROM documents "
+            "WHERE tenant_id = %s AND attributes_json->>'production_task_id' = %s",
+            (t_id, str(pt.id)),
+        )
+        doc_types = [row[0] for row in await cur_p.fetchall()]
+        assert doc_types == ["processing"]
+
+    # 5. outbox.enqueue_task writes scheduled_at to procrastinate_jobs
+    sched = datetime.now(UTC) + timedelta(hours=2)
+    async with tenant_tx(app_pool, t_id) as conn:
+        job_id = await enqueue_task(
+            conn,
+            queue_name="webhooks",
+            task_name="integrations.deliver_webhook",
+            args={"tenant_id": str(t_id), "delivery_id": str(uuid7())},
+            scheduled_at=sched,
+        )
+    assert job_id is not None
+    async with admin_pool.connection() as conn:
+        cur_j = await conn.execute(
+            "SELECT scheduled_at FROM procrastinate_jobs WHERE id = %s",
+            (job_id,),
+        )
+        j_row = await cur_j.fetchone()
+        assert j_row is not None
+        assert j_row[0] is not None
+        assert abs((j_row[0] - sched).total_seconds()) < 2.0

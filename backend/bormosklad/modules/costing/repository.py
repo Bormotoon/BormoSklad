@@ -88,8 +88,22 @@ async def insert_cost_layer(
     initial_qty: Decimal,
     remaining_qty: Decimal,
     unit_cost_minor: MinorMoney,
+    initial_cost_minor: MinorMoney | None = None,
+    remaining_cost_minor: MinorMoney | None = None,
 ) -> CostLayerRead:
     """Insert a new FIFO/FEFO cost layer."""
+    from bormosklad.core.money import QTY_SCALE, MinorMoney, qty_to_scaled_int
+
+    init_cost = (
+        initial_cost_minor
+        if initial_cost_minor is not None
+        else MinorMoney((qty_to_scaled_int(initial_qty) * int(unit_cost_minor)) // QTY_SCALE)
+    )
+    rem_cost = (
+        remaining_cost_minor
+        if remaining_cost_minor is not None
+        else MinorMoney((qty_to_scaled_int(remaining_qty) * int(unit_cost_minor)) // QTY_SCALE)
+    )
     stmt = (
         sa.insert(fifo_cost_layers_table)
         .values(
@@ -104,6 +118,8 @@ async def insert_cost_layer(
             initial_qty=initial_qty,
             remaining_qty=remaining_qty,
             unit_cost_minor=unit_cost_minor,
+            initial_cost_minor=init_cost,
+            remaining_cost_minor=rem_cost,
         )
         .returning(*fifo_cost_layers_table.c)
     )
@@ -133,21 +149,24 @@ async def update_layer_remaining_qty(
 async def update_layer_remaining_qtys_batch(
     conn: AsyncConnection,
     tenant_id: UUID,
-    updates: list[tuple[UUID, Decimal]],
+    updates: list[tuple[UUID, Decimal, MinorMoney]],
 ) -> None:
-    """Batch-update remaining_qty for multiple FIFO/FEFO layers in a single query."""
+    """Batch-update remaining_qty & remaining_cost_minor for multiple FIFO/FEFO layers."""
     if not updates:
         return
-    layer_ids = [lid for lid, _ in updates]
-    qtys = [qty for _, qty in updates]
+    layer_ids = [lid for lid, _, _ in updates]
+    qtys = [qty for _, qty, _ in updates]
+    costs = [int(c) for _, _, c in updates]
     await conn.execute(
         """
         UPDATE fifo_cost_layers AS f
-        SET remaining_qty = v.remaining_qty
-        FROM UNNEST(%s::uuid[], %s::numeric[]) AS v(id, remaining_qty)
+        SET remaining_qty = v.remaining_qty,
+            remaining_cost_minor = v.remaining_cost_minor
+        FROM UNNEST(%s::uuid[], %s::numeric[], %s::bigint[])
+            AS v(id, remaining_qty, remaining_cost_minor)
         WHERE f.tenant_id = %s AND f.id = v.id
         """,
-        (layer_ids, qtys, tenant_id),
+        (layer_ids, qtys, costs, tenant_id),
     )
 
 
@@ -179,8 +198,10 @@ async def upsert_monthly_checkpoint(
     cutoff_moment: datetime,
     cutoff_seq_id: int,
     is_dirty: bool = False,
+    last_outward_unit_cost_minor: MinorMoney | None = None,
 ) -> None:
     """Insert or update a monthly cost checkpoint."""
+    last_uc = int(last_outward_unit_cost_minor) if last_outward_unit_cost_minor is not None else 0
     stmt = (
         postgresql.insert(monthly_cost_checkpoints_table)
         .values(
@@ -194,6 +215,7 @@ async def upsert_monthly_checkpoint(
             cutoff_moment=cutoff_moment,
             cutoff_seq_id=cutoff_seq_id,
             is_dirty=is_dirty,
+            last_outward_unit_cost_minor=last_uc,
         )
         .on_conflict_do_update(
             index_elements=["tenant_id", "warehouse_id", "assortment_id", "checkpoint_month"],
@@ -204,6 +226,7 @@ async def upsert_monthly_checkpoint(
                 "cutoff_moment": cutoff_moment,
                 "cutoff_seq_id": cutoff_seq_id,
                 "is_dirty": is_dirty,
+                "last_outward_unit_cost_minor": last_uc,
             },
         )
     )

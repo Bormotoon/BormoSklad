@@ -228,5 +228,7 @@ entity_files_table = sa.Table(
     sa.Column("size_bytes", sa.BigInteger, nullable=False),
     sa.Column("sha256_hex", sa.Text, nullable=False),
     sa.Column("content_b64", sa.Text, nullable=False),
+    sa.Column("content_bytes", sa.LargeBinary, nullable=True),
+    sa.Column("storage_key", sa.Text, nullable=True),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
 )

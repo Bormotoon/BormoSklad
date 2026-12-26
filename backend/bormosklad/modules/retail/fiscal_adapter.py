@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import subprocess
-import tempfile
 from typing import Any, Literal, Protocol
 from uuid import UUID  # noqa: TC003
 
 import httpx
 import orjson
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from pydantic import BaseModel, Field
 
 from bormosklad.core.errors import BormoSkladError
@@ -58,18 +58,23 @@ def build_tag_1260_requisites(marking_checks: list[dict[str, Any]]) -> list[dict
 
 
 def sign_fiscal_payload(account_id: str, payload_bytes: bytes, secret_or_pem: str) -> str:
-    """Sign Fiscal API 1.0 payload via RSA-SHA256 PEM (if PEM) or HMAC-SHA256."""
+    """Sign Fiscal API 1.0 payload via in-memory RSA-SHA256 PEM (if PEM) or HMAC-SHA256."""
     if "-----BEGIN" in secret_or_pem:
-        with tempfile.NamedTemporaryFile("w", suffix=".pem", encoding="utf-8") as key_file:
-            key_file.write(secret_or_pem)
-            key_file.flush()
-            proc = subprocess.run(  # noqa: S603
-                ["openssl", "dgst", "-sha256", "-sign", key_file.name],  # noqa: S607
-                input=account_id.encode("utf-8") + payload_bytes,
-                capture_output=True,
-                check=True,
+        private_key = serialization.load_pem_private_key(
+            secret_or_pem.encode("utf-8"),
+            password=None,
+        )
+        if not isinstance(private_key, rsa.RSAPrivateKey):
+            raise BormoSkladError(
+                "Fiscal signing PEM must be an RSA private key",
+                code=3052,
             )
-            return base64.b64encode(proc.stdout).decode("ascii")
+        signature = private_key.sign(
+            account_id.encode("utf-8") + payload_bytes,
+            padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+        return base64.b64encode(signature).decode("ascii")
     return build_fiscal_signature(account_id, payload_bytes, secret_or_pem)
 
 

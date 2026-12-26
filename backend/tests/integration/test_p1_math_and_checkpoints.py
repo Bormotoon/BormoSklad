@@ -1032,17 +1032,17 @@ async def test_f2_04_profitability_employee_owner_isolation(
         mgr_a = await create_employee(
             app_pool,
             tenant.id,
-            EmployeeCreate(login="mgr_a", password="p", name="Manager A"),
+            EmployeeCreate(login="mgr_a", password="password-a", name="Manager A"),
         )
         mgr_b = await create_employee(
             app_pool,
             tenant.id,
-            EmployeeCreate(login="mgr_b", password="p", name="Manager B"),
+            EmployeeCreate(login="mgr_b", password="password-b", name="Manager B"),
         )
         cash_c = await create_employee(
             app_pool,
             tenant.id,
-            EmployeeCreate(login="cash_c", password="p", name="Cashier C"),
+            EmployeeCreate(login="cash_c", password="password-c", name="Cashier C"),
         )
         t0 = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
 

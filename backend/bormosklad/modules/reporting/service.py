@@ -146,7 +146,19 @@ async def get_turnover_report(
     ]
 
 
-_LINE_NET_REV_SQL = """
+_EFFECTIVE_RATE_SQL = """
+    CASE
+        WHEN cur.id IS NOT NULL AND cur.multiplicity > 0 THEN
+            CASE
+                WHEN cur.is_indirect AND d.currency_rate > 0
+                    THEN (1.0 / d.currency_rate) * cur.multiplicity
+                ELSE d.currency_rate / cur.multiplicity
+            END
+        ELSE d.currency_rate
+    END
+"""
+
+_LINE_NET_REV_SQL = f"""
     ROUND(
         (dl.quantity * dl.price_minor * (10000 - dl.discount_bps)) / 10000.0
         * CASE
@@ -154,7 +166,7 @@ _LINE_NET_REV_SQL = """
             THEN (100 + dl.vat_rate) / 100.0
             ELSE 1.0
           END
-        * d.currency_rate
+        * ({_EFFECTIVE_RATE_SQL})
     )::bigint
 """
 
@@ -191,8 +203,11 @@ async def get_profitability_report(
     *,
     group_by: str = "product",
     can_view_cost: bool = True,
+    allowed_warehouse_ids: Sequence[UUID] | None = None,
 ) -> list[ProfitReportRow]:
     """Profitability by product/counterparty/employee (returns -> original sale owner)."""
+    wh_filter = list(allowed_warehouse_ids) if allowed_warehouse_ids is not None else None
+    wh_arr = wh_filter if wh_filter is not None else []
     async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
         if group_by == "employee":
             await cur.execute(
@@ -217,6 +232,8 @@ async def get_profitability_report(
                     COALESCE(SUM({_COMMISSION_SQL}), 0) AS commission
                 FROM documents AS d
                 JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+                LEFT JOIN currencies AS cur
+                  ON cur.tenant_id = d.tenant_id AND cur.code = d.currency_code
                 LEFT JOIN contracts AS ct ON ct.tenant_id = d.tenant_id AND ct.id = d.contract_id
                 LEFT JOIN LATERAL (
                     SELECT lnk.parent_doc_id
@@ -242,9 +259,10 @@ async def get_profitability_report(
                   AND d.doc_type IN ('demand', 'retaildemand', 'salesreturn', 'retailsalesreturn')
                   AND d.moment >= %s
                   AND d.moment <= %s
+                  AND (%s::uuid[] IS NULL OR d.warehouse_id = ANY(%s))
                 GROUP BY COALESCE(orig.owner_id, d.owner_id), COALESCE(e.name, 'Unassigned')
                 """,  # noqa: S608
-                (tenant_id, from_dt, to_dt),
+                (tenant_id, from_dt, to_dt, wh_filter, wh_arr),
             )
         elif group_by == "counterparty":
             await cur.execute(
@@ -269,6 +287,8 @@ async def get_profitability_report(
                     COALESCE(SUM({_COMMISSION_SQL}), 0) AS commission
                 FROM documents AS d
                 JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+                LEFT JOIN currencies AS cur
+                  ON cur.tenant_id = d.tenant_id AND cur.code = d.currency_code
                 LEFT JOIN contracts AS ct ON ct.tenant_id = d.tenant_id AND ct.id = d.contract_id
                 LEFT JOIN counterparties AS c
                   ON c.tenant_id = d.tenant_id AND c.id = d.counterparty_id
@@ -278,9 +298,10 @@ async def get_profitability_report(
                   AND d.doc_type IN ('demand', 'retaildemand', 'salesreturn', 'retailsalesreturn')
                   AND d.moment >= %s
                   AND d.moment <= %s
+                  AND (%s::uuid[] IS NULL OR d.warehouse_id = ANY(%s))
                 GROUP BY d.counterparty_id, COALESCE(c.name, 'Retail / Anonymous')
                 """,  # noqa: S608
-                (tenant_id, from_dt, to_dt),
+                (tenant_id, from_dt, to_dt, wh_filter, wh_arr),
             )
         else:
             await cur.execute(
@@ -305,6 +326,8 @@ async def get_profitability_report(
                     COALESCE(SUM({_COMMISSION_SQL}), 0) AS commission
                 FROM documents AS d
                 JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+                LEFT JOIN currencies AS cur
+                  ON cur.tenant_id = d.tenant_id AND cur.code = d.currency_code
                 LEFT JOIN contracts AS ct ON ct.tenant_id = d.tenant_id AND ct.id = d.contract_id
                 JOIN assortment AS a ON a.tenant_id = d.tenant_id AND a.id = dl.assortment_id
                 WHERE d.tenant_id = %s
@@ -313,9 +336,10 @@ async def get_profitability_report(
                   AND d.doc_type IN ('demand', 'retaildemand', 'salesreturn', 'retailsalesreturn')
                   AND d.moment >= %s
                   AND d.moment <= %s
+                  AND (%s::uuid[] IS NULL OR d.warehouse_id = ANY(%s))
                 GROUP BY dl.assortment_id, a.name
                 """,  # noqa: S608
-                (tenant_id, from_dt, to_dt),
+                (tenant_id, from_dt, to_dt, wh_filter, wh_arr),
             )
         rows = await cur.fetchall()
 
@@ -346,23 +370,25 @@ async def get_counterparty_settlements_report(
     """Full mutual settlements report (demands, supplies, returns, and payments)."""
     async with tenant_tx(pool, tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
-            """
+            f"""
             WITH doc_agg AS (
                 SELECT
                     d.counterparty_id,
                     COALESCE(SUM(CASE
                         WHEN d.doc_type IN ('demand', 'retaildemand')
-                            THEN ROUND(d.sum_minor * d.currency_rate)::bigint
+                            THEN ROUND(d.sum_minor * ({_EFFECTIVE_RATE_SQL}))::bigint
                         WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
-                            THEN -ROUND(d.sum_minor * d.currency_rate)::bigint
+                            THEN -ROUND(d.sum_minor * ({_EFFECTIVE_RATE_SQL}))::bigint
                         ELSE 0 END), 0) AS demands_minor,
                     COALESCE(SUM(CASE
                         WHEN d.doc_type = 'supply'
-                            THEN ROUND(d.sum_minor * d.currency_rate)::bigint
+                            THEN ROUND(d.sum_minor * ({_EFFECTIVE_RATE_SQL}))::bigint
                         WHEN d.doc_type = 'purchasereturn'
-                            THEN -ROUND(d.sum_minor * d.currency_rate)::bigint
+                            THEN -ROUND(d.sum_minor * ({_EFFECTIVE_RATE_SQL}))::bigint
                         ELSE 0 END), 0) AS supplies_minor
                 FROM documents AS d
+                LEFT JOIN currencies AS cur
+                  ON cur.tenant_id = d.tenant_id AND cur.code = d.currency_code
                 WHERE d.tenant_id = %s
                   AND d.applicable = TRUE
                   AND d.deleted_at IS NULL
@@ -403,7 +429,7 @@ async def get_counterparty_settlements_report(
                 OR COALESCE(pa.payments_out_minor, 0) != 0
               )
             ORDER BY c.name ASC
-            """,
+            """,  # noqa: S608
             (tenant_id, tenant_id, tenant_id),
         )
         rows = await cur.fetchall()

@@ -144,7 +144,7 @@ class HttpGisMtClient:
 
     async def check_code(self, datamatrix: str) -> GisMtCheckDetail:
         own = self._client is None
-        http = self._client or httpx.AsyncClient(timeout=GIS_MT_TIMEOUT_SEC)
+        http = self._client or httpx.AsyncClient(timeout=GIS_MT_TIMEOUT_SEC, follow_redirects=False)
         try:
             cdn_base = await self._get_cdn_host(http)
             resp = await http.post(
@@ -211,7 +211,7 @@ class LocalModuleClient:
 
     async def check_code(self, datamatrix: str) -> tuple[bool, str, str, str | None, int | None]:
         own = self._client is None
-        http = self._client or httpx.AsyncClient(timeout=GIS_MT_TIMEOUT_SEC)
+        http = self._client or httpx.AsyncClient(timeout=GIS_MT_TIMEOUT_SEC, follow_redirects=False)
         auth_kw: dict[str, Any] = {"auth": (self.username, self.password)} if self.username else {}
         try:
             resp = await http.post(

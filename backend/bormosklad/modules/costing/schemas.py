@@ -9,7 +9,7 @@ from uuid import UUID  # noqa: TC003
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from bormosklad.core.money import MinorMoney, Qty  # noqa: TC001
+from bormosklad.core.money import MinorMoney, Qty
 
 CostingMethod = Literal["FIFO", "AVCO"]
 StockPolicy = Literal["STRICT_BLOCK", "PERMISSIVE"]
@@ -30,6 +30,8 @@ class CostLayerRead(BaseModel):
     initial_qty: Decimal
     remaining_qty: Decimal
     unit_cost_minor: MinorMoney
+    initial_cost_minor: MinorMoney = MinorMoney(0)
+    remaining_cost_minor: MinorMoney = MinorMoney(0)
 
 
 class CostBalanceSnapshot(BaseModel):
@@ -76,6 +78,7 @@ class MonthlyCheckpointRead(BaseModel):
     is_dirty: bool
     cutoff_moment: datetime
     cutoff_seq_id: int
+    last_outward_unit_cost_minor: MinorMoney = MinorMoney(0)
 
 
 class CostingPostingOutput(BaseModel):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from decimal import ROUND_CEILING, Decimal
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from bormosklad.core.db import fetch_all_sa, fetch_one_sa, tenant_tx
 from bormosklad.core.money import Qty
 from bormosklad.core.uuid7 import uuid7
-from bormosklad.modules.inventory.lots_slots import suggest_fefo_lots
 from bormosklad.modules.inventory.tables import reorder_rules_table
 
 if TYPE_CHECKING:
@@ -184,6 +183,68 @@ async def evaluate_reorder_rules(
         if not rows:
             return []
 
+        # Deduct open draft orders / moves / planned production tasks to avoid duplicate drafts.
+        pending_by_key: dict[tuple[UUID, UUID], Decimal] = {}
+        wh_ids = list({UUID(str(r["warehouse_id"])) for r in rows})
+        sku_ids = list({UUID(str(r["assortment_id"])) for r in rows})
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT
+                    CASE
+                        WHEN d.doc_type = 'move' THEN d.target_wh_id
+                        ELSE d.warehouse_id
+                    END AS wh_id,
+                    dl.assortment_id,
+                    SUM(dl.quantity) AS open_qty
+                FROM documents AS d
+                JOIN document_lines AS dl
+                  ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+                WHERE d.tenant_id = %s
+                  AND d.applicable = FALSE
+                  AND d.deleted_at IS NULL
+                  AND d.doc_type IN ('purchaseorder', 'move')
+                  AND (
+                    CASE WHEN d.doc_type = 'move' THEN d.target_wh_id ELSE d.warehouse_id END
+                  ) = ANY(%s)
+                  AND dl.assortment_id = ANY(%s)
+                GROUP BY 1, 2
+                """,
+                (tenant_id, wh_ids, sku_ids),
+            )
+            for pr in await cur.fetchall():
+                if pr["wh_id"] is not None:
+                    key = (UUID(str(pr["wh_id"])), UUID(str(pr["assortment_id"])))
+                    pending_by_key[key] = pending_by_key.get(key, Decimal("0")) + Decimal(
+                        pr["open_qty"]
+                    )
+
+            # Also deduct quantities from open production_tasks (PLANNED / IN_PROGRESS).
+            await cur.execute(
+                """
+                SELECT
+                    pt.target_wh_id AS wh_id,
+                    (prod->>'assortment_id')::uuid AS assortment_id,
+                    SUM((prod->>'quantity')::numeric * pt.volume) AS planned_qty
+                FROM production_tasks AS pt
+                JOIN processing_plans AS pp
+                  ON pp.tenant_id = pt.tenant_id AND pp.id = pt.plan_id
+                CROSS JOIN LATERAL jsonb_array_elements(pp.products_json) AS prod
+                WHERE pt.tenant_id = %s
+                  AND pt.status IN ('PLANNED', 'IN_PROGRESS')
+                  AND pt.target_wh_id = ANY(%s)
+                  AND (prod->>'assortment_id')::uuid = ANY(%s)
+                GROUP BY 1, 2
+                """,
+                (tenant_id, wh_ids, sku_ids),
+            )
+            for ptask in await cur.fetchall():
+                if ptask["wh_id"] is not None and ptask["assortment_id"] is not None:
+                    key = (UUID(str(ptask["wh_id"])), UUID(str(ptask["assortment_id"])))
+                    pending_by_key[key] = pending_by_key.get(key, Decimal("0")) + Decimal(
+                        ptask["planned_qty"]
+                    )
+
         items: list[ReorderEvaluationItem] = []
         buy_prices: dict[UUID, int] = {}
         for r in rows:
@@ -191,17 +252,19 @@ async def evaluate_reorder_rules(
             min_q = Decimal(r["min_qty"])
             max_q = Decimal(r["max_qty"])
             mult_q = Decimal(r["multiple_qty"])
-            raw_need = max_q - avail
+            wh_id = UUID(str(r["warehouse_id"]))
+            assort_id = UUID(str(r["assortment_id"]))
+            pending_q = pending_by_key.get((wh_id, assort_id), Decimal("0"))
+            raw_need = max_q - (avail + pending_q)
             if raw_need <= 0:
                 continue
             packs = (raw_need / mult_q).to_integral_value(rounding=ROUND_CEILING)
             order_qty = packs * mult_q
-            assort_id = UUID(str(r["assortment_id"]))
             buy_prices[assort_id] = int(r["buy_price_minor"])
             items.append(
                 ReorderEvaluationItem(
                     rule_id=UUID(str(r["id"])),
-                    warehouse_id=UUID(str(r["warehouse_id"])),
+                    warehouse_id=wh_id,
                     assortment_id=assort_id,
                     available_qty=avail,
                     min_qty=min_q,
@@ -385,6 +448,63 @@ async def build_wave_picking_list(
             )
             agg_rows = await cur.fetchall()
 
+        # Batch-load all lot/slot balances for warehouses & items in 1 query (no N+1).
+        slot_wh_ids = list({UUID(str(r["warehouse_id"])) for r in agg_rows})
+        slot_sku_ids = list({UUID(str(r["assortment_id"])) for r in agg_rows})
+        slots_by_wh_sku_lot: dict[tuple[UUID, UUID, UUID | None], list[dict[str, Any]]] = {}
+        slots_by_wh_sku: dict[tuple[UUID, UUID], list[dict[str, Any]]] = {}
+        if slot_wh_ids and slot_sku_ids:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT
+                        slsb.warehouse_id,
+                        slsb.assortment_id,
+                        slsb.lot_id,
+                        slsb.slot_id,
+                        slsb.stock_qty,
+                        COALESCE(ws.zone_name, '') AS zone_name,
+                        COALESCE(ws.sort_order, 0) AS sort_order,
+                        COALESCE(ws.name, '') AS slot_name
+                    FROM stock_lot_slot_balances AS slsb
+                    JOIN warehouse_slots AS ws
+                      ON ws.tenant_id = slsb.tenant_id AND ws.id = slsb.slot_id
+                    WHERE slsb.tenant_id = %s
+                      AND slsb.warehouse_id = ANY(%s)
+                      AND slsb.assortment_id = ANY(%s)
+                      AND slsb.stock_qty > 0
+                    ORDER BY ws.zone_name ASC, ws.sort_order ASC, ws.name ASC
+                    """,
+                    (tenant_id, slot_wh_ids, slot_sku_ids),
+                )
+                for sr in await cur.fetchall():
+                    s_wh = UUID(str(sr["warehouse_id"]))
+                    s_sku = UUID(str(sr["assortment_id"]))
+                    s_lot = UUID(str(sr["lot_id"])) if sr["lot_id"] is not None else None
+                    slots_by_wh_sku_lot.setdefault((s_wh, s_sku, s_lot), []).append(sr)
+                    slots_by_wh_sku.setdefault((s_wh, s_sku), []).append(sr)
+
+        # Batch-load open FEFO/FIFO cost layers for all (wh_id, sku_id) in 1 query (no N+1).
+        layers_by_wh_sku: dict[tuple[UUID, UUID], list[dict[str, Any]]] = {}
+        if slot_wh_ids and slot_sku_ids:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute(
+                    """
+                    SELECT warehouse_id, assortment_id, lot_id, remaining_qty
+                    FROM fifo_cost_layers
+                    WHERE tenant_id = %s
+                      AND warehouse_id = ANY(%s)
+                      AND assortment_id = ANY(%s)
+                      AND remaining_qty > 0
+                    ORDER BY warehouse_id, assortment_id,
+                             expiry_date ASC NULLS LAST, receipt_moment ASC, source_ledger_seq ASC
+                    """,
+                    (tenant_id, slot_wh_ids, slot_sku_ids),
+                )
+                for lr in await cur.fetchall():
+                    lkey = (UUID(str(lr["warehouse_id"])), UUID(str(lr["assortment_id"])))
+                    layers_by_wh_sku.setdefault(lkey, []).append(lr)
+
         wave_lines: list[WavePickLine] = []
         for row in agg_rows:
             wh_id = UUID(str(row["warehouse_id"]))
@@ -392,60 +512,28 @@ async def build_wave_picking_list(
             item_name = str(row["assortment_name"])
             total_qty = Decimal(row["total_qty"])
 
-            lot_picks = await suggest_fefo_lots(
-                conn,
-                tenant_id=tenant_id,
-                warehouse_id=wh_id,
-                assortment_id=item_id,
-                requested_qty=total_qty,
-            )
+            remaining_req = total_qty
+            lot_picks: list[tuple[UUID | None, Decimal]] = []
+            for lr in layers_by_wh_sku.get((wh_id, item_id), []):
+                if remaining_req <= Decimal("0"):
+                    break
+                avail_layer = Decimal(lr["remaining_qty"])
+                take_layer = min(remaining_req, avail_layer)
+                if take_layer > Decimal("0"):
+                    lot_id_val = UUID(str(lr["lot_id"])) if lr["lot_id"] is not None else None
+                    lot_picks.append((lot_id_val, take_layer))
+                    remaining_req -= take_layer
+            if remaining_req > Decimal("0"):
+                lot_picks.append((None, remaining_req))
             if not lot_picks:
                 lot_picks = [(None, total_qty)]
 
             for lot_id, pick_qty in lot_picks:
-                async with conn.cursor(row_factory=dict_row) as cur:
-                    if lot_id is not None:
-                        await cur.execute(
-                            """
-                            SELECT
-                                slsb.slot_id,
-                                slsb.stock_qty,
-                                COALESCE(ws.zone_name, '') AS zone_name,
-                                COALESCE(ws.sort_order, 0) AS sort_order,
-                                COALESCE(ws.name, '') AS slot_name
-                            FROM stock_lot_slot_balances AS slsb
-                            JOIN warehouse_slots AS ws
-                              ON ws.tenant_id = slsb.tenant_id AND ws.id = slsb.slot_id
-                            WHERE slsb.tenant_id = %s
-                              AND slsb.warehouse_id = %s
-                              AND slsb.assortment_id = %s
-                              AND slsb.lot_id = %s
-                              AND slsb.stock_qty > 0
-                            ORDER BY ws.zone_name ASC, ws.sort_order ASC, ws.name ASC
-                            """,
-                            (tenant_id, wh_id, item_id, lot_id),
-                        )
-                    else:
-                        await cur.execute(
-                            """
-                            SELECT
-                                slsb.slot_id,
-                                slsb.stock_qty,
-                                COALESCE(ws.zone_name, '') AS zone_name,
-                                COALESCE(ws.sort_order, 0) AS sort_order,
-                                COALESCE(ws.name, '') AS slot_name
-                            FROM stock_lot_slot_balances AS slsb
-                            JOIN warehouse_slots AS ws
-                              ON ws.tenant_id = slsb.tenant_id AND ws.id = slsb.slot_id
-                            WHERE slsb.tenant_id = %s
-                              AND slsb.warehouse_id = %s
-                              AND slsb.assortment_id = %s
-                              AND slsb.stock_qty > 0
-                            ORDER BY ws.zone_name ASC, ws.sort_order ASC, ws.name ASC
-                            """,
-                            (tenant_id, wh_id, item_id),
-                        )
-                    slot_rows = await cur.fetchall()
+                slot_rows = (
+                    slots_by_wh_sku_lot.get((wh_id, item_id, lot_id), [])
+                    if lot_id is not None
+                    else slots_by_wh_sku.get((wh_id, item_id), [])
+                )
 
                 if not slot_rows:
                     wave_lines.append(

@@ -154,55 +154,32 @@ async def post_costing_moves(
             )
             if move.inward_total_cost_minor is not None and effective_qty == move.qty:
                 total_cost = move.inward_total_cost_minor
+            elif move.inward_total_cost_minor is not None and effective_qty > 0:
+                eff_scaled = qty_to_scaled_int(effective_qty)
+                mv_scaled = qty_to_scaled_int(move.qty)
+                total_cost = MinorMoney(
+                    (int(move.inward_total_cost_minor) * eff_scaled) // mv_scaled
+                )
             else:
                 total_cost = calc_line_cost_minor(effective_qty, unit_cost)
 
             if costing_method == "FIFO" and effective_qty > 0:
                 seq = ledger_seq_by_line[move.doc_line_id]
-                base_cost = calc_line_cost_minor(effective_qty, unit_cost)
-                rem = int(total_cost) - int(base_cost)
-                if rem != 0 and effective_qty > Decimal("1"):
-                    main_qty = effective_qty - Decimal("1")
-                    await repository.insert_cost_layer(
-                        conn,
-                        tenant_id=tenant_id,
-                        warehouse_id=move.warehouse_id,
-                        assortment_id=move.assortment_id,
-                        lot_id=move.lot_id,
-                        expiry_date=move.expiry_date,
-                        source_ledger_seq=seq,
-                        receipt_moment=moment,
-                        initial_qty=main_qty,
-                        remaining_qty=main_qty,
-                        unit_cost_minor=unit_cost,
-                    )
-                    await repository.insert_cost_layer(
-                        conn,
-                        tenant_id=tenant_id,
-                        warehouse_id=move.warehouse_id,
-                        assortment_id=move.assortment_id,
-                        lot_id=move.lot_id,
-                        expiry_date=move.expiry_date,
-                        source_ledger_seq=seq,
-                        receipt_moment=moment,
-                        initial_qty=Decimal("1"),
-                        remaining_qty=Decimal("1"),
-                        unit_cost_minor=MinorMoney(unit_cost + rem),
-                    )
-                else:
-                    await repository.insert_cost_layer(
-                        conn,
-                        tenant_id=tenant_id,
-                        warehouse_id=move.warehouse_id,
-                        assortment_id=move.assortment_id,
-                        lot_id=move.lot_id,
-                        expiry_date=move.expiry_date,
-                        source_ledger_seq=seq,
-                        receipt_moment=moment,
-                        initial_qty=effective_qty,
-                        remaining_qty=effective_qty,
-                        unit_cost_minor=unit_cost,
-                    )
+                await repository.insert_cost_layer(
+                    conn,
+                    tenant_id=tenant_id,
+                    warehouse_id=move.warehouse_id,
+                    assortment_id=move.assortment_id,
+                    lot_id=move.lot_id,
+                    expiry_date=move.expiry_date,
+                    source_ledger_seq=seq,
+                    receipt_moment=moment,
+                    initial_qty=effective_qty,
+                    remaining_qty=effective_qty,
+                    unit_cost_minor=unit_cost,
+                    initial_cost_minor=total_cost,
+                    remaining_cost_minor=total_cost,
+                )
 
             bal.stock_qty = bal.stock_qty + move.qty
             bal.total_cost_minor = MinorMoney(bal.total_cost_minor + total_cost)
@@ -251,24 +228,23 @@ async def post_costing_moves(
         )
         to_consume = move.qty
         total_consumed_cost = 0
-        remaining_layers_cost = 0
-        layer_updates: list[tuple[UUID, Decimal]] = []
+        layer_updates: list[tuple[UUID, Decimal, MinorMoney]] = []
         for layer in layers:
             if to_consume <= 0:
-                remaining_layers_cost += calc_line_cost_minor(
-                    layer.remaining_qty, layer.unit_cost_minor
-                )
-                continue
+                break
             take = min(to_consume, layer.remaining_qty)
+            old_rem_cost = int(layer.remaining_cost_minor)
+            if take == layer.remaining_qty:
+                layer_cost = old_rem_cost
+            else:
+                old_scaled = qty_to_scaled_int(layer.remaining_qty)
+                take_scaled = qty_to_scaled_int(take)
+                layer_cost = (old_rem_cost * take_scaled) // old_scaled
             new_remaining = layer.remaining_qty - take
-            layer_cost = calc_line_cost_minor(
-                layer.remaining_qty, layer.unit_cost_minor
-            ) - calc_line_cost_minor(new_remaining, layer.unit_cost_minor)
+            new_rem_cost = MinorMoney(old_rem_cost - layer_cost)
 
             total_consumed_cost += layer_cost
-            layer_updates.append((layer.id, new_remaining))
-            if new_remaining > 0:
-                remaining_layers_cost += calc_line_cost_minor(new_remaining, layer.unit_cost_minor)
+            layer_updates.append((layer.id, new_remaining, new_rem_cost))
             to_consume = to_consume - take
         if layer_updates:
             await repository.update_layer_remaining_qtys_batch(conn, tenant_id, layer_updates)

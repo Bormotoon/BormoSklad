@@ -8,7 +8,7 @@ from uuid import UUID
 import httpx
 import sqlalchemy as sa
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from bormosklad.api.v2.deps import (
@@ -474,7 +474,7 @@ async def api_sync_cbr_rates(
     if payload is not None and payload.xml_content:
         xml_bytes = payload.xml_content.encode("utf-8")
     else:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
             resp = await client.get("https://www.cbr.ru/scripts/XML_daily.asp")
             resp.raise_for_status()
             xml_bytes = resp.content
@@ -608,3 +608,42 @@ async def api_delete_assortment_image(
     )
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+
+
+@router.get(
+    "/files/{file_id}/download",
+    dependencies=[Depends(require_scope("catalog:read"))],
+)
+async def api_download_entity_file(
+    file_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> StreamingResponse:
+    import io
+    import re
+
+    from bormosklad.modules.catalog.files_service import get_entity_file_bytes
+
+    res = await get_entity_file_bytes(pool, auth.tenant_id, file_id)
+    if res is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
+    meta, raw = res
+    if meta.entity_type not in (
+        "product",
+        "variant",
+        "bundle",
+        "service",
+        "consignment",
+        "assortment",
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", meta.filename).strip("_") or "file"
+    return StreamingResponse(
+        io.BytesIO(raw),
+        media_type=meta.content_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "ETag": f'"{meta.sha256_hex}"',
+            "Content-Length": str(len(raw)),
+        },
+    )

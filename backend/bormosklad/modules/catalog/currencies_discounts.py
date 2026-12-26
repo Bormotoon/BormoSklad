@@ -113,8 +113,13 @@ class BonusTransactionRead(BaseModel):
     created_at: datetime
 
 
+MAX_CBR_XML_BYTES = 5 * 1024 * 1024
+
+
 def parse_cbr_daily_xml(xml_bytes: bytes) -> list[tuple[str, int, Decimal]]:
     """Parse Central Bank of Russia daily FX XML (`windows-1251` or `utf-8`) without floats."""
+    if len(xml_bytes) > MAX_CBR_XML_BYTES:
+        raise ValueError(f"CBR FX XML exceeds maximum allowed size ({MAX_CBR_XML_BYTES} bytes)")
     root = DefusedET.fromstring(xml_bytes)
     results: list[tuple[str, int, Decimal]] = []
     for valute in root.findall("Valute"):

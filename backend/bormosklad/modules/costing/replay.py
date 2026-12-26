@@ -37,6 +37,7 @@ async def replay_sku_from_checkpoint(
     tenant_id: UUID,
     warehouse_id: UUID,
     assortment_id: UUID,
+    cascade_depth: int = 0,
 ) -> int:
     """Replay active `stock_ledger` movements via `bormosklad_core` and batch-update PG18.
 
@@ -46,19 +47,21 @@ async def replay_sku_from_checkpoint(
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
-            SELECT t.costing_method, a.tracking_type, sb.recalc_from
+            SELECT t.costing_method, a.tracking_type, sb.recalc_from, sb.recalc_version,
+                   w.is_fbo_mirror
             FROM tenants AS t
             JOIN assortment AS a ON a.tenant_id = t.id AND a.id = %s
+            JOIN warehouses AS w ON w.tenant_id = t.id AND w.id = %s
             JOIN stock_balances AS sb
               ON sb.tenant_id = t.id
-             AND sb.warehouse_id = %s
+             AND sb.warehouse_id = w.id
              AND sb.assortment_id = a.id
             WHERE t.id = %s
             """,
             (assortment_id, warehouse_id, tenant_id),
         )
         meta = await cur.fetchone()
-        if meta is None:
+        if meta is None or bool(meta.get("is_fbo_mirror")):
             return 0
 
         costing_method: str = meta["costing_method"]
@@ -107,30 +110,34 @@ async def replay_sku_from_checkpoint(
 
         init_last_outward_unit_cost_minor = 0
         if checkpoint is not None:
-            await cur.execute(
-                """
-                SELECT computed_cost_minor, qty_delta
-                FROM stock_ledger
-                WHERE tenant_id = %s
-                  AND warehouse_id = %s
-                  AND assortment_id = %s
-                  AND is_active = TRUE
-                  AND direction = -1
-                  AND has_negative_cost = FALSE
-                  AND qty_delta > 0
-                  AND (moment, seq_id) <= (%s, %s)
-                ORDER BY moment DESC, seq_id DESC
-                LIMIT 1
-                """,
-                (tenant_id, warehouse_id, assortment_id, cutoff_moment, cutoff_seq_id),
-            )
-            last_out_row = await cur.fetchone()
-            if last_out_row is not None:
-                out_qty_scaled = qty_to_scaled_int(Decimal(last_out_row["qty_delta"]))
-                if out_qty_scaled > 0:
-                    init_last_outward_unit_cost_minor = (
-                        int(last_out_row["computed_cost_minor"]) * QTY_SCALE
-                    ) // out_qty_scaled
+            cp_last_uc = int(checkpoint.last_outward_unit_cost_minor or 0)
+            if cp_last_uc > 0:
+                init_last_outward_unit_cost_minor = cp_last_uc
+            else:
+                await cur.execute(
+                    """
+                    SELECT computed_cost_minor, qty_delta
+                    FROM stock_ledger
+                    WHERE tenant_id = %s
+                      AND warehouse_id = %s
+                      AND assortment_id = %s
+                      AND is_active = TRUE
+                      AND direction = -1
+                      AND has_negative_cost = FALSE
+                      AND qty_delta > 0
+                      AND (moment, seq_id) <= (%s, %s)
+                    ORDER BY moment DESC, seq_id DESC
+                    LIMIT 1
+                    """,
+                    (tenant_id, warehouse_id, assortment_id, cutoff_moment, cutoff_seq_id),
+                )
+                last_out_row = await cur.fetchone()
+                if last_out_row is not None:
+                    out_qty_scaled = qty_to_scaled_int(Decimal(last_out_row["qty_delta"]))
+                    if out_qty_scaled > 0:
+                        init_last_outward_unit_cost_minor = (
+                            int(last_out_row["computed_cost_minor"]) * QTY_SCALE
+                        ) // out_qty_scaled
 
     lot_by_seq: dict[int, UUID | None] = {}
     init_qty_by_seq: dict[int, Decimal] = {}
@@ -169,6 +176,17 @@ async def replay_sku_from_checkpoint(
                 for layer in checkpoint.open_layers_state
             ]
             layer_costs = [int(layer["unit_cost_minor"]) for layer in checkpoint.open_layers_state]
+            layer_init_costs = [
+                (qty_to_scaled_int(init_q) * unit_c) // QTY_SCALE
+                for init_q, unit_c in zip(layer_init_qtys, layer_costs, strict=True)
+            ]
+            layer_rem_costs = [
+                int(layer["remaining_cost_minor"])
+                if layer.get("remaining_cost_minor") is not None
+                else (int(layer["remaining_qty_scaled"]) * int(layer["unit_cost_minor"]))
+                // 1_000_000
+                for layer in checkpoint.open_layers_state
+            ]
             layer_expiries = [
                 (_EPOCH_DATE + timedelta(days=int(layer["expiry_date_days"])))
                 if layer.get("expiry_date_days") is not None
@@ -179,15 +197,21 @@ async def replay_sku_from_checkpoint(
                 """
                 INSERT INTO fifo_cost_layers (
                     id, tenant_id, warehouse_id, assortment_id, lot_id, expiry_date,
-                    source_ledger_seq, receipt_moment, initial_qty, remaining_qty, unit_cost_minor
+                    source_ledger_seq, receipt_moment, initial_qty, remaining_qty,
+                    unit_cost_minor, initial_cost_minor, remaining_cost_minor
                 )
                 SELECT
                     v.id, %s, %s, %s, v.lot_id, v.expiry_date,
-                    v.seq_id, v.moment, v.init_qty, v.rem_qty, v.unit_cost
+                    v.seq_id, v.moment, v.init_qty, v.rem_qty,
+                    v.unit_cost, v.init_cost, v.rem_cost
                 FROM unnest(
                     %s::uuid[], %s::uuid[], %s::date[], %s::bigint[], %s::timestamptz[],
-                    %s::numeric(18,6)[], %s::numeric(18,6)[], %s::bigint[]
-                ) AS v(id, lot_id, expiry_date, seq_id, moment, init_qty, rem_qty, unit_cost)
+                    %s::numeric(18,6)[], %s::numeric(18,6)[],
+                    %s::bigint[], %s::bigint[], %s::bigint[]
+                ) AS v(
+                    id, lot_id, expiry_date, seq_id, moment,
+                    init_qty, rem_qty, unit_cost, init_cost, rem_cost
+                )
                 """,
                 (
                     tenant_id,
@@ -201,6 +225,8 @@ async def replay_sku_from_checkpoint(
                     layer_init_qtys,
                     layer_rem_qtys,
                     layer_costs,
+                    layer_init_costs,
+                    layer_rem_costs,
                 ),
             )
         bal_qty = checkpoint.balance_qty if checkpoint is not None else Decimal("0")
@@ -246,6 +272,11 @@ async def replay_sku_from_checkpoint(
                     expiry_date_days=(
                         int(layer["expiry_date_days"])
                         if layer.get("expiry_date_days") is not None
+                        else None
+                    ),
+                    remaining_cost_minor=(
+                        int(layer["remaining_cost_minor"])
+                        if layer.get("remaining_cost_minor") is not None
                         else None
                     ),
                 )
@@ -463,21 +494,42 @@ async def replay_sku_from_checkpoint(
                     cascade_targets[key] = mom
 
         # Enqueue follow-up repost_sku without locking target_wh_id (prevents AB-BA deadlock).
-        for (t_wh, t_sku), mom in cascade_targets.items():
-            lock_key = f"repost:{tenant_id}:{t_wh}:{t_sku}"
-            await enqueue_task(
-                conn,
-                queue_name="costing",
-                task_name="costing.repost_sku",
-                args={
-                    "tenant_id": str(tenant_id),
-                    "warehouse_id": str(t_wh),
-                    "assortment_id": str(t_sku),
-                    "recalc_from": mom.isoformat(),
-                },
-                lock=lock_key,
-                queueing_lock=lock_key,
+        if cascade_depth >= 16:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "move cascade depth limit (%d) reached for tenant=%s wh=%s sku=%s; stopping",
+                cascade_depth,
+                tenant_id,
+                warehouse_id,
+                assortment_id,
             )
+        else:
+            for (t_wh, t_sku), mom in cascade_targets.items():
+                await conn.execute(
+                    """
+                    UPDATE stock_balances
+                    SET recalc_from = COALESCE(LEAST(recalc_from, %s), %s),
+                        recalc_version = recalc_version + 1
+                    WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                    """,
+                    (mom, mom, tenant_id, t_wh, t_sku),
+                )
+                lock_key = f"repost:{tenant_id}:{t_wh}:{t_sku}"
+                await enqueue_task(
+                    conn,
+                    queue_name="costing",
+                    task_name="costing.repost_sku",
+                    args={
+                        "tenant_id": str(tenant_id),
+                        "warehouse_id": str(t_wh),
+                        "assortment_id": str(t_sku),
+                        "recalc_from": mom.isoformat(),
+                        "cascade_depth": cascade_depth + 1,
+                    },
+                    lock=lock_key,
+                    queueing_lock=lock_key,
+                )
 
     # Rebuild open FIFO/FEFO layers from Rust replay output.
     await conn.execute(
@@ -502,6 +554,16 @@ async def replay_sku_from_checkpoint(
             scaled_int_to_qty(layer.remaining_qty_scaled) for layer in replay.remaining_layers
         ]
         layer_costs = [layer.unit_cost_minor for layer in replay.remaining_layers]
+        layer_init_costs = [
+            (qty_to_scaled_int(init_q) * unit_c) // QTY_SCALE
+            for init_q, unit_c in zip(layer_init_qtys, layer_costs, strict=True)
+        ]
+        layer_rem_costs = [
+            int(layer.remaining_cost_minor)
+            if layer.remaining_cost_minor is not None
+            else (layer.remaining_qty_scaled * layer.unit_cost_minor) // 1_000_000
+            for layer in replay.remaining_layers
+        ]
         layer_expiries = [
             (_EPOCH_DATE + timedelta(days=layer.expiry_date_days))
             if layer.expiry_date_days is not None
@@ -512,15 +574,21 @@ async def replay_sku_from_checkpoint(
             """
             INSERT INTO fifo_cost_layers (
                 id, tenant_id, warehouse_id, assortment_id, lot_id, expiry_date,
-                source_ledger_seq, receipt_moment, initial_qty, remaining_qty, unit_cost_minor
+                source_ledger_seq, receipt_moment, initial_qty, remaining_qty,
+                unit_cost_minor, initial_cost_minor, remaining_cost_minor
             )
             SELECT
                 v.id, %s, %s, %s, v.lot_id, v.expiry_date,
-                v.seq_id, v.moment, v.init_qty, v.rem_qty, v.unit_cost
+                v.seq_id, v.moment, v.init_qty, v.rem_qty,
+                v.unit_cost, v.init_cost, v.rem_cost
             FROM unnest(
                 %s::uuid[], %s::uuid[], %s::date[], %s::bigint[], %s::timestamptz[],
-                %s::numeric(18,6)[], %s::numeric(18,6)[], %s::bigint[]
-            ) AS v(id, lot_id, expiry_date, seq_id, moment, init_qty, rem_qty, unit_cost)
+                %s::numeric(18,6)[], %s::numeric(18,6)[],
+                %s::bigint[], %s::bigint[], %s::bigint[]
+            ) AS v(
+                id, lot_id, expiry_date, seq_id, moment,
+                init_qty, rem_qty, unit_cost, init_cost, rem_cost
+            )
             """,
             (
                 tenant_id,
@@ -534,12 +602,15 @@ async def replay_sku_from_checkpoint(
                 layer_init_qtys,
                 layer_qtys,
                 layer_costs,
+                layer_init_costs,
+                layer_rem_costs,
             ),
         )
 
     final_qty = (checkpoint.balance_qty if checkpoint is not None else Decimal("0")) + net_qty_delta
     final_cost = MinorMoney(replay.final_cost_minor)
     last_moment = ledger_rows[-1]["moment"]
+    start_recalc_version = int(meta.get("recalc_version") or 0)
     await conn.execute(
         """
         UPDATE stock_balances
@@ -547,10 +618,18 @@ async def replay_sku_from_checkpoint(
             stock_qty = %s,
             total_cost_minor = %s,
             last_moment = %s,
-            recalc_from = NULL
+            recalc_from = CASE WHEN recalc_version = %s THEN NULL ELSE recalc_from END
         WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
         """,
-        (final_qty, final_cost, last_moment, tenant_id, warehouse_id, assortment_id),
+        (
+            final_qty,
+            final_cost,
+            last_moment,
+            start_recalc_version,
+            tenant_id,
+            warehouse_id,
+            assortment_id,
+        ),
     )
 
     # Clear dirty flags on checkpoints that have now been replayed past.

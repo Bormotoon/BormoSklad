@@ -52,7 +52,14 @@ async def build_olap_profit_mart(
                                 THEN (100 + dl.vat_rate) / 100.0
                                 ELSE 1.0
                               END
-                            * d.currency_rate
+                            * (CASE
+                                WHEN cur.id IS NOT NULL AND cur.multiplicity > 0 THEN
+                                    CASE WHEN cur.is_indirect AND d.currency_rate > 0
+                                         THEN (1.0 / d.currency_rate) * cur.multiplicity
+                                         ELSE d.currency_rate / cur.multiplicity
+                                    END
+                                ELSE d.currency_rate
+                              END)
                         )::bigint
                     ELSE
                         -ROUND(
@@ -62,7 +69,14 @@ async def build_olap_profit_mart(
                                 THEN (100 + dl.vat_rate) / 100.0
                                 ELSE 1.0
                               END
-                            * d.currency_rate
+                            * (CASE
+                                WHEN cur.id IS NOT NULL AND cur.multiplicity > 0 THEN
+                                    CASE WHEN cur.is_indirect AND d.currency_rate > 0
+                                         THEN (1.0 / d.currency_rate) * cur.multiplicity
+                                         ELSE d.currency_rate / cur.multiplicity
+                                    END
+                                ELSE d.currency_rate
+                              END)
                         )::bigint
                     END
                 ), 0) AS revenue_minor,
@@ -72,6 +86,8 @@ async def build_olap_profit_mart(
                 ), 0) AS cogs_minor
             FROM documents AS d
             JOIN document_lines AS dl ON dl.tenant_id = d.tenant_id AND dl.document_id = d.id
+            LEFT JOIN currencies AS cur
+              ON cur.tenant_id = d.tenant_id AND cur.code = d.currency_code
             WHERE d.tenant_id = %s
               AND d.applicable = TRUE
               AND d.deleted_at IS NULL

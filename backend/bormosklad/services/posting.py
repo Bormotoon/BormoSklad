@@ -30,7 +30,6 @@ from bormosklad.modules.docs import repository as docs_repo
 from bormosklad.modules.docs.scenarios import run_matching_scenarios
 from bormosklad.modules.docs.schemas import (
     DocumentCreate,
-    DocumentLineCreate,
     DocumentLineRead,
     DocumentRead,
     DocumentUpdate,
@@ -154,6 +153,29 @@ async def update_document_in_tx(
         if "applicable" in payload.model_fields_set and payload.applicable is not None
         else current.applicable
     )
+
+    if current.applicable and target_applicable:
+        _metadata_only = {
+            "state_id",
+            "doc_number",
+            "external_code",
+            "owner_id",
+            "shared",
+            "project_id",
+        }
+        if current.doc_type not in (
+            "commissionreportin",
+            "commissionreportout",
+            "pricelist",
+            "processing",
+        ):
+            _metadata_only.add("attributes_json")
+        changed_fields = payload.model_fields_set - {"applicable"}
+        if changed_fields and changed_fields.issubset(_metadata_only):
+            updated_meta = await docs_repo.update_document_fields(
+                conn, tenant_id, document_id, payload
+            )
+            return updated_meta
 
     if current.applicable:
         await unpost_document_in_tx(conn, tenant_id, current, disable_webhooks=disable_webhooks)
@@ -328,6 +350,18 @@ async def post_document_in_tx(
 ) -> None:
     """Post a document inside an active `tenant_tx`."""
     t0 = time.monotonic_ns()
+    check_wh_ids = [w for w in (doc.warehouse_id, doc.target_wh_id) if w is not None]
+    if check_wh_ids:
+        cur_fbo = await conn.execute(
+            "SELECT 1 FROM warehouses "
+            "WHERE tenant_id = %s AND id = ANY(%s) AND is_fbo_mirror IS TRUE LIMIT 1",
+            (tenant_id, check_wh_ids),
+        )
+        if await cur_fbo.fetchone() is not None:
+            raise BormoSkladError(
+                "Cannot post manual stock documents to an FBO mirror warehouse",
+                code=3045,
+            )
     if doc.doc_type == "inventory":
         await _post_inventory_document(conn, tenant_id, doc)
         await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
@@ -394,8 +428,12 @@ async def post_document_in_tx(
 
     if doc.doc_type == "commissionreportout":
         if doc.counterparty_id is not None:
+            eff_rate = await _effective_currency_rate_in_tx(conn, tenant_id, doc)
             await _adjust_counterparty_balance_in_tx(
-                conn, tenant_id, doc.counterparty_id, -_commission_net_delta_minor(doc)
+                conn,
+                tenant_id,
+                doc.counterparty_id,
+                _doc_counterparty_balance_delta_minor(doc, effective_rate=eff_rate),
             )
         await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
         await run_matching_scenarios(
@@ -446,6 +484,13 @@ async def post_document_in_tx(
     }
     expanded = await _expand_lines_for_posting(conn, tenant_id, doc)
     if not expanded:
+        if doc.counterparty_id is not None:
+            eff_rate = await _effective_currency_rate_in_tx(conn, tenant_id, doc)
+            cp_delta = _doc_counterparty_balance_delta_minor(doc, effective_rate=eff_rate)
+            if cp_delta != 0:
+                await _adjust_counterparty_balance_in_tx(
+                    conn, tenant_id, doc.counterparty_id, cp_delta
+                )
         await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
         await run_matching_scenarios(
             conn,
@@ -526,10 +571,13 @@ async def post_document_in_tx(
             costing_method,
             stock_policy,
         )
-        if doc.doc_type == "commissionreportin" and doc.counterparty_id is not None:
-            await _adjust_counterparty_balance_in_tx(
-                conn, tenant_id, doc.counterparty_id, _commission_net_delta_minor(doc)
-            )
+        if doc.counterparty_id is not None:
+            eff_rate = await _effective_currency_rate_in_tx(conn, tenant_id, doc)
+            cp_delta = _doc_counterparty_balance_delta_minor(doc, effective_rate=eff_rate)
+            if cp_delta != 0:
+                await _adjust_counterparty_balance_in_tx(
+                    conn, tenant_id, doc.counterparty_id, cp_delta
+                )
 
     await docs_repo.set_document_applicable(conn, tenant_id, doc.id, applicable=True)
     affected_items = list({item_id for _, item_id, _, _, _ in expanded})
@@ -1186,6 +1234,60 @@ def _commission_net_delta_minor(doc: DocumentRead) -> int:
     return int(doc.sum_minor) - commission_minor
 
 
+async def _effective_currency_rate_in_tx(
+    conn: AsyncConnection, tenant_id: UUID, doc: DocumentRead
+) -> Decimal:
+    raw_rate = doc.currency_rate if doc.currency_rate and doc.currency_rate > 0 else Decimal("1")
+    cur = await conn.execute(
+        "SELECT multiplicity, is_indirect FROM currencies WHERE tenant_id = %s AND code = %s",
+        (tenant_id, doc.currency_code),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return raw_rate
+    mult = Decimal(int(row[0] or 1))
+    is_indirect = bool(row[1])
+    if mult <= 0:
+        return raw_rate
+    if is_indirect:
+        return (Decimal("1") / raw_rate) * mult
+    return raw_rate / mult
+
+
+def _doc_counterparty_balance_delta_minor(
+    doc: DocumentRead, *, effective_rate: Decimal | None = None
+) -> int:
+    """Return signed counterparty_balances delta ('debt of counterparty to us').
+
+    + : demand, retaildemand, purchasereturn, commissionreportin (net)
+    - : supply, salesreturn, retailsalesreturn, commissionreportout (net)
+    """
+    if effective_rate is not None:
+        rate = effective_rate
+    else:
+        rate = doc.currency_rate if doc.currency_rate and doc.currency_rate > 0 else Decimal("1")
+    base_sum = int(
+        (Decimal(int(doc.sum_minor)) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
+    if doc.doc_type in ("demand", "retaildemand", "purchasereturn"):
+        return base_sum
+    if doc.doc_type in ("supply", "salesreturn", "retailsalesreturn"):
+        return -base_sum
+    if doc.doc_type == "commissionreportin":
+        return int(
+            (Decimal(_commission_net_delta_minor(doc)) * rate).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+    if doc.doc_type == "commissionreportout":
+        return -int(
+            (Decimal(_commission_net_delta_minor(doc)) * rate).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+    return 0
+
+
 async def _adjust_counterparty_balance_in_tx(
     conn: AsyncConnection,
     tenant_id: UUID,
@@ -1529,8 +1631,12 @@ async def unpost_document_in_tx(
 
     if doc.doc_type == "commissionreportout":
         if doc.counterparty_id is not None:
+            eff_rate = await _effective_currency_rate_in_tx(conn, tenant_id, doc)
             await _adjust_counterparty_balance_in_tx(
-                conn, tenant_id, doc.counterparty_id, _commission_net_delta_minor(doc)
+                conn,
+                tenant_id,
+                doc.counterparty_id,
+                -_doc_counterparty_balance_delta_minor(doc, effective_rate=eff_rate),
             )
         await docs_repo.set_document_applicable(
             conn, tenant_id, doc.id, applicable=False, bump_revision=True
@@ -1725,10 +1831,13 @@ async def unpost_document_in_tx(
         (tenant_id, doc.id),
     )
 
-    if doc.doc_type == "commissionreportin" and doc.counterparty_id is not None:
-        await _adjust_counterparty_balance_in_tx(
-            conn, tenant_id, doc.counterparty_id, -_commission_net_delta_minor(doc)
-        )
+    if doc.counterparty_id is not None:
+        eff_rate = await _effective_currency_rate_in_tx(conn, tenant_id, doc)
+        cp_delta = _doc_counterparty_balance_delta_minor(doc, effective_rate=eff_rate)
+        if cp_delta != 0:
+            await _adjust_counterparty_balance_in_tx(
+                conn, tenant_id, doc.counterparty_id, -cp_delta
+            )
 
     await docs_repo.set_document_applicable(
         conn, tenant_id, doc.id, applicable=False, bump_revision=True
@@ -1767,20 +1876,42 @@ async def _post_inventory_document(
         if line.slot_id is not None:
             cur_slot = await conn.execute(
                 """
-                SELECT COALESCE(SUM(qty), 0)
-                FROM stock_lot_slot_balances
+                SELECT COALESCE(SUM(direction * qty_delta), 0)
+                FROM stock_ledger
                 WHERE tenant_id = %s
                   AND warehouse_id = %s
                   AND assortment_id = %s
                   AND slot_id = %s
                   AND lot_id IS NOT DISTINCT FROM %s
+                  AND moment <= %s
+                  AND is_active = TRUE
                 """,
-                (tenant_id, doc.warehouse_id, line.assortment_id, line.slot_id, line.lot_id),
+                (
+                    tenant_id,
+                    doc.warehouse_id,
+                    line.assortment_id,
+                    line.slot_id,
+                    line.lot_id,
+                    doc.moment,
+                ),
             )
             slot_row = await cur_slot.fetchone()
             expected_qty = Decimal(slot_row[0]) if slot_row is not None else Decimal("0")
         else:
-            expected_qty = locked[(doc.warehouse_id, line.assortment_id)].stock_qty
+            cur_led = await conn.execute(
+                """
+                SELECT COALESCE(SUM(direction * qty_delta), 0)
+                FROM stock_ledger
+                WHERE tenant_id = %s
+                  AND warehouse_id = %s
+                  AND assortment_id = %s
+                  AND moment <= %s
+                  AND is_active = TRUE
+                """,
+                (tenant_id, doc.warehouse_id, line.assortment_id, doc.moment),
+            )
+            led_row = await cur_led.fetchone()
+            expected_qty = Decimal(led_row[0]) if led_row is not None else Decimal("0")
 
         delta = line.quantity - expected_qty
         if delta == Decimal("0"):
@@ -2206,118 +2337,33 @@ async def execute_production_task(
     *,
     mode: str = "weighted",
 ) -> ProductionTaskRead:
-    """Execute a production task atomically: consume materials, allocate cost, produce outputs."""
+    """Execute a production task atomically via a single unified `processing` document."""
     async with tenant_tx(pool, tenant_id) as conn:
         bundle = await get_production_task_bundle_in_tx(conn, tenant_id, task_id)
         if bundle is None:
             raise BormoSkladError(f"Production task {task_id} not found", code=3060)
-        task, plan, labor_sum = bundle
+        task, plan, _labor_sum = bundle
         if task.status == "DONE":
             return task
 
-        all_mrp_keys: list[tuple[UUID, UUID]] = [
-            (task.warehouse_id, UUID(str(mat["assortment_id"]))) for mat in plan.materials_json
-        ] + [(task.target_wh_id, UUID(str(prod["assortment_id"]))) for prod in plan.products_json]
-        if all_mrp_keys:
-            await lock_stock_balances(conn, tenant_id, all_mrp_keys)
-
-        mat_lines: list[DocumentLineCreate] = []
-        for mat in plan.materials_json:
-            qty = Qty(Decimal(str(mat["quantity"])) * task.volume)
-            mat_lines.append(
-                DocumentLineCreate(
-                    assortment_id=UUID(str(mat["assortment_id"])),
-                    quantity=qty,
-                    price_minor=MinorMoney(0),
-                )
-            )
-
-        total_input_cost = MinorMoney(0)
-        if mat_lines:
-            loss_doc = await create_document_in_tx(
-                conn,
-                tenant_id,
-                DocumentCreate(
-                    doc_type="loss",
-                    doc_number=f"MRP-OUT-{str(task.id)[:8]}",
-                    applicable=True,
-                    organization_id=task.organization_id,
-                    warehouse_id=task.warehouse_id,
-                    positions=mat_lines,
-                ),
-            )
-            # If any material balance was dirty/backdated, replay synchronously before reading cost.
-            cur_dirty = await conn.execute(
-                """
-                SELECT assortment_id
-                FROM stock_balances
-                WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = ANY(%s)
-                  AND recalc_from IS NOT NULL
-                """,
-                (tenant_id, task.warehouse_id, [ln.assortment_id for ln in mat_lines]),
-            )
-            dirty_skus = [r[0] for r in await cur_dirty.fetchall()]
-            if dirty_skus:
-                from bormosklad.modules.costing.replay import replay_sku_from_checkpoint
-
-                for d_sku in sorted(set(dirty_skus)):
-                    await replay_sku_from_checkpoint(
-                        conn,
-                        tenant_id=tenant_id,
-                        warehouse_id=task.warehouse_id,
-                        assortment_id=d_sku,
-                    )
-                reloaded = await docs_repo.get_document_by_id(conn, tenant_id, loss_doc.id)
-                if reloaded is not None:
-                    loss_doc = reloaded
-            total_input_cost = MinorMoney(
-                sum(int(ln.computed_cost_minor) for ln in loss_doc.positions)
-            )
-
-        total_overhead = MinorMoney(int(plan.processing_overhead_minor) + int(labor_sum))
-        output_qtys: list[Decimal] = [
-            Decimal(str(p["quantity"])) * task.volume for p in plan.products_json
-        ]
-        weight_coeffs = [int(p.get("cost_weight", 100)) for p in plan.products_json]
-        alloc_mode = "remap_equal" if mode == "remap_equal" else "weighted"
-        allocated = allocate_processing_output_costs(
-            total_input_cost,
-            total_overhead,
-            output_qtys,
-            weight_coeffs,
-            mode=alloc_mode,
+        await create_document_in_tx(
+            conn,
+            tenant_id,
+            DocumentCreate(
+                doc_type="processing",
+                doc_number=f"MRP-{str(task.id)[:8]}",
+                applicable=True,
+                organization_id=task.organization_id,
+                warehouse_id=task.warehouse_id,
+                target_wh_id=task.target_wh_id,
+                attributes_json={
+                    "plan_id": str(plan.id),
+                    "volume": str(task.volume),
+                    "production_task_id": str(task.id),
+                    "alloc_mode": "remap_equal" if mode == "remap_equal" else "weighted",
+                },
+                positions=[],
+            ),
         )
-
-        out_lines: list[DocumentLineCreate] = []
-        for prod, out_qty, alloc_cost in zip(
-            plan.products_json, output_qtys, allocated, strict=True
-        ):
-            qty_scaled = qty_to_scaled_int(out_qty)
-            unit_price = (
-                MinorMoney((int(alloc_cost) * QTY_SCALE + (qty_scaled // 2)) // qty_scaled)
-                if qty_scaled > 0
-                else MinorMoney(0)
-            )
-            out_lines.append(
-                DocumentLineCreate(
-                    assortment_id=UUID(str(prod["assortment_id"])),
-                    quantity=Qty(out_qty),
-                    price_minor=unit_price,
-                )
-            )
-
-        if out_lines:
-            await create_document_in_tx(
-                conn,
-                tenant_id,
-                DocumentCreate(
-                    doc_type="enter",
-                    doc_number=f"MRP-IN-{str(task.id)[:8]}",
-                    applicable=True,
-                    organization_id=task.organization_id,
-                    warehouse_id=task.target_wh_id,
-                    positions=out_lines,
-                ),
-            )
 
         return await mark_production_task_done_in_tx(conn, tenant_id, task_id)

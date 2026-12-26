@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 from psycopg.rows import dict_row
@@ -21,6 +21,7 @@ from bormosklad.modules.finance.schemas import (
     PaymentArticleRead,
     PaymentCreate,
     PaymentRead,
+    PaymentUpdate,
     PnlReport,
 )
 from bormosklad.modules.finance.tables import (
@@ -154,7 +155,10 @@ async def create_payment(
             assert row is not None
 
         if payload.applicable and payload.counterparty_id is not None:
-            delta = payload.amount_minor * direction
+            # Unified sign convention ('counterparty debt to us'):
+            # paymentin/cashin (direction=+1) REDUCE debt (-amount),
+            # paymentout/cashout (direction=-1) INCREASE balance (+amount).
+            delta = -payload.amount_minor * direction
             await conn.execute(
                 """
                 INSERT INTO counterparty_balances (
@@ -196,6 +200,235 @@ async def create_payment(
                 )
 
         return PaymentRead.model_validate(row)
+
+
+async def _enqueue_bridge_opex_if_active(
+    conn: AsyncConnection,
+    tenant_id: UUID,
+    payment_id: UUID,
+    article_id: UUID | None,
+) -> bool:
+    cur_bridge = await conn.execute(
+        """
+        SELECT 1
+        FROM bridge_connections AS bc
+        LEFT JOIN payment_articles AS pa
+          ON pa.tenant_id = bc.tenant_id AND pa.id = %s
+        WHERE bc.tenant_id = %s
+          AND bc.peer_product = 'bormostats'
+          AND bc.status = 'ACTIVE'
+          AND COALESCE((bc.sync_options_json->>'sync_opex_expenses')::boolean, TRUE) IS TRUE
+          AND COALESCE(pa.include_in_mp_pnl, TRUE) IS TRUE
+        LIMIT 1
+        """,
+        (article_id, tenant_id),
+    )
+    if await cur_bridge.fetchone() is not None:
+        pid_str = str(payment_id)
+        await enqueue_task(
+            conn,
+            queue_name="integrations",
+            task_name="integrations.bridge_push_opex",
+            args={"tenant_id": str(tenant_id), "payment_ids": [pid_str]},
+            lock=f"bridge_opex:{tenant_id}",
+            queueing_lock=f"bridge_opex:{tenant_id}:{pid_str}",
+        )
+        return True
+    return False
+
+
+async def _check_finance_closed_period(
+    conn: AsyncConnection, tenant_id: UUID, doc_type: str, moment: datetime
+) -> None:
+    from bormosklad.core.errors import ClosedPeriodError
+
+    cur = await conn.execute(
+        "SELECT closed_periods FROM tenants WHERE id = %s",
+        (tenant_id,),
+    )
+    t_row = await cur.fetchone()
+    if t_row is None or not t_row[0]:
+        return
+    closed_map = dict(t_row[0])
+    candidates: list[datetime] = []
+    for key in (doc_type, "*"):
+        raw = closed_map.get(key)
+        if raw:
+            candidates.append(datetime.fromisoformat(str(raw)))
+    if candidates:
+        cutoff_dt = max(candidates)
+        if moment <= cutoff_dt:
+            raise ClosedPeriodError(
+                f"Cannot mutate {doc_type} in closed period (<= {cutoff_dt.isoformat()})"
+            )
+
+
+async def update_payment(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    payment_id: UUID,
+    payload: PaymentUpdate,
+) -> PaymentRead | None:
+    """Update a payment, reversing old counterparty_balances delta and applying new delta."""
+    async with tenant_tx(pool, tenant_id) as conn:
+        existing_row = await fetch_one_sa(
+            conn,
+            sa.select(finance_ledger_table)
+            .where(
+                finance_ledger_table.c.tenant_id == tenant_id,
+                finance_ledger_table.c.id == payment_id,
+                finance_ledger_table.c.is_active.is_(True),
+            )
+            .with_for_update(),
+        )
+        if existing_row is None:
+            return None
+        old_doc_type = str(existing_row["doc_type"])
+        old_moment: datetime = existing_row["moment"]
+        old_applicable = bool(existing_row["applicable"])
+        old_cp_id: UUID | None = existing_row["counterparty_id"]
+        old_amount = int(existing_row["amount_minor"])
+        old_direction = int(existing_row["direction"])
+        old_article_id: UUID | None = existing_row["article_id"]
+        await _check_finance_closed_period(conn, tenant_id, old_doc_type, old_moment)
+
+        fields_set = payload.model_fields_set
+        new_moment = (
+            payload.moment
+            if ("moment" in fields_set and payload.moment is not None)
+            else old_moment
+        )
+        await _check_finance_closed_period(conn, tenant_id, old_doc_type, new_moment)
+        new_applicable = (
+            payload.applicable
+            if ("applicable" in fields_set and payload.applicable is not None)
+            else old_applicable
+        )
+        new_cp_id = payload.counterparty_id if "counterparty_id" in fields_set else old_cp_id
+        new_amount = (
+            int(payload.amount_minor)
+            if ("amount_minor" in fields_set and payload.amount_minor is not None)
+            else old_amount
+        )
+        new_article_id = (
+            payload.article_id if "article_id" in fields_set else existing_row["article_id"]
+        )
+        updates: dict[str, Any] = {
+            "moment": new_moment,
+            "applicable": new_applicable,
+            "counterparty_id": new_cp_id,
+            "amount_minor": new_amount,
+            "article_id": new_article_id,
+        }
+        for col in ("doc_number", "contract_id", "linked_doc_id", "purpose"):
+            if col in fields_set:
+                updates[col] = getattr(payload, col)
+
+        if old_applicable and old_cp_id is not None and old_amount != 0:
+            old_delta = -old_amount * old_direction
+            await conn.execute(
+                """
+                INSERT INTO counterparty_balances (
+                    tenant_id, counterparty_id, balance_minor, updated_at
+                )
+                VALUES (%s, %s, %s, NOW())
+                ON CONFLICT (tenant_id, counterparty_id) DO UPDATE
+                SET balance_minor = counterparty_balances.balance_minor + EXCLUDED.balance_minor,
+                    updated_at = NOW()
+                """,
+                (tenant_id, old_cp_id, -old_delta),
+            )
+
+        updated = await fetch_one_sa(
+            conn,
+            sa.update(finance_ledger_table)
+            .where(
+                finance_ledger_table.c.tenant_id == tenant_id,
+                finance_ledger_table.c.id == payment_id,
+            )
+            .values(**updates)
+            .returning(*finance_ledger_table.c),
+        )
+        assert updated is not None
+
+        if new_applicable and new_cp_id is not None and new_amount != 0:
+            new_delta = -new_amount * old_direction
+            await conn.execute(
+                """
+                INSERT INTO counterparty_balances (
+                    tenant_id, counterparty_id, balance_minor, updated_at
+                )
+                VALUES (%s, %s, %s, NOW())
+                ON CONFLICT (tenant_id, counterparty_id) DO UPDATE
+                SET balance_minor = counterparty_balances.balance_minor + EXCLUDED.balance_minor,
+                    updated_at = NOW()
+                """,
+                (tenant_id, new_cp_id, new_delta),
+            )
+
+        if old_doc_type in ("paymentout", "cashout"):
+            enqueued = await _enqueue_bridge_opex_if_active(
+                conn, tenant_id, payment_id, new_article_id
+            )
+            if not enqueued and (
+                old_article_id != new_article_id or old_applicable != new_applicable
+            ):
+                await _enqueue_bridge_opex_if_active(conn, tenant_id, payment_id, old_article_id)
+
+        return PaymentRead.model_validate(updated)
+
+
+async def delete_payment(
+    pool: AsyncConnectionPool[AsyncConnection],
+    tenant_id: UUID,
+    payment_id: UUID,
+) -> bool:
+    """Soft-delete (unpost) a payment, reverting counterparty_balances & syncing OPEX tombstone."""
+    async with tenant_tx(pool, tenant_id) as conn:
+        existing_row = await fetch_one_sa(
+            conn,
+            sa.select(finance_ledger_table)
+            .where(
+                finance_ledger_table.c.tenant_id == tenant_id,
+                finance_ledger_table.c.id == payment_id,
+                finance_ledger_table.c.is_active.is_(True),
+            )
+            .with_for_update(),
+        )
+        if existing_row is None:
+            return False
+        old_doc_type = str(existing_row["doc_type"])
+        old_moment: datetime = existing_row["moment"]
+        await _check_finance_closed_period(conn, tenant_id, old_doc_type, old_moment)
+
+        if bool(existing_row["applicable"]) and existing_row["counterparty_id"] is not None:
+            old_delta = -int(existing_row["amount_minor"]) * int(existing_row["direction"])
+            await conn.execute(
+                """
+                INSERT INTO counterparty_balances (
+                    tenant_id, counterparty_id, balance_minor, updated_at
+                )
+                VALUES (%s, %s, %s, NOW())
+                ON CONFLICT (tenant_id, counterparty_id) DO UPDATE
+                SET balance_minor = counterparty_balances.balance_minor + EXCLUDED.balance_minor,
+                    updated_at = NOW()
+                """,
+                (tenant_id, existing_row["counterparty_id"], -old_delta),
+            )
+
+        await conn.execute(
+            """
+            UPDATE finance_ledger
+            SET is_active = FALSE, applicable = FALSE
+            WHERE tenant_id = %s AND id = %s
+            """,
+            (tenant_id, payment_id),
+        )
+        if old_doc_type in ("paymentout", "cashout"):
+            await _enqueue_bridge_opex_if_active(
+                conn, tenant_id, payment_id, existing_row["article_id"]
+            )
+        return True
 
 
 async def list_counterparty_balances(
@@ -254,9 +487,27 @@ async def get_pnl_report(
             SELECT
                 COALESCE(SUM(
                     CASE WHEN d.doc_type IN ('demand', 'retaildemand')
-                         THEN ROUND(d.sum_minor * d.currency_rate)::bigint
+                         THEN ROUND(d.sum_minor * (
+                             CASE
+                                 WHEN cur.id IS NOT NULL AND cur.multiplicity > 0 THEN
+                                     CASE WHEN cur.is_indirect AND d.currency_rate > 0
+                                          THEN (1.0 / d.currency_rate) * cur.multiplicity
+                                          ELSE d.currency_rate / cur.multiplicity
+                                     END
+                                 ELSE d.currency_rate
+                             END
+                         ))::bigint
                          WHEN d.doc_type IN ('salesreturn', 'retailsalesreturn')
-                         THEN -ROUND(d.sum_minor * d.currency_rate)::bigint
+                         THEN -ROUND(d.sum_minor * (
+                             CASE
+                                 WHEN cur.id IS NOT NULL AND cur.multiplicity > 0 THEN
+                                     CASE WHEN cur.is_indirect AND d.currency_rate > 0
+                                          THEN (1.0 / d.currency_rate) * cur.multiplicity
+                                          ELSE d.currency_rate / cur.multiplicity
+                                     END
+                                 ELSE d.currency_rate
+                             END
+                         ))::bigint
                          ELSE 0 END
                 ), 0) AS revenue,
                 COALESCE((
@@ -277,6 +528,8 @@ async def get_pnl_report(
                       AND d2.moment <= %s
                 ), 0) AS cogs
             FROM documents AS d
+            LEFT JOIN currencies AS cur
+              ON cur.tenant_id = d.tenant_id AND cur.code = d.currency_code
             WHERE d.tenant_id = %s
               AND d.applicable = TRUE
               AND d.deleted_at IS NULL

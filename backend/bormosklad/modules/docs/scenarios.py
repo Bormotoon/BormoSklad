@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import operator
-import re
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
@@ -105,14 +104,55 @@ def _eval_atomic_condition(expr: str, context: dict[str, Any]) -> bool:
     return bool(fn(str(actual), raw_expected))
 
 
+def _split_logical_outside_quotes(expr: str, keyword: str) -> list[str]:
+    """Split `expr` on whitespace-delimited `keyword` (AND/OR) ignoring quoted strings."""
+    parts: list[str] = []
+    kw = keyword.upper()
+    kw_len = len(kw)
+    n = len(expr)
+    start = 0
+    i = 0
+    in_quote: str | None = None
+    while i < n:
+        ch = expr[i]
+        if in_quote is not None:
+            if ch == in_quote and (i == 0 or expr[i - 1] != "\\"):
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+            continue
+        if (
+            i + kw_len < n
+            and expr[i : i + kw_len].upper() == kw
+            and (i > 0 and expr[i - 1].isspace())
+            and expr[i + kw_len].isspace()
+        ):
+            chunk = expr[start:i].strip()
+            if chunk:
+                parts.append(chunk)
+            i += kw_len
+            while i < n and expr[i].isspace():
+                i += 1
+            start = i
+            continue
+        i += 1
+    tail = expr[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def evaluate_safe_condition(expr: str, context: dict[str, Any]) -> bool:
     """Evaluate a safe `field op value` expression with `AND`/`OR` without `eval()`."""
     expr = expr.strip()
     if not expr or expr.lower() == "true":
         return True
-    or_parts = [p for p in re.split(r"\s+OR\s+", expr, flags=re.IGNORECASE) if p.strip()]
+    or_parts = _split_logical_outside_quotes(expr, "OR")
     for or_part in or_parts:
-        and_parts = [p for p in re.split(r"\s+AND\s+", or_part, flags=re.IGNORECASE) if p.strip()]
+        and_parts = _split_logical_outside_quotes(or_part, "AND")
         if and_parts and all(_eval_atomic_condition(ap, context) for ap in and_parts):
             return True
     return False

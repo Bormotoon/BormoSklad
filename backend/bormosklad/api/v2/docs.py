@@ -9,7 +9,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from bormosklad.api.v2.deps import (
@@ -525,3 +525,35 @@ async def api_delete_document_file(
     )
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
+
+
+@router.get(
+    "/files/{file_id}/download",
+    dependencies=[Depends(require_scope("docs:read"))],
+)
+async def api_download_document_file(
+    file_id: UUID,
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> StreamingResponse:
+    import io
+    import re
+
+    from bormosklad.modules.catalog.files_service import get_entity_file_bytes
+
+    res = await get_entity_file_bytes(pool, auth.tenant_id, file_id)
+    if res is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
+    meta, raw = res
+    if meta.entity_type != "document":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", meta.filename).strip("_") or "file"
+    return StreamingResponse(
+        io.BytesIO(raw),
+        media_type=meta.content_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "ETag": f'"{meta.sha256_hex}"',
+            "Content-Length": str(len(raw)),
+        },
+    )

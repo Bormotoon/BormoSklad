@@ -21,6 +21,8 @@ fifo_cost_layers_table = sa.Table(
     sa.Column("initial_qty", sa.Numeric(18, 6), nullable=False),
     sa.Column("remaining_qty", sa.Numeric(18, 6), nullable=False),
     sa.Column("unit_cost_minor", sa.BigInteger, nullable=False),
+    sa.Column("initial_cost_minor", sa.BigInteger, nullable=False, server_default="0"),
+    sa.Column("remaining_cost_minor", sa.BigInteger, nullable=False, server_default="0"),
 )
 
 monthly_cost_checkpoints_table = sa.Table(
@@ -36,4 +38,5 @@ monthly_cost_checkpoints_table = sa.Table(
     sa.Column("is_dirty", sa.Boolean, nullable=False),
     sa.Column("cutoff_moment", sa.DateTime(timezone=True), nullable=False),
     sa.Column("cutoff_seq_id", sa.BigInteger, nullable=False),
+    sa.Column("last_outward_unit_cost_minor", sa.BigInteger, nullable=False, server_default="0"),
 )
