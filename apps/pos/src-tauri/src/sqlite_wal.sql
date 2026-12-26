@@ -20,8 +20,9 @@ CREATE TABLE IF NOT EXISTS offline_receipts (
     receipt_type TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     total_minor INTEGER NOT NULL,
-    synced INTEGER NOT NULL DEFAULT 0,
-    sync_state TEXT NOT NULL DEFAULT 'PENDING',
+    sync_state TEXT NOT NULL DEFAULT 'PENDING'
+        CHECK (sync_state IN ('PENDING', 'SENDING', 'SYNCED')),
+    synced INTEGER GENERATED ALWAYS AS (CASE WHEN sync_state = 'SYNCED' THEN 1 ELSE 0 END) VIRTUAL,
     created_at TEXT NOT NULL
 );
 

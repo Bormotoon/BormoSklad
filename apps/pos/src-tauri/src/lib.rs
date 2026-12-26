@@ -127,75 +127,279 @@ pub fn validate_marking_permissive(
     }
 }
 
-/// Async Chestny ZNAK (GIS MT True API + Local Module) check with 1.5s timeout and GS1 fallback.
+/// Evaluates a single GIS MT True API `codes[]` JSON entry per PP RF 1944,
+/// including `expireDate` verification against current UTC time.
+#[must_use]
+pub fn evaluate_gis_mt_code_entry(entry: &serde_json::Value) -> bool {
+    let valid = entry
+        .get("valid")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let verified = entry
+        .get("verified")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let realizable = entry
+        .get("realizable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let sold = entry
+        .get("sold")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let blocked = entry
+        .get("isBlocked")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !(valid && verified && realizable && !sold && !blocked) {
+        return false;
+    }
+    if let Some(exp_str) = entry.get("expireDate").and_then(serde_json::Value::as_str)
+        && !exp_str.trim().is_empty()
+    {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        if let Some(exp_secs) = parse_iso8601_utc_secs(exp_str.trim())
+            && exp_secs < now_secs
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Minimal ISO-8601 UTC date/datetime parser returning Unix epoch seconds without extra crates.
+fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
+    let date_part = s.split(['T', ' ']).next()?;
+    let mut parts = date_part.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from civil date (Howard Hinnant algorithm)
+    let yr = if m <= 2 { y - 1 } else { y };
+    let era = yr.div_euclid(400);
+    let yoe = yr - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    // End of day (23:59:59 UTC) if only date is given so goods remain valid through expiry date
+    let time_secs = if let Some(rest) = s.split(['T', ' ']).nth(1) {
+        let t_clean = rest.trim_end_matches('Z').split(['+', '-']).next()?;
+        let mut tp = t_clean.split(':');
+        let hh: i64 = tp.next().and_then(|v| v.parse().ok()).unwrap_or(23);
+        let mm: i64 = tp.next().and_then(|v| v.parse().ok()).unwrap_or(59);
+        let ss: i64 = tp
+            .next()
+            .and_then(|v| v.split('.').next()?.parse().ok())
+            .unwrap_or(59);
+        hh * 3600 + mm * 60 + ss
+    } else {
+        86_399
+    };
+    Some(days * 86_400 + time_secs)
+}
+
+/// Validates a raw TCP thermal printer target to prevent SSRF (blocks IMDS & public IPs).
+/// Only loopback (`127.0.0.1`) or RFC1918 private LAN IPv4 addresses on port `9100` (or `1024..=65535`) are allowed.
+///
+/// # Errors
+/// Returns an error string if the host is empty, non-literal, link-local/public, or port is disallowed.
+pub fn validate_tcp_printer_target(host: &str, port: u16) -> Result<(), String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err("Printer host cannot be empty".to_string());
+    }
+    if port != 9100 && port < 1024 {
+        return Err(format!("Disallowed printer port: {port}"));
+    }
+    let ip: std::net::IpAddr = trimmed
+        .parse()
+        .map_err(|_| format!("Printer host must be a literal LAN IPv4/IPv6 address: {trimmed}"))?;
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_link_local() {
+                return Err("Blocked link-local/IMDS printer target".to_string());
+            }
+            if v4.is_loopback() || v4.is_private() {
+                Ok(())
+            } else {
+                Err("Blocked public IPv4 printer target".to_string())
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                Ok(())
+            } else {
+                Err("Blocked non-loopback IPv6 printer target".to_string())
+            }
+        }
+    }
+}
+
+/// Evaluates a Chestny ZNAK Local Module response JSON (`results[0]` or root object).
+/// Rejects the code when `isBlocked == true || isSold == true || valid == false`.
+#[must_use]
+pub fn evaluate_local_module_response(val: &serde_json::Value) -> bool {
+    let entry = val.get("results").and_then(|r| r.get(0)).unwrap_or(val);
+    let is_blocked = entry
+        .get("isBlocked")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let is_sold = entry
+        .get("isSold")
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| entry.get("sold").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    let valid = entry
+        .get("valid")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    !is_blocked && !is_sold && valid
+}
+
+async fn resolve_gis_mt_cdn_base(
+    client: &reqwest::Client,
+    base: &str,
+    gis_mt_token: Option<&str>,
+    gis_mt_api_key: Option<&str>,
+    cdn_cache: Option<&std::sync::Mutex<Option<(String, std::time::Instant)>>>,
+) -> String {
+    let mut target_base = base.trim_end_matches('/').to_string();
+    let Some(cache) = cdn_cache else {
+        return target_base;
+    };
+    let cached = cache
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|(_, ts)| ts.elapsed() < Duration::from_mins(15));
+    if let Some((host, _)) = cached {
+        return host;
+    }
+    let mut disc = client.get(format!("{target_base}/api/v4/true-api/cdn/info"));
+    if let Some(tok) = gis_mt_token.filter(|t| !t.is_empty()) {
+        disc = disc.bearer_auth(tok);
+    }
+    if let Some(k) = gis_mt_api_key.filter(|k| !k.is_empty()) {
+        disc = disc.header("X-API-KEY", k);
+    }
+    if let Ok(resp) = disc.send().await
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<serde_json::Value>().await
+        && let Some(host) = val
+            .get("hosts")
+            .and_then(|h| h.get(0))
+            .and_then(|h| h.get("host"))
+            .and_then(serde_json::Value::as_str)
+    {
+        let clean = host.trim_end_matches('/').to_string();
+        if let Ok(mut g) = cache.lock() {
+            *g = Some((clean.clone(), std::time::Instant::now()));
+        }
+        target_base = clean;
+    }
+    target_base
+}
+
+/// Async Chestny ZNAK (GIS MT True API + CDN discovery + Local Module) check.
+/// Fail-closed by default (`allow_offline_structural_fallback = false`).
+#[allow(clippy::too_many_arguments)]
 pub async fn validate_marking_async(
     datamatrix: &str,
+    client: &reqwest::Client,
     gis_mt_url: Option<&str>,
     gis_mt_token: Option<&str>,
+    gis_mt_api_key: Option<&str>,
     local_module_url: Option<&str>,
+    local_module_basic: Option<(&str, &str)>,
+    cdn_cache: Option<&std::sync::Mutex<Option<(String, std::time::Instant)>>>,
+    allow_offline_structural_fallback: bool,
 ) -> MarkingValidationResult {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1_500))
-        .build();
-
-    if let (Ok(http), Some(base), Some(tok)) = (&client, gis_mt_url, gis_mt_token)
+    if let Some(base) = gis_mt_url
         && !base.is_empty()
-        && !tok.is_empty()
+        && (gis_mt_token.is_some_and(|t| !t.is_empty())
+            || gis_mt_api_key.is_some_and(|k| !k.is_empty()))
     {
-        let url = format!("{}/api/v4/true-api/codes/check", base.trim_end_matches('/'));
-        if let Ok(resp) = http
+        let target_base =
+            resolve_gis_mt_cdn_base(client, base, gis_mt_token, gis_mt_api_key, cdn_cache).await;
+        let url = format!("{target_base}/api/v4/true-api/codes/check");
+        let mut req = client
             .post(url)
-            .bearer_auth(tok)
-            .json(&serde_json::json!({ "codes": [datamatrix] }))
-            .send()
-            .await
+            .json(&serde_json::json!({ "codes": [datamatrix] }));
+        if let Some(tok) = gis_mt_token.filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(k) = gis_mt_api_key.filter(|k| !k.is_empty()) {
+            req = req.header("X-API-KEY", k);
+        }
+        if let Ok(resp) = req.send().await
             && resp.status().is_success()
             && let Ok(val) = resp.json::<serde_json::Value>().await
             && let Some(first) = val.get("codes").and_then(|c| c.get(0))
         {
-            let valid = first
-                .get("valid")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
+            let valid = evaluate_gis_mt_code_entry(first);
             let req_id = val
                 .get("reqId")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("gis-mt")
                 .to_string();
+            let req_ts = val
+                .get("reqTimestamp")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            // Format FFD 1.2 Tag 1260/1265 metadata in req_id string for receipt payload
+            let ffd_tag = format!("FOIV=030&DATE=20231121&NUM=1944&UUID={req_id}&TIME={req_ts}");
             return MarkingValidationResult {
                 code: datamatrix.to_string(),
                 source: "GIS_MT_ONLINE".to_string(),
                 valid,
-                req_id,
+                req_id: ffd_tag,
             };
         }
     }
 
-    if let (Ok(http), Some(local_base)) = (&client, local_module_url)
+    if let Some(local_base) = local_module_url
         && !local_base.is_empty()
     {
         let url = format!("{}/api/v1/cis/check", local_base.trim_end_matches('/'));
-        if let Ok(resp) = http
+        let mut req = client
             .post(url)
-            .json(&serde_json::json!({ "cis": datamatrix }))
-            .send()
-            .await
+            .json(&serde_json::json!({ "cis": datamatrix }));
+        if let Some((user, pass)) = local_module_basic {
+            req = req.basic_auth(user, Some(pass));
+        }
+        if let Ok(resp) = req.send().await
             && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
         {
             return MarkingValidationResult {
                 code: datamatrix.to_string(),
                 source: "LOCAL_MODULE_ONLINE".to_string(),
-                valid: true,
+                valid: evaluate_local_module_response(&val),
                 req_id: "local-module".to_string(),
             };
         }
     }
 
+    if allow_offline_structural_fallback {
+        return MarkingValidationResult {
+            code: datamatrix.to_string(),
+            source: "LOCAL_MODULE_FALLBACK".to_string(),
+            valid: parse_gs1_datamatrix(datamatrix).is_ok(),
+            req_id: format!("local-{}", datamatrix.len()),
+        };
+    }
+
     MarkingValidationResult {
         code: datamatrix.to_string(),
-        source: "LOCAL_MODULE_FALLBACK".to_string(),
-        valid: parse_gs1_datamatrix(datamatrix).is_ok(),
-        req_id: format!("local-{}", datamatrix.len()),
+        source: "FAIL_CLOSED_OFFLINE".to_string(),
+        valid: false,
+        req_id: "offline-blocked".to_string(),
     }
 }
 
@@ -466,18 +670,16 @@ impl SqliteWalStore {
         payload_json: &str,
     ) -> rusqlite::Result<bool> {
         let state = if receipt.synced { "SYNCED" } else { "PENDING" };
-        let synced_int: i64 = i64::from(receipt.synced);
         let changed = self.conn.execute(
             "INSERT OR IGNORE INTO offline_receipts
-             (sync_id, shift_id, receipt_type, payload_json, total_minor, synced, sync_state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))",
+             (sync_id, shift_id, receipt_type, payload_json, total_minor, sync_state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))",
             params![
                 receipt.sync_id,
                 receipt.shift_id,
                 receipt_type,
                 payload_json,
                 receipt.total_minor,
-                synced_int,
                 state
             ],
         )?;
@@ -541,7 +743,7 @@ impl SqliteWalStore {
         let tx = self.conn.transaction()?;
         for sid in sync_ids {
             tx.execute(
-                "UPDATE offline_receipts SET sync_state = 'SYNCED', synced = 1
+                "UPDATE offline_receipts SET sync_state = 'SYNCED'
                  WHERE sync_id = ?1 AND sync_state = 'SENDING'",
                 params![sid],
             )?;
@@ -570,15 +772,19 @@ impl SqliteWalStore {
 pub mod tauri_app {
     use super::*;
 
-    pub struct PosState(pub std::sync::Mutex<SqliteWalStore>);
+    pub struct PosState {
+        pub store: std::sync::Mutex<SqliteWalStore>,
+        pub http: reqwest::Client,
+        pub cdn_cache: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    }
 
     #[tauri::command]
     pub fn pos_upsert_catalog(
         state: tauri::State<'_, PosState>,
         item: LocalCatalogItem,
     ) -> Result<(), String> {
-        let store = state.0.lock().map_err(|e| e.to_string())?;
-        store.upsert_catalog(&[item]).map_err(|e| e.to_string())
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.upsert_catalog_item(&item).map_err(|e| e.to_string())
     }
 
     #[tauri::command]
@@ -586,8 +792,8 @@ pub mod tauri_app {
         state: tauri::State<'_, PosState>,
         barcode: String,
     ) -> Result<Option<LocalCatalogItem>, String> {
-        let store = state.0.lock().map_err(|e| e.to_string())?;
-        store.find_by_barcode(&barcode).map_err(|e| e.to_string())
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.scan_barcode(&barcode).map_err(|e| e.to_string())
     }
 
     #[tauri::command]
@@ -597,7 +803,7 @@ pub mod tauri_app {
         receipt_type: String,
         payload_json: String,
     ) -> Result<bool, String> {
-        let store = state.0.lock().map_err(|e| e.to_string())?;
+        let store = state.store.lock().map_err(|e| e.to_string())?;
         store
             .enqueue_receipt(&receipt, &receipt_type, &payload_json)
             .map_err(|e| e.to_string())
@@ -605,7 +811,7 @@ pub mod tauri_app {
 
     #[tauri::command]
     pub fn pos_pending_count(state: tauri::State<'_, PosState>) -> Result<usize, String> {
-        let store = state.0.lock().map_err(|e| e.to_string())?;
+        let store = state.store.lock().map_err(|e| e.to_string())?;
         store.pending_count().map_err(|e| e.to_string())
     }
 
@@ -613,7 +819,7 @@ pub mod tauri_app {
     pub fn pos_claim_pending(
         state: tauri::State<'_, PosState>,
     ) -> Result<Vec<ClaimedOfflineReceipt>, String> {
-        let mut store = state.0.lock().map_err(|e| e.to_string())?;
+        let mut store = state.store.lock().map_err(|e| e.to_string())?;
         store.claim_pending().map_err(|e| e.to_string())
     }
 
@@ -622,7 +828,7 @@ pub mod tauri_app {
         state: tauri::State<'_, PosState>,
         sync_ids: Vec<String>,
     ) -> Result<(), String> {
-        let mut store = state.0.lock().map_err(|e| e.to_string())?;
+        let mut store = state.store.lock().map_err(|e| e.to_string())?;
         store.ack_synced(&sync_ids).map_err(|e| e.to_string())
     }
 
@@ -631,7 +837,7 @@ pub mod tauri_app {
         state: tauri::State<'_, PosState>,
         sync_ids: Vec<String>,
     ) -> Result<(), String> {
-        let mut store = state.0.lock().map_err(|e| e.to_string())?;
+        let mut store = state.store.lock().map_err(|e| e.to_string())?;
         store.nack_failed(&sync_ids).map_err(|e| e.to_string())
     }
 
@@ -658,26 +864,79 @@ pub mod tauri_app {
     }
 
     #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
     pub async fn pos_validate_marking(
+        state: tauri::State<'_, PosState>,
         datamatrix: String,
         gis_mt_url: Option<String>,
         gis_mt_token: Option<String>,
+        gis_mt_api_key: Option<String>,
         local_module_url: Option<String>,
-    ) -> MarkingValidationResult {
-        validate_marking_async(
+        local_module_user: Option<String>,
+        local_module_pass: Option<String>,
+        allow_offline_structural_fallback: Option<bool>,
+    ) -> Result<MarkingValidationResult, String> {
+        let basic = match (local_module_user.as_deref(), local_module_pass.as_deref()) {
+            (Some(u), Some(p)) if !u.is_empty() => Some((u, p)),
+            _ => None,
+        };
+        Ok(validate_marking_async(
             &datamatrix,
+            &state.http,
             gis_mt_url.as_deref(),
             gis_mt_token.as_deref(),
+            gis_mt_api_key.as_deref(),
             local_module_url.as_deref(),
+            basic,
+            Some(&state.cdn_cache),
+            allow_offline_structural_fallback.unwrap_or(false),
+        )
+        .await)
+    }
+
+    #[tauri::command]
+    pub async fn pos_print_tcp(
+        host: String,
+        port: u16,
+        raw_bytes: Vec<u8>,
+    ) -> Result<usize, String> {
+        use tokio::io::AsyncWriteExt;
+
+        validate_tcp_printer_target(&host, port)?;
+        let addr = format!("{}:{}", host.trim(), port);
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::TcpStream::connect(&addr),
         )
         .await
+        .map_err(|_| format!("Printer connection timeout: {addr}"))?
+        .map_err(|e| format!("Printer connection failed: {e}"))?;
+        tokio::time::timeout(Duration::from_secs(3), stream.write_all(&raw_bytes))
+            .await
+            .map_err(|_| "Printer write timeout".to_string())?
+            .map_err(|e| format!("Printer write failed: {e}"))?;
+        Ok(raw_bytes.len())
     }
 
     pub fn run() {
-        let store = SqliteWalStore::open(Path::new("bormosklad_pos.sqlite"))
-            .expect("open BormoSklad POS SQLite WAL store");
+        use tauri::Manager;
+
         tauri::Builder::default()
-            .manage(PosState(std::sync::Mutex::new(store)))
+            .setup(|app| {
+                let data_dir = app.path().app_data_dir()?;
+                std::fs::create_dir_all(&data_dir)?;
+                let db_path = data_dir.join("bormosklad_pos.sqlite");
+                let store = SqliteWalStore::open(&db_path)?;
+                let http = reqwest::Client::builder()
+                    .timeout(Duration::from_millis(1_500))
+                    .build()?;
+                app.manage(PosState {
+                    store: std::sync::Mutex::new(store),
+                    http,
+                    cdn_cache: std::sync::Mutex::new(None),
+                });
+                Ok(())
+            })
             .invoke_handler(tauri::generate_handler![
                 pos_upsert_catalog,
                 pos_scan_barcode,
@@ -688,7 +947,8 @@ pub mod tauri_app {
                 pos_nack_failed,
                 pos_encode_receipt,
                 pos_encode_receipt_detailed,
-                pos_validate_marking
+                pos_validate_marking,
+                pos_print_tcp
             ])
             .run(tauri::generate_context!())
             .expect("error while running BormoSklad POS");
@@ -747,6 +1007,19 @@ mod tests {
         assert!(!injected.contains(&0x1B));
         assert!(!injected.contains(&0x07));
         assert!(injected.contains(&b'\n'));
+
+        let special = encode_cp866("Ёё№");
+        assert_eq!(special, vec![0xF0, 0xF1, 0xFC]);
+
+        assert!(evaluate_gis_mt_code_entry(&serde_json::json!({
+            "valid": true, "verified": true, "realizable": true, "sold": false, "isBlocked": false
+        })));
+        assert!(!evaluate_gis_mt_code_entry(&serde_json::json!({
+            "valid": true, "verified": true, "realizable": true, "sold": true, "isBlocked": false
+        })));
+        assert!(!evaluate_gis_mt_code_entry(&serde_json::json!({
+            "valid": true, "verified": true, "realizable": true, "sold": false, "isBlocked": true
+        })));
 
         let neg_bytes = build_escpos_receipt("Store 1", "CHK-2", -5050);
         let neg_text = String::from_utf8_lossy(&neg_bytes);
@@ -821,5 +1094,84 @@ mod tests {
             assert_eq!(reopened.pending_count().expect("recovered pending"), 1);
         }
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn f9_expire_date_rejected_when_past_and_accepted_when_future() {
+        assert!(!evaluate_gis_mt_code_entry(&serde_json::json!({
+            "valid": true, "verified": true, "realizable": true, "sold": false, "isBlocked": false,
+            "expireDate": "2020-01-01"
+        })));
+        assert!(evaluate_gis_mt_code_entry(&serde_json::json!({
+            "valid": true, "verified": true, "realizable": true, "sold": false, "isBlocked": false,
+            "expireDate": "2099-12-31T23:59:59Z"
+        })));
+    }
+
+    #[test]
+    fn f9_validate_tcp_printer_target_blocks_ssrf() {
+        assert!(validate_tcp_printer_target("192.168.1.50", 9100).is_ok());
+        assert!(validate_tcp_printer_target("127.0.0.1", 9100).is_ok());
+        assert!(validate_tcp_printer_target("10.0.0.15", 9100).is_ok());
+        assert!(validate_tcp_printer_target("169.254.169.254", 9100).is_err());
+        assert!(validate_tcp_printer_target("8.8.8.8", 9100).is_err());
+        assert!(validate_tcp_printer_target("192.168.1.50", 22).is_err());
+        assert!(validate_tcp_printer_target("printer.example.com", 9100).is_err());
+    }
+
+    #[tokio::test]
+    async fn f9_validate_marking_async_fail_closed_by_default() {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .expect("client");
+        let res = validate_marking_async(
+            "010460000000000121abc",
+            &client,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(res.source, "FAIL_CLOSED_OFFLINE");
+        assert!(!res.valid);
+
+        let fallback = validate_marking_async(
+            "010460000000000121abc",
+            &client,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(fallback.source, "LOCAL_MODULE_FALLBACK");
+        assert!(fallback.valid);
+    }
+
+    #[test]
+    fn f9_local_module_rejects_blocked_and_sold() {
+        assert!(evaluate_local_module_response(&serde_json::json!({
+            "results": [{"valid": true, "isBlocked": false, "isSold": false}]
+        })));
+        assert!(!evaluate_local_module_response(&serde_json::json!({
+            "results": [{"valid": true, "isBlocked": true, "isSold": false}]
+        })));
+        assert!(!evaluate_local_module_response(&serde_json::json!({
+            "results": [{"valid": true, "isBlocked": false, "isSold": true}]
+        })));
+        assert!(!evaluate_local_module_response(&serde_json::json!({
+            "valid": false, "isBlocked": false, "isSold": false
+        })));
+        assert!(!evaluate_local_module_response(&serde_json::json!({
+            "isBlocked": true
+        })));
     }
 }

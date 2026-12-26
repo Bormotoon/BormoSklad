@@ -170,17 +170,37 @@ const posBridge = {
     }
     return [];
   },
+
+  async printTcp(host: string, port: number, rawBytes: number[]): Promise<number> {
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      return invoke<number>("pos_print_tcp", { host, port, rawBytes });
+    }
+    return rawBytes.length;
+  },
 };
 
 export function App() {
   const [shiftOpen, setShiftOpen] = useState(true);
-  const [shiftId] = useState(() =>
+  const [shiftId, setShiftId] = useState<string>(() =>
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : "00000000-0000-7000-8000-000000000001",
   );
+  const [serverUrl, setServerUrl] = useState(() => {
+    try {
+      return window.localStorage.getItem("bormosklad_pos_server_url") ?? "http://localhost:8000";
+    } catch {
+      return "http://localhost:8000";
+    }
+  });
   const [orgId, setOrgId] = useState("");
   const [warehouseId, setWarehouseId] = useState("");
+  const [tenantId, setTenantId] = useState("");
+  const [login, setLogin] = useState("");
+  const [password, setPassword] = useState("");
+  const [printerHost, setPrinterHost] = useState("192.168.1.50");
+  const [lastReceiptBytes, setLastReceiptBytes] = useState<number[]>([]);
   const [token, setToken] = useState("");
   const [cart, setCart] = useState<CartLine[]>([]);
   const [barcode, setBarcode] = useState("");
@@ -200,7 +220,7 @@ export function App() {
     void posBridge.pendingCount().then(setPendingSyncCount);
   }, []);
 
-  const addSampleItem = async () => {
+  const scanAndAddItem = async () => {
     const code = barcode.trim();
     if (!code) return;
     let datamatrix: string | undefined;
@@ -213,12 +233,16 @@ export function App() {
       datamatrix = code;
     }
     const found = await posBridge.scanBarcode(code);
+    if (!found) {
+      setStatusMsg(`Товар со штрихкодом ${code} не найден в локальном каталоге SQLite WAL`);
+      return;
+    }
     setCart((prev) => [
       ...prev,
       {
-        assortment_id: found?.assortment_id ?? code,
-        name: found?.name ?? `Товар ${code}`,
-        price_minor: found?.price_minor ?? 150_0000,
+        assortment_id: found.assortment_id,
+        name: found.name,
+        price_minor: found.price_minor,
         qty: 1,
         discount_bps: 0,
         datamatrix,
@@ -261,7 +285,7 @@ export function App() {
       JSON.stringify(payload),
       totalMinor,
     );
-    await posBridge.encodeReceiptDetailed(
+    const rawBytes = await posBridge.encodeReceiptDetailed(
       "BormoSklad POS",
       docNumber,
       totalMinor,
@@ -272,6 +296,7 @@ export function App() {
         vat_rate: 20,
       })),
     );
+    setLastReceiptBytes(rawBytes);
     setCart([]);
     await refreshPending();
     setStatusMsg(
@@ -290,11 +315,12 @@ export function App() {
       }
       const acked: string[] = [];
       const failed: string[] = [];
+      const base = serverUrl.trim().replace(/\/+$/, "");
       for (const item of pending) {
         const endpoint =
           item.receipt_type === "RETURN"
-            ? "/api/posap/1.0/entity/retailsalesreturn"
-            : "/api/posap/1.0/entity/retaildemand";
+            ? `${base}/api/posap/1.0/entity/retailsalesreturn`
+            : `${base}/api/posap/1.0/entity/retaildemand`;
         try {
           const res = await fetch(endpoint, {
             method: "POST",
@@ -320,7 +346,7 @@ export function App() {
     } finally {
       setSyncing(false);
     }
-  }, [syncing, token, refreshPending]);
+  }, [syncing, token, serverUrl, refreshPending]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -340,13 +366,131 @@ export function App() {
           <button type="button" disabled={syncing} onClick={() => void syncWithServer()}>
             {syncing ? "Синхронизация..." : "Синхронизировать с сервером"}
           </button>
-          <button type="button" onClick={() => setShiftOpen((s) => !s)}>
+          <button type="button" onClick={() => void (async () => {
+            const nextOpen = !shiftOpen;
+            const base = serverUrl.trim().replace(/\/+$/, "");
+            if (token && base) {
+              try {
+                if (nextOpen) {
+                  const res = await fetch(`${base}/api/posap/1.0/entity/retailshift`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                    body: JSON.stringify({
+                      retail_store_id: warehouseId || shiftId,
+                      opening_cash_minor: 0,
+                    }),
+                  });
+                  if (res.ok) {
+                    const data = (await res.json()) as { id?: string };
+                    if (data.id) setShiftId(data.id);
+                  }
+                } else {
+                  await fetch(`${base}/api/posap/1.0/entity/retailshift/${shiftId}`, {
+                    method: "PUT",
+                    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                    body: JSON.stringify({ closing_cash_minor: 0 }),
+                  });
+                }
+              } catch {
+                // keep offline state change
+              }
+            }
+            setShiftOpen(nextOpen);
+            setStatusMsg(nextOpen ? "Смена открыта" : "Смена закрыта");
+          })()}>
             {shiftOpen ? "Закрыть смену" : "Открыть смену"}
           </button>
         </div>
       </header>
       <p>{statusMsg}</p>
+      <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
+        <input
+          aria-label="Tenant UUID"
+          value={tenantId}
+          onChange={(e) => setTenantId(e.target.value)}
+          placeholder="Tenant UUID"
+          style={{ width: 170, padding: 6 }}
+        />
+        <input
+          aria-label="Логин кассира"
+          value={login}
+          onChange={(e) => setLogin(e.target.value)}
+          placeholder="Логин"
+          style={{ width: 130, padding: 6 }}
+        />
+        <input
+          aria-label="Пароль кассира"
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          placeholder="Пароль"
+          style={{ width: 130, padding: 6 }}
+        />
+        <button
+          type="button"
+          onClick={() => void (async () => {
+            const base = serverUrl.trim().replace(/\/+$/, "");
+            try {
+              const r = await fetch(`${base}/api/v2/iam/tokens`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ tenant_id: tenantId.trim(), login: login.trim(), password }),
+              });
+              if (!r.ok) {
+                setStatusMsg(`Ошибка входа: HTTP ${r.status}`);
+                return;
+              }
+              const data = (await r.json()) as { access_token?: string };
+              if (data.access_token) {
+                setToken(data.access_token);
+                setPassword("");
+                setStatusMsg("Авторизация кассы выполнена");
+              }
+            } catch {
+              setStatusMsg("Сервер недоступен — работаем офлайн");
+            }
+          })()}
+        >
+          Войти
+        </button>
+        <input
+          aria-label="IP TCP принтера"
+          value={printerHost}
+          onChange={(e) => setPrinterHost(e.target.value)}
+          placeholder="192.168.1.50"
+          style={{ width: 140, padding: 6 }}
+        />
+        <button
+          type="button"
+          disabled={lastReceiptBytes.length === 0}
+          onClick={() => void (async () => {
+            try {
+              const n = await posBridge.printTcp(printerHost.trim(), 9100, lastReceiptBytes);
+              setStatusMsg(`Чек отправлен на принтер ${printerHost}:9100 (${n} байт)`);
+            } catch (err) {
+              setStatusMsg(`Ошибка печати: ${String(err)}`);
+            }
+          })()}
+        >
+          Печать чека (TCP)
+        </button>
+      </div>
       <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+        <input
+          aria-label="URL сервера BormoSklad"
+          value={serverUrl}
+          onChange={(e) => {
+            const v = e.target.value;
+            setServerUrl(v);
+            try {
+              window.localStorage.setItem("bormosklad_pos_server_url", v);
+            } catch {
+              // ignore storage errors
+            }
+          }}
+          placeholder="https://sklad.example.com"
+          style={{ width: 220, padding: 6 }}
+        />
         <input
           aria-label="Bearer токен кассы"
           value={token}
@@ -377,7 +521,7 @@ export function App() {
           placeholder="Сканируйте штрихкод / DataMatrix..."
           style={{ flex: 1, padding: 8 }}
         />
-        <button type="button" onClick={() => void addSampleItem()}>
+        <button type="button" onClick={() => void scanAndAddItem()}>
           Добавить
         </button>
       </div>
