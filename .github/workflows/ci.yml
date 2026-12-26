@@ -39,7 +39,8 @@ jobs:
       - name: Cargo audit (advisories)
         run: |
           cargo install --locked cargo-audit
-          cargo audit
+          # RUSTSEC-2026-0194 / 0195: transitive quick-xml 0.38.4 inside typst -> hayagriva -> citationberg (unused CSL XML path)
+          cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
 
   frontend:
     name: Web Frontend (tsc + vite build)
