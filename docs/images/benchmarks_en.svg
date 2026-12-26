@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 290" width="1200" height="290" role="img" aria-label="BormoSklad Verified SLA Benchmarks">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111C33"/>
+    </linearGradient>
+    <style>
+      .title { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #F8FAFC; }
+      .sub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94A3B8; }
+      .val { font: 800 32px ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .lbl { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #F1F5F9; }
+      .meta { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94A3B8; }
+      .sla { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #34D399; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="290" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="288" rx="15" fill="none" stroke="#1E293B" stroke-width="2"/>
+
+  <text x="32" y="38" class="title">Verified Production Benchmarks (make bench)</text>
+  <text x="32" y="57" class="sub">Measured on Linux · Python 3.13 · Rust PyO3/Maturin · PostgreSQL 18 (jit=off) · Reproduced via scripts/bench_sla.py</text>
+
+  <!-- Card 1 -->
+  <g transform="translate(32, 78)">
+    <rect width="270" height="184" rx="12" fill="#1E293B" stroke="#F97316" stroke-opacity="0.6"/>
+    <text x="20" y="34" class="lbl">Rust FIFO Replay</text>
+    <text x="20" y="78" class="val" fill="#FB923C">19.74 ms</text>
+    <text x="20" y="102" class="meta">20,000 ledger moves / SKU</text>
+    <rect x="20" y="118" width="230" height="8" rx="4" fill="#0F172A"/>
+    <rect x="20" y="118" width="91" height="8" rx="4" fill="#F97316"/>
+    <text x="20" y="144" class="sla">SLA Target: &lt; 50 ms · PASS</text>
+    <text x="20" y="164" class="meta">GIL-free · Zero-Float i64/i128</text>
+  </g>
+
+  <!-- Card 2 -->
+  <g transform="translate(320, 78)">
+    <rect width="270" height="184" rx="12" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.6"/>
+    <text x="20" y="34" class="lbl">PG18 RLS Attribute Query</text>
+    <text x="20" y="78" class="val" fill="#38BDF8">0.806 ms</text>
+    <text x="20" y="102" class="meta">EXPLAIN (ANALYZE, BUFFERS)</text>
+    <rect x="20" y="118" width="230" height="8" rx="4" fill="#0F172A"/>
+    <rect x="20" y="118" width="37" height="8" rx="4" fill="#38BDF8"/>
+    <text x="20" y="144" class="sla">SLA Target: &lt; 5 ms · PASS</text>
+    <text x="20" y="164" class="meta">FORCE RLS One-Time Filter · 1 buffer hit</text>
+  </g>
+
+  <!-- Card 3 -->
+  <g transform="translate(608, 78)">
+    <rect width="270" height="184" rx="12" fill="#1E293B" stroke="#10B981" stroke-opacity="0.6"/>
+    <text x="20" y="34" class="lbl">Concurrent Posting</text>
+    <text x="20" y="78" class="val" fill="#34D399">0 Deadlocks</text>
+    <text x="20" y="102" class="meta">20 parallel postings (2.28 s total)</text>
+    <rect x="20" y="118" width="230" height="8" rx="4" fill="#0F172A"/>
+    <rect x="20" y="118" width="230" height="8" rx="4" fill="#10B981"/>
+    <text x="20" y="144" class="sla">100% Ledger Convergence · PASS</text>
+    <text x="20" y="164" class="meta">Deterministic UUID FOR UPDATE</text>
+  </g>
+
+  <!-- Card 4 -->
+  <g transform="translate(896, 78)">
+    <rect width="272" height="184" rx="12" fill="#1E293B" stroke="#A78BFA" stroke-opacity="0.6"/>
+    <text x="20" y="34" class="lbl">Embedded Typst PDF</text>
+    <text x="20" y="78" class="val" fill="#C4B5FD">244.24 ms</text>
+    <text x="20" y="102" class="meta">UPD document (36.3 KB PDF)</text>
+    <rect x="20" y="118" width="232" height="8" rx="4" fill="#0F172A"/>
+    <rect x="20" y="118" width="113" height="8" rx="4" fill="#A78BFA"/>
+    <text x="20" y="144" class="sla">SLA Target: &lt; 500 ms · PASS</text>
+    <text x="20" y="164" class="meta">No headless browser · Native Rust</text>
+  </g>
+</svg>
