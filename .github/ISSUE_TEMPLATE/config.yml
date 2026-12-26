@@ -1,1 +1,8 @@
 blank_issues_enabled: false
+contact_links:
+  - name: Questions & Community Discussions
+    url: https://github.com/Bormotoon/BormoSklad/discussions
+    about: Ask usage questions, share deployment tips, or discuss ideas with the community.
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/Bormotoon/BormoSklad/security/advisories/new
+    about: Privately report a security vulnerability without exposing details in a public issue.
