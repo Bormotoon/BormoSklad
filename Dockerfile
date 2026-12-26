@@ -29,23 +29,36 @@ COPY --from=rust-builder /wheels /wheels
 RUN uv sync --frozen --no-dev --no-editable --no-install-project --no-install-package bormosklad-core \
     && uv pip install --python /app/.venv/bin/python --no-deps /wheels/*.whl .
 
-# --- Stage 3: Minimal non-root production runtime ---
+# --- Stage 3: Build Web Frontend (React + Vite) ---
+FROM node:22-alpine AS frontend-builder
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend ./
+RUN npm run build
+
+# --- Stage 4: Minimal non-root production runtime ---
 FROM python:3.13.3-slim-bookworm AS runtime
 WORKDIR /app
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     MALLOC_ARENA_MAX=2 \
-    BORMOSKLAD_ENV=production
+    BORMOSKLAD_ENV=production \
+    BORMOSKLAD_STATIC_DIR=/app/static \
+    GRANIAN_HOST=0.0.0.0 \
+    GRANIAN_PORT=8000 \
+    GRANIAN_WORKERS=2
 
 RUN useradd --create-home --shell /bin/bash bormosklad
 COPY --from=py-builder --chown=bormosklad:bormosklad /app/.venv /app/.venv
+COPY --from=frontend-builder --chown=bormosklad:bormosklad /frontend/dist /app/static
 COPY --chown=bormosklad:bormosklad migrations /app/migrations
 
 USER bormosklad
 EXPOSE 8000
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=3 \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2)"]
+    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(f\"http://127.0.0.1:{os.environ.get('GRANIAN_PORT', '8000')}/health/ready\", timeout=2)"]
 
-CMD ["granian", "--interface", "asgi", "bormosklad.api.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+CMD ["sh", "-c", "exec granian --interface asgi bormosklad.api.app:app --host \"${GRANIAN_HOST:-0.0.0.0}\" --port \"${GRANIAN_PORT:-8000}\" --workers \"${GRANIAN_WORKERS:-2}\""]

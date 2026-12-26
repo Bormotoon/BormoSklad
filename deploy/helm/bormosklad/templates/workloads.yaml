@@ -12,11 +12,16 @@ stringData:
   POSTGRES_PASSWORD: {{ .Values.secrets.postgresPassword | quote }}
   APP_DB_USER: {{ .Values.secrets.appDbUser | quote }}
   APP_DB_PASSWORD: {{ .Values.secrets.appDbPassword | quote }}
+  BORMOSKLAD_APP_PASSWORD: {{ .Values.secrets.appDbPassword | quote }}
   DATABASE_URL: {{ .Values.secrets.databaseUrl | quote }}
   DATABASE_ADMIN_URL: {{ .Values.secrets.databaseAdminUrl | quote }}
   BORMOSKLAD_SECRET_KEY: {{ .Values.secrets.appSecretKey | quote }}
   BORMOSKLAD_ADMIN_API_KEY: {{ .Values.secrets.adminApiKey | quote }}
   VENDOR_JWT_SECRET: {{ .Values.secrets.vendorJwtSecret | quote }}
+  BORMOSKLAD_CREDENTIALS_KEY: {{ .Values.secrets.credentialsKey | quote }}
+  BORMOSKLAD_METRICS_TOKEN: {{ .Values.secrets.metricsToken | quote }}
+  BORMOSTATS_PEER_URL: {{ .Values.secrets.bormostatsPeerUrl | quote }}
+  BORMO_BRIDGE_SHARED_SECRET: {{ .Values.secrets.bridgeSharedSecret | quote }}
 ---
 {{- end }}
 apiVersion: v1
@@ -97,6 +102,38 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: wait-for-migrations
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - python
+            - -c
+            - |
+              import os, sys, time, psycopg
+              dsn = os.environ["DATABASE_URL"]
+              for _ in range(90):
+                  try:
+                      with psycopg.connect(dsn, connect_timeout=2) as conn:
+                          row = conn.execute("SELECT to_regclass('public.schema_migrations')").fetchone()
+                          if row and row[0] is not None:
+                              sys.exit(0)
+                  except Exception:
+                      pass
+                  time.sleep(2)
+              sys.exit(1)
+          envFrom:
+            - secretRef:
+                name: {{ $secretName }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
       containers:
         - name: api
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -109,6 +146,8 @@ spec:
               value: "2"
             - name: BORMOSKLAD_ENV
               value: "production"
+            - name: DB_PREPARE_THRESHOLD
+              value: "none"
           envFrom:
             - secretRef:
                 name: {{ $secretName }}
@@ -167,6 +206,38 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: wait-for-migrations
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - python
+            - -c
+            - |
+              import os, sys, time, psycopg
+              dsn = os.environ["DATABASE_URL"]
+              for _ in range(90):
+                  try:
+                      with psycopg.connect(dsn, connect_timeout=2) as conn:
+                          row = conn.execute("SELECT to_regclass('public.schema_migrations')").fetchone()
+                          if row and row[0] is not None:
+                              sys.exit(0)
+                  except Exception:
+                      pass
+                  time.sleep(2)
+              sys.exit(1)
+          envFrom:
+            - secretRef:
+                name: {{ $secretName }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
       containers:
         - name: worker
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -177,6 +248,8 @@ spec:
               value: "2"
             - name: BORMOSKLAD_ENV
               value: "production"
+            - name: DB_PREPARE_THRESHOLD
+              value: "none"
           envFrom:
             - secretRef:
                 name: {{ $secretName }}
@@ -235,6 +308,8 @@ spec:
               value: {{ .Values.pgbouncer.maxClientConn | quote }}
             - name: DEFAULT_POOL_SIZE
               value: {{ .Values.pgbouncer.defaultPoolSize | quote }}
+            - name: MAX_PREPARED_STATEMENTS
+              value: {{ .Values.pgbouncer.maxPreparedStatements | quote }}
             - name: AUTH_TYPE
               value: {{ .Values.pgbouncer.authType | quote }}
             - name: DB_HOST

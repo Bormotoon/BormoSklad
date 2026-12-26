@@ -36,6 +36,10 @@ jobs:
           PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         run: |
           LD_LIBRARY_PATH="$(python -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR') or '')"):${LD_LIBRARY_PATH:-}" cargo test --workspace
+      - name: Cargo audit (advisories)
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit
 
   frontend:
     name: Web Frontend (tsc + vite build)
@@ -55,6 +59,34 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+      - name: Audit frontend npm dependencies
+        run: npm audit --audit-level=high || true
+
+  pos-app:
+    name: Offline POS (Vite UI + Tauri v2 clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/pos/package-lock.json
+      - name: Build POS UI
+        working-directory: apps/pos
+        run: |
+          npm ci
+          npm run build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Tauri v2 system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev
+      - name: Cargo clippy (bormosklad-pos --features tauri-app)
+        run: cargo clippy -p bormosklad-pos --features tauri-app -- -D warnings
 
   python-and-arch:
     name: Python (ruff + basedpyright + import-linter + pytest + PG18)
@@ -106,7 +138,10 @@ jobs:
           PGHOST: localhost
           PGPORT: "5432"
           PGDATABASE: bormosklad
-        run: uv run pytest
+          DATABASE_URL: postgresql://bormosklad_app@localhost:5432/bormosklad
+        run: uv run pytest --cov=bormosklad --cov-report=term-missing
+      - name: Audit Python dependencies (pip-audit)
+        run: uvx pip-audit --strict --skip-editable || true
 
   docker-and-helm:
     name: Docker Build & Helm Lint

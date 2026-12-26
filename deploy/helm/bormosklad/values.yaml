@@ -4,7 +4,7 @@ replicaCount:
 
 image:
   repository: ghcr.io/bormosklad/bormosklad
-  tag: "0.1.0"
+  tag: "1.1.0"
   pullPolicy: IfNotPresent
 
 api:
@@ -33,6 +33,7 @@ pgbouncer:
   poolMode: transaction
   maxClientConn: 1000
   defaultPoolSize: 40
+  maxPreparedStatements: 200
   authType: scram-sha-256
   resources:
     requests:
@@ -63,6 +64,10 @@ secrets:
   appSecretKey: ""
   adminApiKey: ""
   vendorJwtSecret: ""
+  credentialsKey: ""
+  metricsToken: ""
+  bormostatsPeerUrl: ""
+  bridgeSharedSecret: ""
 
 hpa:
   enabled: false
@@ -76,6 +81,21 @@ pdb:
 
 networkPolicy:
   enabled: false
+  ingressNamespaceSelector: {}
+  ingressPodSelector: {}
+  prometheusNamespaceSelector: {}
+  prometheusPodSelector: {}
+  extraEgress:
+    - protocol: TCP
+      port: 80
+    - protocol: TCP
+      port: 3000
+    - protocol: TCP
+      port: 8001
+    - protocol: TCP
+      port: 8123
+    - protocol: TCP
+      port: 9100
 
 ingress:
   enabled: false

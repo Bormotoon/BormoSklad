@@ -8,9 +8,13 @@ metadata:
     {{- include "bormosklad.labels" . | nindent 4 }}
     app.kubernetes.io/component: migrate
   annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
+    {{- if .Release.IsUpgrade }}
+    "helm.sh/hook": pre-upgrade
     "helm.sh/hook-weight": "-5"
     "helm.sh/hook-delete-policy": before-hook-creation
+    {{- else }}
+    "argocd.argoproj.io/sync-wave": "-1"
+    {{- end }}
 spec:
   backoffLimit: 3
   template:

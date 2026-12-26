@@ -78,7 +78,32 @@ def test_helm_security_and_postgres_invariants() -> None:
 
     assert "-c" in workloads_text
     assert "jit=off" in workloads_text
-    assert '"helm.sh/hook": pre-install,pre-upgrade' in migration_text
+    assert "post-install" not in migration_text
+    assert '"helm.sh/hook": pre-upgrade' in migration_text
+    assert ".Release.IsUpgrade" in migration_text
+    assert "wait-for-migrations" in workloads_text
+    assert "name: DB_PREPARE_THRESHOLD" in workloads_text
+    assert 'value: "none"' in workloads_text
+    assert "MAX_PREPARED_STATEMENTS" in workloads_text
+    for key in (
+        "BORMOSKLAD_APP_PASSWORD",
+        "BORMOSKLAD_CREDENTIALS_KEY",
+        "BORMOSKLAD_METRICS_TOKEN",
+        "BORMOSTATS_PEER_URL",
+        "BORMO_BRIDGE_SHARED_SECRET",
+    ):
+        assert key in workloads_text, f"workloads.yaml Secret missing {key}"
+
+    extras_text = (HELM_DIR / "templates" / "extras.yaml").read_text(encoding="utf-8")
+    assert "BORMOSKLAD_METRICS_TOKEN" in extras_text
+    assert "authorization:" in extras_text
+    assert "ingressNamespaceSelector" in extras_text
+    assert "extraEgress" in extras_text
+
+    values_text = (HELM_DIR / "values.yaml").read_text(encoding="utf-8")
+    assert "maxPreparedStatements: 200" in values_text
+    for port in ("80", "3000", "8001", "8123", "9100"):
+        assert f"port: {port}" in values_text
 
 
 def test_dockerfile_and_dockerignore_invariants() -> None:
@@ -90,7 +115,13 @@ def test_dockerfile_and_dockerignore_invariants() -> None:
     df_text = dockerfile.read_text(encoding="utf-8")
     assert "AS rust-builder" in df_text
     assert "AS py-builder" in df_text
+    assert "AS frontend-builder" in df_text
     assert "AS runtime" in df_text
+    assert "/app/static" in df_text
+    assert "GRANIAN_HOST" in df_text
+    assert "GRANIAN_PORT" in df_text
+    assert "GRANIAN_WORKERS" in df_text
+    assert "/health/ready" in df_text
     assert "uv sync --frozen --no-dev --no-editable" in df_text
     assert "USER bormosklad" in df_text
     assert "HEALTHCHECK" in df_text
@@ -115,6 +146,7 @@ def test_docker_compose_invariants() -> None:
     assert "apply_all.py" in compose_prod
     for required_var in (
         "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}",
+        "${BORMOSKLAD_APP_PASSWORD:?BORMOSKLAD_APP_PASSWORD must be set}",
         "${BORMOSKLAD_SECRET_KEY:?BORMOSKLAD_SECRET_KEY must be set}",
         "${BORMOSKLAD_ADMIN_API_KEY:?BORMOSKLAD_ADMIN_API_KEY must be set}",
         "${VENDOR_JWT_SECRET:?VENDOR_JWT_SECRET must be set}",
@@ -122,6 +154,48 @@ def test_docker_compose_invariants() -> None:
         assert required_var in compose_prod, (
             f"docker-compose.yml missing required secret {required_var}"
         )
+
+    migrate_section = compose_prod.split("migrate:")[1].split("api:")[0]
+    assert "BORMOSKLAD_APP_PASSWORD" in migrate_section, (
+        "docker-compose.yml migrate service must receive BORMOSKLAD_APP_PASSWORD"
+    )
+
+    bootstrap_sql = (REPO_ROOT / "migrations" / "sql" / "0000_bootstrap_roles.sql").read_text(
+        encoding="utf-8"
+    )
+    assert "current_database()" in bootstrap_sql
+    assert "GRANT CONNECT ON DATABASE bormosklad" not in bootstrap_sql
+
+    apply_all_py = (REPO_ROOT / "migrations" / "apply_all.py").read_text(encoding="utf-8")
+    assert "BORMOSKLAD_APP_PASSWORD" in apply_all_py
+    assert "sql.Literal" in apply_all_py
+
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    for var_name in (
+        "BORMOSKLAD_APP_PASSWORD",
+        "BORMOSKLAD_CREDENTIALS_KEY",
+        "BORMOSKLAD_METRICS_TOKEN",
+        "BORMOSTATS_PEER_URL",
+        "BORMO_BRIDGE_SHARED_SECRET",
+    ):
+        assert var_name in env_example, f".env.example missing {var_name}"
+
+
+def test_db_prepare_threshold_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bormosklad.core.config import Settings
+
+    monkeypatch.delenv("DB_PREPARE_THRESHOLD", raising=False)
+    assert Settings().db_prepare_threshold is None
+
+    for raw, expected in (
+        ("none", None),
+        ("null", None),
+        ("", None),
+        ("0", 0),
+        ("5", 5),
+    ):
+        monkeypatch.setenv("DB_PREPARE_THRESHOLD", raw)
+        assert Settings().db_prepare_threshold == expected
 
 
 def test_helm_lint_if_installed() -> None:

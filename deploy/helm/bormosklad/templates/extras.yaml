@@ -1,4 +1,5 @@
 {{- $fullname := include "bormosklad.fullname" . -}}
+{{- $secretName := include "bormosklad.secretName" . -}}
 {{- if .Values.hpa.enabled }}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -55,6 +56,28 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name }}
+    - from:
+        - namespaceSelector:
+            {{- toYaml (.Values.networkPolicy.ingressNamespaceSelector | default dict) | nindent 12 }}
+          {{- if .Values.networkPolicy.ingressPodSelector }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.ingressPodSelector | nindent 12 }}
+          {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+    {{- if or .Values.serviceMonitor.enabled .Values.networkPolicy.prometheusNamespaceSelector .Values.networkPolicy.prometheusPodSelector }}
+    - from:
+        - namespaceSelector:
+            {{- toYaml (.Values.networkPolicy.prometheusNamespaceSelector | default dict) | nindent 12 }}
+          {{- if .Values.networkPolicy.prometheusPodSelector }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.prometheusPodSelector | nindent 12 }}
+          {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+    {{- end }}
   egress:
     - to:
         - podSelector:
@@ -65,6 +88,10 @@ spec:
           port: 53
         - protocol: TCP
           port: 443
+        {{- range .Values.networkPolicy.extraEgress }}
+        - protocol: {{ .protocol | default "TCP" }}
+          port: {{ .port }}
+        {{- end }}
 ---
 {{- end }}
 {{- if .Values.ingress.enabled }}
@@ -120,4 +147,9 @@ spec:
     - port: http
       path: /metrics
       interval: {{ .Values.serviceMonitor.interval }}
+      authorization:
+        type: Bearer
+        credentials:
+          name: {{ $secretName }}
+          key: BORMOSKLAD_METRICS_TOKEN
 {{- end }}

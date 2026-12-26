@@ -36,6 +36,7 @@ services:
     environment:
       PROCRASTINATE_APP: bormosklad.workers.app.worker_app
       DATABASE_ADMIN_URL: postgresql://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/bormosklad
+      BORMOSKLAD_APP_PASSWORD: ${BORMOSKLAD_APP_PASSWORD:?BORMOSKLAD_APP_PASSWORD must be set}
     depends_on:
       postgres:
         condition: service_healthy

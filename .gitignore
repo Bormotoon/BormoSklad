@@ -54,5 +54,6 @@ logs/
 
 # TODO files
 TODO.md
+TODO_FIXUP.md
 docs/todos
 *.tsbuildinfo
