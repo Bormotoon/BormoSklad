@@ -142,3 +142,86 @@ def test_f3_05_remap_filter_range_vendor_status_and_commerceml() -> None:
         [{"id": "1", "name": "X", "barcodes": [{"gtin": "4600000000999"}]}]
     )
     assert "4600000000999" in imp
+
+
+@pytest.mark.unit
+async def test_f8_request_id_structlog_masking_metrics_types_and_multiprocess(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from pathlib import Path
+
+    import structlog
+    from structlog.testing import capture_logs
+
+    from bormosklad.core.observability import MetricsRegistry, configure_logging
+
+    # 1. X-Request-Id header returned by API
+    app = create_app()
+    app.state.db_pool = None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        r = await client.get("/health/live", headers={"X-Request-Id": "req-f8-test-123"})
+        assert r.status_code == 200
+        assert r.headers.get("x-request-id") == "req-f8-test-123"
+        r_m = await client.get("/metrics")
+        assert r_m.status_code == 200
+        assert "# TYPE bormosklad_http_requests_total counter" in r_m.text
+        assert "# TYPE bormosklad_http_request_duration_ms histogram" in r_m.text
+        assert 'bormosklad_http_request_duration_ms_bucket{le="+Inf"}' in r_m.text
+        assert "bormosklad_http_request_duration_ms_sum" in r_m.text
+        assert "bormosklad_http_request_duration_ms_count" in r_m.text
+
+    # 2. structlog sanitization masks passwords & tokens
+    configure_logging(env="production", log_level="INFO")
+    with capture_logs() as cap:
+        log = structlog.get_logger("f8-test")
+        log.info("login", password="SuperSecretPassword!", token="tok-123", user="bob")
+    # sanitize_log_record runs in configured processor chain; also assert directly
+    assert len(cap) == 1
+    from bormosklad.core.observability import sanitize_log_record
+
+    redacted = sanitize_log_record(dict(cap[0]))
+    assert redacted["password"] == "***REDACTED***"
+    assert redacted["token"] == "***REDACTED***"
+    assert redacted["user"] == "bob"
+
+    # 3. Multiprocess merge across 2 PID snapshot files + label escaping
+    assert isinstance(tmp_path, Path)
+    mp_dir = tmp_path / "prom_mp"
+    mp_dir.mkdir()
+    (mp_dir / "metrics_101.json").write_text(
+        json.dumps(
+            {
+                "http_429_total": 3,
+                "doc_posting_count": 2,
+                "doc_posting_sum_ms": 50,
+                "http_requests_total": {'GET\t/a"b\n\t2xx': 4},
+                "worker_tasks_total": {"costing.repost_sku\tok": 7},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mp_dir / "metrics_102.json").write_text(
+        json.dumps(
+            {
+                "http_429_total": 5,
+                "doc_posting_count": 3,
+                "doc_posting_sum_ms": 75,
+                "http_requests_total": {'GET\t/a"b\n\t2xx': 6},
+                "worker_tasks_total": {"costing.repost_sku\tok": 2},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(mp_dir))
+    reg = MetricsRegistry()
+    rendered = reg.render_prometheus()
+    assert "bormosklad_http_429_total 8" in rendered
+    assert "bormosklad_doc_posting_count 5" in rendered
+    assert "bormosklad_doc_posting_sum_ms 125" in rendered
+    assert (
+        'bormosklad_http_requests_total{method="GET",route="/a\\"b\\n",status="2xx"} 10' in rendered
+    )
+    assert "# TYPE bormosklad_worker_tasks_total counter" in rendered
+    assert 'bormosklad_worker_tasks_total{task="costing.repost_sku",status="ok"} 9' in rendered

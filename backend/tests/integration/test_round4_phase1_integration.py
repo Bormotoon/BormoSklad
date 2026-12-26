@@ -104,11 +104,11 @@ async def test_r4_02_r4_03_r4_04_rbac_abac_mcp_vendor_and_creds(
         emp_norole = await create_employee(
             app_pool,
             tenant.id,
-            EmployeeCreate(name="NoRole", login="norole", password="pw1"),
+            EmployeeCreate(name="NoRole", login="norole", password="password1"),
         )
         async with tenant_tx(app_pool, tenant.id) as conn:
             _, _, scopes_nr = await authenticate_employee_by_login(
-                conn, tenant_id=tenant.id, login="norole", password="pw1"
+                conn, tenant_id=tenant.id, login="norole", password="password1"
             )
             assert scopes_nr == ()
 
@@ -127,7 +127,7 @@ async def test_r4_02_r4_03_r4_04_rbac_abac_mcp_vendor_and_creds(
             EmployeeCreate(
                 name="NoDept",
                 login="nodept",
-                password="pw2",
+                password="password2",
                 role_id=role_ro.id,
                 department_id=None,
                 allowed_warehouse_ids=[wh1.id],

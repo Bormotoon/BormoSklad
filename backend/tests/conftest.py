@@ -8,7 +8,14 @@ from typing import TYPE_CHECKING
 import pytest
 from psycopg.conninfo import make_conninfo
 
+from bormosklad.core.config import reset_settings_cache
 from bormosklad.core.db import create_db_pool
+
+
+@pytest.fixture(autouse=True)
+def _auto_reset_settings_cache() -> None:
+    reset_settings_cache()
+
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator

@@ -54,15 +54,19 @@ def create_db_pool(
     *,
     min_size: int = 2,
     max_size: int = 16,
+    prepare_threshold: int | None = None,
 ) -> AsyncConnectionPool[AsyncConnection]:
     """Create a psycopg 3 async connection pool.
 
     Note: Caller must open/close the pool in application lifespan (`async with pool:`).
+    `prepare_threshold=None` disables server-side prepared statements (PgBouncer safe).
+    In psycopg 3, `0` forces immediate prepare on the first execution (do NOT use 0 to disable).
     """
     return AsyncConnectionPool(
         conninfo=conninfo,
         min_size=min_size,
         max_size=max_size,
+        kwargs={"prepare_threshold": prepare_threshold},
         open=False,
     )
 

@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _INSECURE_DEFAULTS = frozenset(
@@ -25,6 +24,8 @@ class Settings(BaseSettings):
     env: str = Field(default="development", alias="BORMOSKLAD_ENV")
     log_level: str = Field(default="INFO", alias="BORMOSKLAD_LOG_LEVEL")
     base_url: str = Field(default="http://localhost:8000", alias="BORMOSKLAD_BASE_URL")
+    static_dir: str = Field(default="/app/static", alias="BORMOSKLAD_STATIC_DIR")
+    blob_dir: str = Field(default="", alias="BORMOSKLAD_BLOB_DIR")
 
     database_url: str = Field(
         default="postgresql://bormosklad_app@localhost:5432/bormosklad",
@@ -32,9 +33,22 @@ class Settings(BaseSettings):
     )
     db_pool_min_size: int = Field(default=2, alias="DB_POOL_MIN_SIZE")
     db_pool_max_size: int = Field(default=16, alias="DB_POOL_MAX_SIZE")
+    # None disables server-side prepared statements in psycopg 3 (PgBouncer safe).
+    # Note: 0 in psycopg 3 means "prepare immediately on the 1st execution", NOT disable!
+    db_prepare_threshold: int | None = Field(default=None, alias="DB_PREPARE_THRESHOLD")
+
+    @field_validator("db_prepare_threshold", mode="before")
+    @classmethod
+    def _parse_prepare_threshold(cls, v: object) -> object:
+        if v is None:
+            return None
+        if isinstance(v, str) and v.strip().lower() in ("", "none", "null", "off", "disable"):
+            return None
+        return v
 
     strict_remap_gzip: bool = Field(default=False, alias="STRICT_REMAP_GZIP")
     cors_origins: list[str] = Field(default_factory=list, alias="BORMOSKLAD_CORS_ORIGINS")
+    trusted_proxies: list[str] = Field(default_factory=list, alias="BORMOSKLAD_TRUSTED_PROXIES")
     allow_dev_tenant_header: bool = Field(
         default=False,
         alias="BORMOSKLAD_ALLOW_DEV_TENANT_HEADER",
@@ -52,6 +66,7 @@ class Settings(BaseSettings):
         alias="VENDOR_JWT_SECRET",
     )
     credentials_key: str = Field(default="", alias="BORMOSKLAD_CREDENTIALS_KEY")
+    credentials_fallback_keys: str = Field(default="", alias="BORMOSKLAD_CREDENTIALS_FALLBACK_KEYS")
     metrics_token: str = Field(default="", alias="BORMOSKLAD_METRICS_TOKEN")
 
     # Chestny ZNAK (GIS MT True API & Local Module)
@@ -103,27 +118,25 @@ class Settings(BaseSettings):
                         f"{name} must be a strong non-default secret (>= 32 chars) "
                         f"when BORMOSKLAD_ENV={self.env!r}"
                     )
+            if not self.credentials_key or len(self.credentials_key) < 32:
+                raise ValueError(
+                    "BORMOSKLAD_CREDENTIALS_KEY must be set (>= 32 chars) "
+                    f"when BORMOSKLAD_ENV={self.env!r}"
+                )
+            if self.credentials_key == self.secret_key:
+                raise ValueError(
+                    "BORMOSKLAD_CREDENTIALS_KEY must not equal BORMOSKLAD_SECRET_KEY "
+                    f"when BORMOSKLAD_ENV={self.env!r}"
+                )
         return self
 
 
-_ENV_PREFIXES = (
-    "BORMOSKLAD_",
-    "BORMO",
-    "DATABASE_",
-    "DB_POOL_",
-    "STRICT_",
-    "VENDOR_",
-    "GIS_",
-    "CHESTNY_",
-    "MARKING_",
-)
-
-
-@lru_cache(maxsize=8)
-def _build_settings(_env_snapshot: tuple[tuple[str, str], ...]) -> Settings:
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached process Settings (call `reset_settings_cache()` after env changes)."""
     return Settings()
 
 
-def get_settings() -> Settings:
-    snap = tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith(_ENV_PREFIXES)))
-    return _build_settings(snap)
+def reset_settings_cache() -> None:
+    """Clear the cached Settings singleton (used in tests and config reload)."""
+    get_settings.cache_clear()

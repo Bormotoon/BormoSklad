@@ -76,6 +76,7 @@ def test_r4_02_production_rejects_dev_secrets_and_sanitizes_logs() -> None:
         BORMOSKLAD_SECRET_KEY="a" * 32,
         BORMOSKLAD_ADMIN_API_KEY="b" * 32,
         VENDOR_JWT_SECRET="c" * 32,
+        BORMOSKLAD_CREDENTIALS_KEY="d" * 32,
     )
     assert ok.env == "production"
 
@@ -157,6 +158,89 @@ def test_r4_05_credentials_encryption_roundtrip_and_tamper() -> None:
     tampered = {"_encrypted": enc["_encrypted"][:-4] + "AAAA"}
     with pytest.raises(ValueError, match="integrity"):
         decrypt_credentials(tampered, key_material=km)
+
+
+@pytest.mark.unit
+def test_t3_1_auth_bridge_hmac_nonce_and_password_policy() -> None:
+    from pydantic import ValidationError
+
+    from bormosklad.modules.iam.rbac import EmployeeCreate
+    from bormosklad.modules.integrations.bormostats_bridge.schemas import BridgeConnectRequest
+    from bormosklad.modules.integrations.bormostats_bridge.service import (
+        compute_bridge_signature,
+        verify_bridge_signature,
+    )
+
+    with pytest.raises(ValidationError):
+        BridgeConnectRequest(hmac_secret="short-secret")
+    assert BridgeConnectRequest(hmac_secret="a" * 32).hmac_secret == "a" * 32
+
+    with pytest.raises(ValidationError):
+        EmployeeCreate(name="Bob", login="bob", password="short")
+    assert EmployeeCreate(name="Bob", login="bob", password="long-password-1").password is not None
+
+    sec = "s" * 32
+    sig_n1 = compute_bridge_signature(sec, 1000, b"", nonce="n1")
+    sig_n2 = compute_bridge_signature(sec, 1000, b"", nonce="n2")
+    assert sig_n1 != sig_n2
+    assert verify_bridge_signature(sec, 1000, b"", sig_n1, nonce="n1", now_ts=1000) is True
+    assert verify_bridge_signature(sec, 1000, b"", sig_n1, nonce="n2", now_ts=1000) is False
+
+
+@pytest.mark.unit
+def test_t3_2_aead_v2_aad_rotation_legacy_v1_and_prod_validator() -> None:
+    import base64
+    import hashlib
+    import hmac
+
+    from bormosklad.core.config import Settings
+
+    old_km = "old-credentials-key-32-chars-min!"
+    new_km = "new-credentials-key-32-chars-min!"
+    aad = b"tenant-1:marketplace"
+
+    enc_v2 = encrypt_credentials({"secret": "top"}, key_material=old_km, aad=aad)
+    assert enc_v2["_encrypted"].startswith("v2:")
+    assert decrypt_credentials(enc_v2, key_material=old_km, aad=aad) == {"secret": "top"}
+
+    # Mismatched AAD must fail
+    with pytest.raises(ValueError, match="integrity"):
+        decrypt_credentials(enc_v2, key_material=old_km, aad=b"tenant-2:marketplace")
+
+    # Key rotation: decrypt with new primary + old in fallback_keys
+    assert decrypt_credentials(enc_v2, key_material=new_km, fallback_keys=[old_km], aad=aad) == {
+        "secret": "top"
+    }
+
+    # Legacy v1 envelope still decrypts
+    enc_key = hmac.new(old_km.encode(), b"bormosklad-creds-enc-v1", hashlib.sha256).digest()
+    mac_key = hmac.new(old_km.encode(), b"bormosklad-creds-mac-v1", hashlib.sha256).digest()
+    pt = b'{"legacy":true}'
+    nonce = b"0123456789abcdef"
+    ks = hmac.new(enc_key, nonce + (0).to_bytes(4, "big"), hashlib.sha256).digest()[: len(pt)]
+    ct = bytes(a ^ b for a, b in zip(pt, ks, strict=True))
+    tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    v1_env = {"_encrypted": "v1:" + base64.urlsafe_b64encode(nonce + ct + tag).decode("ascii")}
+    assert decrypt_credentials(v1_env, key_material=old_km) == {"legacy": True}
+
+    # Production validator rejects empty or == secret_key credentials_key
+    strong = "x" * 40
+    with pytest.raises(ValueError, match="BORMOSKLAD_CREDENTIALS_KEY"):
+        Settings(
+            BORMOSKLAD_ENV="production",
+            BORMOSKLAD_SECRET_KEY=strong,
+            BORMOSKLAD_ADMIN_API_KEY="y" * 40,
+            VENDOR_JWT_SECRET="z" * 40,
+            BORMOSKLAD_CREDENTIALS_KEY="",
+        )
+    with pytest.raises(ValueError, match="must not equal"):
+        Settings(
+            BORMOSKLAD_ENV="production",
+            BORMOSKLAD_SECRET_KEY=strong,
+            BORMOSKLAD_ADMIN_API_KEY="y" * 40,
+            VENDOR_JWT_SECRET="z" * 40,
+            BORMOSKLAD_CREDENTIALS_KEY=strong,
+        )
 
 
 @pytest.mark.unit

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hmac
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -14,6 +14,7 @@ from bormosklad.api.auth import (
     AuthContext,
     is_token_revoked,
     issue_scoped_token,
+    revoke_token,
     verify_scoped_token,
 )
 from bormosklad.api.v2.deps import AuthDep, DbPoolDep, require_scope
@@ -77,6 +78,16 @@ class TokenIssueRequest(BaseModel):
 class TokenIssueResponse(BaseModel):
     access_token: str
     token_type: str = "Bearer"  # noqa: S105
+
+
+@router.post("/tokens/revoke", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_current_token(
+    pool: DbPoolDep,
+    auth: AuthDep,
+) -> None:
+    """Revoke the caller's current Bearer token (logout)."""
+    expires_at = datetime.fromtimestamp(auth.exp, tz=UTC)
+    await revoke_token(pool, auth.tenant_id, auth.token_id, expires_at)
 
 
 @router.post("/tokens", response_model=TokenIssueResponse)

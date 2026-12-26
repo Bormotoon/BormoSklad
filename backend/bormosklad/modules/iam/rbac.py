@@ -103,7 +103,7 @@ class EmployeeCreate(BaseModel):
     department_id: UUID | None = None
     allowed_warehouse_ids: list[UUID] = Field(default_factory=list)
     can_view_cost: bool = False
-    password: str | None = Field(default=None, min_length=1)
+    password: str | None = Field(default=None, min_length=8)
 
 
 class EmployeeRead(BaseModel):

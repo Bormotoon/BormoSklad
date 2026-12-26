@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
 from bormosklad.api.auth import issue_scoped_token, revoke_token, verify_scoped_token
+from bormosklad.core.crypto import decrypt_credentials, encrypt_credentials
 from bormosklad.core.db import tenant_tx
 from bormosklad.core.errors import PermissionDeniedError
 from bormosklad.core.uuid7 import uuid7
@@ -58,6 +59,7 @@ async def vendor_install_or_activate(
         scopes=("catalog:read", "docs:read", "docs:write", "inventory:read"),
         token_id=f"vendor:{app_uid}:{tid}:{uuid7()}",
     )
+    stored_token = str(encrypt_credentials({"token": access_token})["_encrypted"])
     async with tenant_tx(pool, tid) as conn, conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(
             """
@@ -77,13 +79,14 @@ async def vendor_install_or_activate(
                 tid,
                 app_uid,
                 payload.name,
-                access_token,
+                stored_token,
                 Jsonb(payload.widgets),
                 Jsonb(payload.buttons),
             ),
         )
         row = await cur.fetchone()
     assert row is not None
+    row["access_token"] = access_token
     return VendorAppRead.model_validate(row)
 
 
@@ -134,7 +137,13 @@ async def vendor_deactivate_app(
         row = await cur.fetchone()
     if row is not None and row[0]:
         with suppress(Exception):
-            ctx = verify_scoped_token(str(row[0]))
+            raw_tok = str(row[0])
+            plain_tok = (
+                str(decrypt_credentials({"_encrypted": raw_tok})["token"])
+                if raw_tok.startswith(("v1:", "v2:"))
+                else raw_tok
+            )
+            ctx = verify_scoped_token(plain_tok)
             await revoke_token(pool, tid, ctx.token_id, datetime.fromtimestamp(ctx.exp, tz=UTC))
     return {"status": "SUSPENDED"}
 

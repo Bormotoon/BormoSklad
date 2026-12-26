@@ -7,7 +7,8 @@ import hmac
 import logging
 import time
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import bormosklad_core
 import httpx
@@ -15,7 +16,8 @@ import orjson
 from fastapi import FastAPI, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from bormosklad import __version__
 from bormosklad.api.mcp_router import mcp_router
@@ -26,7 +28,7 @@ from bormosklad.api.remap12.router import (
     remap12_router,
     remap_error_response,
 )
-from bormosklad.api.v2.deps import AuthDep, DbPoolDep
+from bormosklad.api.v2.deps import AuthDep
 from bormosklad.api.v2.router import api_v2_router
 from bormosklad.api.vendor10 import vendor10_router
 from bormosklad.core.config import get_settings
@@ -37,7 +39,8 @@ from bormosklad.core.errors import (
     InsufficientStockError,
     PermissionDeniedError,
 )
-from bormosklad.core.observability import metrics_registry
+from bormosklad.core.events import event_broadcaster, run_pg_listen_loop
+from bormosklad.core.observability import configure_logging, metrics_registry
 from bormosklad.modules.retail.marking import GIS_MT_TIMEOUT_SEC, HttpGisMtClient
 
 if TYPE_CHECKING:
@@ -53,6 +56,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         settings.database_url,
         min_size=settings.db_pool_min_size,
         max_size=settings.db_pool_max_size,
+        prepare_threshold=settings.db_prepare_threshold,
     )
     async with (
         pool,
@@ -68,11 +72,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             )
         else:
             app.state.gis_mt_client = None
-        yield
+        stop_event = asyncio.Event()
+        listen_task = asyncio.create_task(
+            run_pg_listen_loop(settings.database_url, event_broadcaster, stop_event)
+        )
+        try:
+            yield
+        finally:
+            stop_event.set()
+            listen_task.cancel()
+            with __import__("contextlib").suppress(asyncio.CancelledError):
+                await listen_task
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    configure_logging(env=settings.env, log_level=settings.log_level)
     app = FastAPI(
         title="BormoSklad API",
         version=__version__,
@@ -90,7 +105,42 @@ def create_app() -> FastAPI:
             allow_methods=["*"],
             allow_headers=["*"],
         )
-    app.add_middleware(GZipMiddleware, minimum_size=500)
+
+    @app.middleware("http")
+    async def request_id_and_metrics_middleware(request: Request, call_next: Any) -> Response:
+        import structlog
+
+        from bormosklad.core.uuid7 import uuid7
+
+        raw_rid = request.headers.get("X-Request-Id", "").strip()
+        req_id = raw_rid if (raw_rid and len(raw_rid) <= 128) else str(uuid7())
+        structlog.contextvars.clear_contextvars()
+        structlog.contextvars.bind_contextvars(request_id=req_id)
+        t0 = time.monotonic_ns()
+        response: Response = await call_next(request)
+        elapsed_ms = max(0, (time.monotonic_ns() - t0) // 1_000_000)
+        route_obj = request.scope.get("route")
+        route_tpl = getattr(route_obj, "path", request.url.path) if route_obj else "unmatched"
+        metrics_registry.observe_http_request(
+            request.method, str(route_tpl), response.status_code, elapsed_ms
+        )
+        response.headers["X-Request-Id"] = req_id
+        return response
+
+    class _SelectiveGZipMiddleware:
+        """Apply GZip compression to normal responses while bypassing SSE streams."""
+
+        def __init__(self, asgi_app: Any, minimum_size: int = 500) -> None:
+            self._inner = asgi_app
+            self._gzip = GZipMiddleware(asgi_app, minimum_size=minimum_size)
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            if scope.get("type") == "http" and scope.get("path") == "/api/v2/events/stream":
+                await self._inner(scope, receive, send)
+                return
+            await self._gzip(scope, receive, send)
+
+    app.add_middleware(_SelectiveGZipMiddleware, minimum_size=500)
 
     @app.exception_handler(StrictGzipRequiredError)
     async def strict_gzip_handler(_request: Request, _exc: StrictGzipRequiredError) -> Response:
@@ -259,10 +309,20 @@ def create_app() -> FastAPI:
             depth_val = int(metrics_cache["depth"])
             lag_val = int(metrics_cache["lag"])
 
+        pool_ref = getattr(request.app.state, "db_pool", None)
+        p_size = p_avail = p_wait = 0
+        if pool_ref is not None and hasattr(pool_ref, "get_stats"):
+            p_stats = pool_ref.get_stats()
+            p_size = int(p_stats.get("pool_size", 0))
+            p_avail = int(p_stats.get("pool_available", 0))
+            p_wait = int(p_stats.get("requests_waiting", 0))
         return PlainTextResponse(
             metrics_registry.render_prometheus(
                 procrastinate_depth=depth_val,
                 sync_lag_count=lag_val,
+                db_pool_size=p_size,
+                db_pool_available=p_avail,
+                db_pool_waiting=p_wait,
             ),
             media_type="text/plain; version=0.0.4",
         )
@@ -273,19 +333,43 @@ def create_app() -> FastAPI:
     app.include_router(vendor10_router)
     app.include_router(mcp_router)
 
+    @app.post("/api/v2/events/ticket", tags=["events"])
+    async def create_sse_ticket(auth: AuthDep) -> dict[str, str]:
+        """Issue a short-lived single-use SSE ticket bound to the caller's tenant."""
+        return {"ticket": event_broadcaster.issue_ticket(auth.tenant_id, ttl_seconds=60)}
+
     @app.get("/api/v2/events/stream", tags=["events"])
     async def sse_events_stream(
         request: Request,
-        pool: DbPoolDep,
-        auth: AuthDep,
         max_events: int | None = Query(default=None, ge=1, le=100),
+        ticket: str | None = Query(default=None),
     ) -> StreamingResponse:
+        from uuid import UUID
+
+        from bormosklad.api.auth import is_token_revoked, verify_scoped_token
+        from bormosklad.core.errors import AuthenticationError
+
+        pool = request.app.state.db_pool
+
+        auth_hdr = request.headers.get("Authorization", "")
+        if ticket:
+            tid_str = await event_broadcaster.consume_ticket_db(pool, ticket)
+            if tid_str is None:
+                raise AuthenticationError("Invalid or expired SSE ticket")
+            tenant_id = UUID(tid_str)
+        elif auth_hdr.startswith("Bearer "):
+            ctx = verify_scoped_token(auth_hdr.removeprefix("Bearer ").strip())
+            if await is_token_revoked(pool, ctx.tenant_id, ctx.token_id):
+                raise AuthenticationError("Token was revoked")
+            tenant_id = ctx.tenant_id
+        else:
+            raise AuthenticationError("Missing Bearer token or SSE ticket")
+
         async def _event_gen() -> AsyncGenerator[bytes]:
-            emitted = 0
-            while max_events is None or emitted < max_events:
-                if await request.is_disconnected():
-                    break
-                async with tenant_tx(pool, auth.tenant_id) as conn:
+            sub_q = event_broadcaster.subscribe(tenant_id)
+            try:
+                # Initial snapshot once on connect (no polling loop!)
+                async with tenant_tx(pool, tenant_id) as conn:
                     cur1 = await conn.execute(
                         """
                         SELECT status, COUNT(*)::int
@@ -293,7 +377,7 @@ def create_app() -> FastAPI:
                         WHERE tenant_id = %s
                         GROUP BY status
                         """,
-                        (auth.tenant_id,),
+                        (tenant_id,),
                     )
                     task_counts = {str(r[0]): int(r[1]) for r in await cur1.fetchall()}
                     cur2 = await conn.execute(
@@ -302,24 +386,61 @@ def create_app() -> FastAPI:
                         FROM stock_sync_state
                         WHERE tenant_id = %s AND dirty = TRUE
                         """,
-                        (auth.tenant_id,),
+                        (tenant_id,),
                     )
                     dirty_row = await cur2.fetchone()
                     dirty_count = int(dirty_row[0]) if dirty_row else 0
-                payload = orjson.dumps(
+                init_payload = orjson.dumps(
                     {
-                        "tenant_id": str(auth.tenant_id),
+                        "tenant_id": str(tenant_id),
                         "async_tasks": task_counts,
                         "dirty_sync_count": dirty_count,
                     }
                 ).decode("utf-8")
-                yield f"event: status\ndata: {payload}\n\n".encode()
-                emitted += 1
-                if max_events is not None and emitted >= max_events:
-                    break
-                await asyncio.sleep(2.0)
+                yield f"event: status\ndata: {init_payload}\n\n".encode()
+                emitted = 1
+                while max_events is None or emitted < max_events:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(sub_q.get(), timeout=15.0)
+                        evt_bytes = orjson.dumps(evt).decode("utf-8")
+                        yield f"event: update\ndata: {evt_bytes}\n\n".encode()
+                        emitted += 1
+                    except TimeoutError:
+                        yield b": ping\n\n"
+            finally:
+                event_broadcaster.unsubscribe(tenant_id, sub_q)
 
-        return StreamingResponse(_event_gen(), media_type="text/event-stream")
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Content-Encoding": "identity",
+            },
+        )
+
+    static_root = Path(settings.static_dir).resolve()
+    index_file = static_root / "index.html"
+    if static_root.is_dir() and index_file.is_file():
+        assets_dir = static_root / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="static-assets")
+
+        _reserved_prefixes = ("api/", "health", "metrics", "mcp", "docs", "redoc", "openapi.json")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def spa_fallback(full_path: str) -> Any:
+            normalized = full_path.lstrip("/")
+            if normalized == "api" or normalized.startswith(_reserved_prefixes):
+                return JSONResponse({"detail": "Not Found"}, status_code=status.HTTP_404_NOT_FOUND)
+            if normalized:
+                candidate = (static_root / normalized).resolve()
+                if candidate.is_relative_to(static_root) and candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(index_file)
 
     return app
 
