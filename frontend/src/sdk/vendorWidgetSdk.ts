@@ -7,9 +7,12 @@ export interface WidgetContextMessage {
 
 export function initVendorWidget(
   onContext: (msg: WidgetContextMessage) => void,
-  parentOrigin?: string,
+  parentOrigin: string,
 ): () => void {
-  const targetOrigin = parentOrigin ?? window.location.origin;
+  const targetOrigin = parentOrigin.trim();
+  if (!targetOrigin || targetOrigin === "*") {
+    throw new Error("parentOrigin is required and cannot be '*'");
+  }
   const handler = (event: MessageEvent<WidgetContextMessage>) => {
     if (event.origin !== targetOrigin) {
       return;

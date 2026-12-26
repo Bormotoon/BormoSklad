@@ -25,6 +25,10 @@ export function DocumentsScreen({
   selectedWarehouseId,
   assortment,
   onCreated,
+  hasNextPage,
+  isFetchingNextPage,
+  onLoadMore,
+  onOpenDetail,
 }: {
   client: ApiClient;
   documents: DocumentRecord[];
@@ -34,6 +38,10 @@ export function DocumentsScreen({
   selectedWarehouseId: string;
   assortment: AssortmentItem[];
   onCreated: () => void;
+  hasNextPage?: boolean;
+  isFetchingNextPage?: boolean;
+  onLoadMore?: () => void;
+  onOpenDetail?: (id: string) => void;
 }) {
   const [docType, setDocType] = useState("demand");
   const [docNumber, setDocNumber] = useState("DOC-001");
@@ -418,6 +426,15 @@ export function DocumentsScreen({
                     УПД 5.03 (XML)
                   </button>
                 )}
+                {onOpenDetail && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenDetail(d.id)}
+                    className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    Открыть
+                  </button>
+                )}
                 <button
                   type="button"
                   aria-label={`Удалить документ ${d.doc_number}`}
@@ -430,6 +447,18 @@ export function DocumentsScreen({
             </div>
           ))}
         </div>
+        {hasNextPage && onLoadMore && (
+          <div className="border-t border-slate-200 p-3 text-center">
+            <button
+              type="button"
+              disabled={isFetchingNextPage}
+              onClick={onLoadMore}
+              className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {isFetchingNextPage ? "Загрузка..." : "Загрузить ещё"}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

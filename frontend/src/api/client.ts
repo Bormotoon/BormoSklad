@@ -68,12 +68,16 @@ export interface AssortmentItem {
   code: string | null;
   article: string | null;
   buy_price_minor?: number | null;
+  sale_prices?: Array<{ value_minor?: number; value?: number; currency?: string; price_type?: string }>;
+  barcodes?: Array<{ type: string; value: string }>;
+  tracking_type?: string;
   archived: boolean;
 }
 
 export interface StockBalance {
   warehouse_id: string;
   assortment_id: string;
+  assortment_name?: string;
   stock_qty: string;
   reserve_qty: string;
   intransit_qty: string;
@@ -101,6 +105,8 @@ export interface DocumentRecord {
   counterparty_id?: string | null;
   warehouse_id: string | null;
   sum_minor: number;
+  overhead_minor?: number;
+  vat_enabled?: boolean;
   positions: DocumentLine[];
 }
 
@@ -869,5 +875,86 @@ export class ApiClient {
 
   disconnectBridge(): Promise<BridgeStatusRecord> {
     return this.request("/integrations/bridge/disconnect", { method: "POST" });
+  }
+
+  listAssortmentPage(
+    limit = 50,
+    afterId?: string | null,
+  ): Promise<{ items: AssortmentItem[]; next_cursor?: string | null }> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (afterId) qs.set("after_id", afterId);
+    return this.request(`/catalog/assortment?${qs.toString()}`);
+  }
+
+  listDocumentsPage(
+    docType?: string,
+    limit = 50,
+    afterId?: string | null,
+  ): Promise<{ items: DocumentRecord[]; next_cursor?: string | null }> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (docType) qs.set("doc_type", docType);
+    if (afterId) qs.set("after_id", afterId);
+    return this.request(`/documents?${qs.toString()}`);
+  }
+
+  getAssortmentItem(id: string): Promise<AssortmentItem> {
+    return this.request(`/catalog/assortment/${id}`);
+  }
+
+  updateAssortmentItem(
+    id: string,
+    payload: Record<string, unknown>,
+  ): Promise<AssortmentItem> {
+    return this.request(`/catalog/assortment/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getDocumentById(id: string): Promise<DocumentRecord> {
+    return this.request(`/documents/${id}`);
+  }
+
+  getStockBalances(): Promise<StockBalance[]> {
+    return this.request("/inventory/balances");
+  }
+
+  getProfitabilityReport(): Promise<
+    Array<{
+      group_id?: string | null;
+      group_name: string;
+      revenue_minor: number;
+      cogs_minor?: number | null;
+      profit_minor?: number | null;
+    }>
+  > {
+    return this.request("/reporting/profitability");
+  }
+
+  getTurnoverReport(): Promise<
+    Array<{
+      assortment_id: string;
+      assortment_name: string;
+      inward_qty: string;
+      outward_qty: string;
+    }>
+  > {
+    return this.request("/reporting/turnover");
+  }
+
+  getSettlementsReport(): Promise<
+    Array<{
+      counterparty_id: string;
+      counterparty_name: string;
+      demands_minor: number;
+      supplies_minor: number;
+      balance_minor: number;
+    }>
+  > {
+    return this.request("/reporting/settlements");
+  }
+
+  issueSseTicket(): Promise<{ ticket: string }> {
+    return this.request("/events/ticket", { method: "POST" });
   }
 }

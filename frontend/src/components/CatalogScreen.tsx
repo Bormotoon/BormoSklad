@@ -34,11 +34,19 @@ export function CatalogScreen({
   items,
   balances,
   onCreated,
+  hasNextPage,
+  isFetchingNextPage,
+  onLoadMore,
+  onOpenDetail,
 }: {
   client?: ApiClient;
   items: AssortmentItem[];
   balances: StockBalance[];
   onCreated?: () => void;
+  hasNextPage?: boolean;
+  isFetchingNextPage?: boolean;
+  onLoadMore?: () => void;
+  onOpenDetail?: (id: string) => void;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
@@ -213,7 +221,13 @@ export function CatalogScreen({
                 virtualizer.getVirtualItems().map((vr) => {
                   const row = rows[vr.index];
                   return (
-                    <tr key={row.id} className="border-b border-slate-100 hover:bg-slate-50">
+                    <tr
+                      key={row.id}
+                      onClick={() => onOpenDetail?.(row.original.id)}
+                      className={`border-b border-slate-100 hover:bg-slate-50 ${
+                        onOpenDetail ? "cursor-pointer" : ""
+                      }`}
+                    >
                       {row.getVisibleCells().map((cell) => (
                         <td key={cell.id} className="px-3 py-2 text-slate-800">
                           {flexRender(cell.column.columnDef.cell, cell.getContext())}
@@ -226,6 +240,18 @@ export function CatalogScreen({
             </tbody>
           </table>
         </div>
+        {hasNextPage && onLoadMore && (
+          <div className="border-t border-slate-200 p-3 text-center">
+            <button
+              type="button"
+              disabled={isFetchingNextPage}
+              onClick={onLoadMore}
+              className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {isFetchingNextPage ? "Загрузка..." : "Загрузить ещё"}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

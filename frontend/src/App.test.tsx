@@ -19,6 +19,8 @@ describe("BormoSklad Frontend", () => {
   it("enforces parentOrigin on vendorWidgetSdk postMessage", () => {
     const onCtx = vi.fn();
     const cleanup = initVendorWidget(onCtx, "https://trusted.example");
+    expect(() => initVendorWidget(onCtx, "*")).toThrow();
+    expect(() => initVendorWidget(onCtx, "")).toThrow();
     window.dispatchEvent(
       new MessageEvent("message", {
         origin: "https://evil.example",
@@ -132,7 +134,9 @@ describe("BormoSklad Frontend", () => {
       render(<App />);
       expect(await screen.findByText(/ОПиУ/)).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Розница" }));
-      expect(window.location.hash).toBe("#/retail");
+      await waitFor(() => {
+        expect(window.location.hash).toBe("#/retail");
+      });
     } finally {
       window.sessionStorage.removeItem("bormosklad_access_token");
       window.location.hash = "";
