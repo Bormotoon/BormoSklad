@@ -32,22 +32,23 @@
 #v(8pt)
 
 #table(
-  columns: (22pt, 55pt, 1fr, 34pt, 44pt, 62pt, 34pt, 56pt, 64pt),
+  columns: (22pt, 50pt, 1fr, 44pt, 40pt, 56pt, 38pt, 38pt, 52pt, 58pt),
   stroke: 0.5pt + luma(120),
   fill: (_, y) => if y == 0 { luma(238) },
-  inset: 4pt,
-  align: (center, left, left, center, right, right, center, right, right),
+  inset: 3.5pt,
+  align: (center, left, left, center, right, right, center, center, right, right),
   table.header(
-    [*№*], [*Код*], [*Товар (наименование, сорт)*], [*Ед.*], [*Масса/Кол.*], [*Цена*], [*НДС*], [*Сумма НДС*], [*Сумма с НДС*],
+    [*№*], [*Код*], [*Товар (наименование, сорт)*], [*Ед. (ОКЕИ)*], [*Кол-во*], [*Цена*], [*Скидка*], [*НДС*], [*Сумма НДС*], [*Сумма с НДС*],
   ),
   ..doc.positions.map(p => (
     [#p.idx],
     [#p.sku],
-    [#p.name],
-    [#p.uom],
+    [#p.name#if p.tracking_codes != "" [ \ #emph[КИЗ: #p.tracking_codes]]],
+    [#p.uom (#p.uom_code)],
     [#p.qty],
     [#p.price_fmt],
-    [#p.vat_rate%],
+    [#p.discount_fmt],
+    [#p.vat_label],
     [#p.vat_fmt],
     [#p.sum_fmt],
   )).flatten(),
@@ -55,12 +56,14 @@
   [*#doc.total_qty_fmt*],
   [],
   [],
+  [],
   [*#doc.total_vat_fmt*],
   [*#doc.total_fmt*],
 )
 
 #v(8pt)
-Товарная накладная содержит *#doc.items_count* порядковых номеров, всего отпущено *#doc.total_qty_fmt* ед. на сумму *#doc.total_fmt*.
+Товарная накладная содержит *#doc.items_count* порядковых номеров, всего отпущено *#doc.total_qty_fmt* ед. на сумму *#doc.total_fmt* (в т.ч. НДС: *#doc.total_vat_fmt*). \
+*Сумма прописью:* #doc.total_words.
 
 #v(16pt)
 #grid(

@@ -82,8 +82,8 @@ def test_rust_remap_filter_parser() -> None:
 @pytest.mark.unit
 def test_rust_zpl_datamatrix_label() -> None:
     zpl = bormosklad_core.build_zpl_datamatrix_label("Товар А", "010460000000000121abc")
-    assert "^BXN,4,200,0,0,1,_" in zpl
-    assert "^FH_^FD_1010460000000000121abc^FS" in zpl
+    assert "^BXN,4,200,0,0,6,~" in zpl
+    assert "^FH\\^FD~1010460000000000121abc^FS" in zpl
 
 
 @pytest.mark.unit

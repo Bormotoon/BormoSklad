@@ -321,3 +321,54 @@ fn replay_20k_moves_under_1s() {
         "20k replay took {elapsed:?}"
     );
 }
+
+#[test]
+fn t4_1_single_layer_exact_remaining_cost_on_fractional_qty_and_partial_deficit() {
+    // Fractional qty < 1 (0.333333) with exact inward_total_cost_minor = 100_0001
+    let moves = vec![
+        LedgerMoveInput::new(
+            1,
+            1000,
+            1,
+            333_333,
+            Some(300_0003),
+            false,
+            None,
+            Some(100_0001),
+        ),
+        LedgerMoveInput::new(2, 2000, -1, 100_000, None, false, None, None),
+        LedgerMoveInput::new(3, 3000, -1, 233_333, None, false, None, None),
+    ];
+    let res = run_deterministic_fifo(Vec::new(), moves).expect("fractional fifo");
+    assert_eq!(res.line_costs[0].1, 100_0001);
+    assert_eq!(
+        res.line_costs[1].1 + res.line_costs[2].1 + res.final_cost_minor,
+        100_0001
+    );
+    assert_eq!(res.final_qty_scaled, 0);
+    assert_eq!(res.final_cost_minor, 0);
+
+    // Partial deficit absorption: sell 1 into negative, buy 3 for 300_0001 -> effective 2 -> scaled cost
+    let moves_def = vec![
+        LedgerMoveInput::new(1, 1000, -1, 1_000_000, None, false, None, None),
+        LedgerMoveInput::new(
+            2,
+            2000,
+            1,
+            3_000_000,
+            Some(100_0000),
+            false,
+            None,
+            Some(300_0001),
+        ),
+    ];
+    let res_def = run_deterministic_fifo(Vec::new(), moves_def).expect("partial deficit");
+    // Only 1 layer created (no 2-layer split hack)
+    assert_eq!(res_def.remaining_layers.len(), 1);
+    let expected_scaled = (300_0001_i128 * 2_000_000_i128) / 3_000_000_i128;
+    assert_eq!(i128::from(res_def.final_cost_minor), expected_scaled);
+    assert_eq!(
+        res_def.remaining_layers[0].remaining_cost_minor,
+        Some(i64::try_from(expected_scaled).expect("fits i64"))
+    );
+}

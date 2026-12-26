@@ -27,6 +27,7 @@ from bormosklad.modules.retail.fiscal_adapter import (
     HttpFiscalApi10Adapter,
     StubFiscalAdapter,
     build_tag_1260_requisites,
+    sign_fiscal_payload,
 )
 
 
@@ -275,3 +276,107 @@ async def test_r4_20_clickhouse_auth_headers() -> None:
         assert written == 1
         assert captured.get("x-clickhouse-user") == "olap_user"
         assert captured.get("x-clickhouse-key") == "secret"
+
+
+@pytest.mark.unit
+def test_t1_5_rsa2048_in_memory_fiscal_signature() -> None:
+    import base64
+
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem_bytes = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    account_id = "acc-rsa-01"
+    payload = b'{"documentId":"doc-1","totalMinor":50000}'
+    sig_b64 = sign_fiscal_payload(account_id, payload, pem_bytes.decode("utf-8"))
+    sig_bytes = base64.b64decode(sig_b64)
+    private_key.public_key().verify(
+        sig_bytes,
+        account_id.encode("utf-8") + payload,
+        padding.PKCS1v15(),
+        hashes.SHA256(),
+    )
+
+    hmac_sig = sign_fiscal_payload(account_id, payload, "plain-hmac-secret")
+    assert hmac_sig
+    assert hmac_sig != sig_b64
+
+
+def test_f6_all_5_templates_vat_and_zpl_ci28() -> None:
+    import json
+    import shutil
+    import subprocess
+
+    import bormosklad_core
+
+    for bc in ("datamatrix", "gs1_128", "ean13", "price_tag"):
+        zpl = bormosklad_core.build_zpl_label(
+            "Тест", "0104600000000001", "100 RUB", bc, 203, 58, 40
+        )
+        assert zpl.startswith("^XA\n^CI28\n"), f"missing ^CI28 for {bc}: {zpl}"
+
+    pdftotext_bin = shutil.which("pdftotext")
+    for tpl in ("upd", "torg12", "invoice", "act", "picking_list"):
+        no_vat = json.dumps(
+            {
+                "doc_number": "F6-NOVAT",
+                "currency": "RUB",
+                "vat_enabled": False,
+                "sum_minor": 1234500,
+                "positions": [
+                    {
+                        "name": "Товар Тест",
+                        "quantity": "1",
+                        "price_minor": 1234500,
+                        "vat_rate": 20,
+                        "uom": "шт",
+                        "uom_code": "796",
+                        "discount_bps": 500,
+                        "tracking_codes": ["01046000999"],
+                    }
+                ],
+            }
+        )
+        pdf_no_vat = bormosklad_core.render_document_pdf(tpl, no_vat)
+        assert pdf_no_vat.startswith(b"%PDF-")
+
+        if pdftotext_bin is not None:
+            res = subprocess.run(  # noqa: S603
+                [pdftotext_bin, "-", "-"],
+                input=pdf_no_vat,
+                capture_output=True,
+                check=False,
+            )
+            txt = res.stdout.decode("utf-8", errors="replace")
+            assert "796" in txt, f"{tpl} missing OKEI 796"
+            if tpl in ("upd", "torg12", "invoice", "act"):
+                assert "Без НДС" in txt, f"{tpl} missing Без НДС"
+                assert "Сто двадцать три рубля" in txt, f"{tpl} missing amount in words"
+
+        for rate in (5, 7, 10, 20, 22):
+            with_vat = json.dumps(
+                {
+                    "doc_number": f"F6-{rate}",
+                    "currency": "USD" if rate == 22 else "RUB",
+                    "vat_enabled": True,
+                    "sum_minor": 100000,
+                    "positions": [
+                        {
+                            "name": "Item",
+                            "quantity": "1",
+                            "price_minor": 100000,
+                            "vat_rate": rate,
+                            "uom": "шт",
+                            "uom_code": "796",
+                            "tracking_codes": ["01046000888"],
+                        }
+                    ],
+                }
+            )
+            pdf_vat = bormosklad_core.render_document_pdf(tpl, with_vat)
+            assert pdf_vat.startswith(b"%PDF-")

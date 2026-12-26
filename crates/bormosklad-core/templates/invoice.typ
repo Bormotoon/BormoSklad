@@ -45,7 +45,7 @@
   ..doc.positions.map(p => (
     [#p.idx],
     [#p.name],
-    [#p.uom],
+    [#p.uom (#p.uom_code)],
     [#p.qty],
     [#p.price_fmt],
     [#p.sum_fmt],
@@ -60,7 +60,8 @@
 ]
 
 #v(6pt)
-Всего наименований #doc.items_count, на сумму *#doc.total_fmt*.
+Всего наименований #doc.items_count, на сумму *#doc.total_fmt*. \
+*Сумма прописью:* #doc.total_words.
 
 #v(20pt)
 #grid(

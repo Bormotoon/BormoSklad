@@ -32,8 +32,8 @@
   ..doc.positions.map(p => (
     [#p.idx],
     [#p.sku],
-    [#p.name],
-    [#p.uom],
+    [#p.name#if p.tracking_codes != "" [ \ #emph[КИЗ: #p.tracking_codes]]],
+    [#p.uom (#p.uom_code)],
     [#p.qty],
     [#box(width: 10pt, height: 10pt, stroke: 0.6pt + black)],
   )).flatten(),

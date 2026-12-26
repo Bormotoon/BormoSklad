@@ -8,6 +8,7 @@ class CostLayerInput:
     remaining_qty_scaled: int
     unit_cost_minor: int
     expiry_date_days: int | None
+    remaining_cost_minor: int | None
 
     def __init__(
         self,
@@ -16,6 +17,7 @@ class CostLayerInput:
         remaining_qty_scaled: int,
         unit_cost_minor: int,
         expiry_date_days: int | None = None,
+        remaining_cost_minor: int | None = None,
     ) -> None: ...
 
 class LedgerMoveInput:

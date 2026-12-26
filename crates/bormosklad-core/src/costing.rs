@@ -19,12 +19,13 @@ pub struct CostLayerInput {
     pub remaining_qty_scaled: i64,
     pub unit_cost_minor: i64,
     pub expiry_date_days: Option<i32>,
+    pub remaining_cost_minor: Option<i64>,
 }
 
 #[pymethods]
 impl CostLayerInput {
     #[new]
-    #[pyo3(signature = (layer_seq, receipt_ts_micros, remaining_qty_scaled, unit_cost_minor, expiry_date_days=None))]
+    #[pyo3(signature = (layer_seq, receipt_ts_micros, remaining_qty_scaled, unit_cost_minor, expiry_date_days=None, remaining_cost_minor=None))]
     #[must_use]
     pub const fn new(
         layer_seq: i64,
@@ -32,6 +33,7 @@ impl CostLayerInput {
         remaining_qty_scaled: i64,
         unit_cost_minor: i64,
         expiry_date_days: Option<i32>,
+        remaining_cost_minor: Option<i64>,
     ) -> Self {
         Self {
             layer_seq,
@@ -39,6 +41,7 @@ impl CostLayerInput {
             remaining_qty_scaled,
             unit_cost_minor,
             expiry_date_days,
+            remaining_cost_minor,
         }
     }
 }
@@ -138,55 +141,41 @@ const fn resolve_inward_unit_cost(mv: &LedgerMoveInput, last_outward_unit_cost: 
     }
 }
 
+#[inline]
+fn effective_layer_cost(layer: &CostLayerInput) -> Result<i128, CostingError> {
+    match layer.remaining_cost_minor {
+        Some(rc) => Ok(i128::from(rc)),
+        None => layer_value(layer.remaining_qty_scaled, layer.unit_cost_minor),
+    }
+}
+
 fn compute_inward_cost_and_layers(
     mv: &LedgerMoveInput,
     effective_qty: i64,
     unit_cost: i64,
 ) -> Result<(i64, Vec<CostLayerInput>), CostingError> {
-    let base_cost_i128 = layer_value(effective_qty, unit_cost)?;
+    if effective_qty <= 0 {
+        return Ok((0, Vec::new()));
+    }
     let total_cost_i128 = match mv.inward_total_cost_minor {
         Some(tc) if effective_qty == mv.qty_scaled => i128::from(tc),
-        _ => base_cost_i128,
+        Some(tc) if mv.qty_scaled > 0 => {
+            i128::from(tc)
+                .checked_mul(i128::from(effective_qty))
+                .ok_or(CostingError::Overflow)?
+                / i128::from(mv.qty_scaled)
+        }
+        _ => layer_value(effective_qty, unit_cost)?,
     };
     let total_cost = i64::try_from(total_cost_i128).map_err(|_| CostingError::Overflow)?;
-    let mut layers = Vec::new();
-    if effective_qty > 0 {
-        let rem_i128 = total_cost_i128 - base_cost_i128;
-        let qty_scale_i64 = i64::try_from(QTY_SCALE).map_err(|_| CostingError::Overflow)?;
-        if rem_i128 != 0 && effective_qty > qty_scale_i64 {
-            let rem_unit = i64::try_from(
-                i128::from(unit_cost)
-                    .checked_add(rem_i128)
-                    .ok_or(CostingError::Overflow)?,
-            )
-            .map_err(|_| CostingError::Overflow)?;
-            if rem_unit < 0 {
-                return Err(CostingError::InvalidCost(rem_unit));
-            }
-            layers.push(CostLayerInput {
-                layer_seq: mv.seq_id,
-                receipt_ts_micros: mv.moment_micros,
-                remaining_qty_scaled: effective_qty - qty_scale_i64,
-                unit_cost_minor: unit_cost,
-                expiry_date_days: mv.expiry_date_days,
-            });
-            layers.push(CostLayerInput {
-                layer_seq: mv.seq_id,
-                receipt_ts_micros: mv.moment_micros,
-                remaining_qty_scaled: qty_scale_i64,
-                unit_cost_minor: rem_unit,
-                expiry_date_days: mv.expiry_date_days,
-            });
-        } else {
-            layers.push(CostLayerInput {
-                layer_seq: mv.seq_id,
-                receipt_ts_micros: mv.moment_micros,
-                remaining_qty_scaled: effective_qty,
-                unit_cost_minor: unit_cost,
-                expiry_date_days: mv.expiry_date_days,
-            });
-        }
-    }
+    let layers = vec![CostLayerInput {
+        layer_seq: mv.seq_id,
+        receipt_ts_micros: mv.moment_micros,
+        remaining_qty_scaled: effective_qty,
+        unit_cost_minor: unit_cost,
+        expiry_date_days: mv.expiry_date_days,
+        remaining_cost_minor: Some(total_cost),
+    }];
     Ok((total_cost, layers))
 }
 
@@ -196,15 +185,24 @@ fn consume_from_layer(
     need: &mut i64,
     total_cost_i128: &mut i128,
 ) -> Result<(), CostingError> {
-    let take = (*need).min(layer.remaining_qty_scaled);
     let old_rem = layer.remaining_qty_scaled;
+    let take = (*need).min(old_rem);
+    let old_cost = effective_layer_cost(layer)?;
+    let layer_cost = if take == old_rem {
+        old_cost
+    } else {
+        old_cost
+            .checked_mul(i128::from(take))
+            .ok_or(CostingError::Overflow)?
+            / i128::from(old_rem)
+    };
     let new_rem = old_rem - take;
-    let layer_cost =
-        layer_value(old_rem, layer.unit_cost_minor)? - layer_value(new_rem, layer.unit_cost_minor)?;
+    let new_cost = old_cost - layer_cost;
     *total_cost_i128 = total_cost_i128
         .checked_add(layer_cost)
         .ok_or(CostingError::Overflow)?;
     layer.remaining_qty_scaled = new_rem;
+    layer.remaining_cost_minor = Some(i64::try_from(new_cost).map_err(|_| CostingError::Overflow)?);
     *need -= take;
     Ok(())
 }
@@ -282,7 +280,7 @@ fn summarize_layers(
         final_qty_i128 = final_qty_i128
             .checked_add(i128::from(layer.remaining_qty_scaled))
             .ok_or(CostingError::Overflow)?;
-        let layer_val = layer_value(layer.remaining_qty_scaled, layer.unit_cost_minor)?;
+        let layer_val = effective_layer_cost(layer)?;
         final_cost_i128 = final_cost_i128
             .checked_add(layer_val)
             .ok_or(CostingError::Overflow)?;

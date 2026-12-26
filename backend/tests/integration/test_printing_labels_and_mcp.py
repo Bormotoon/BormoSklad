@@ -44,8 +44,8 @@ async def test_zpl_tspl_labels_and_mcp_server(
         dpi=300,
     )
     assert "^PW696" in zpl
-    assert "^BXN,4,200,0,0,1,_" in zpl
-    assert "^FH_^FD_1010460000000000121abc^FS" in zpl
+    assert "^BXN,4,200,0,0,6,~" in zpl
+    assert "^FH\\^FD~1010460000000000121abc^FS" in zpl
 
     tspl = generate_thermal_label(
         lang="tspl",

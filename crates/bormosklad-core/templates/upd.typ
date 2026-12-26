@@ -19,7 +19,7 @@
   column-gutter: 10pt,
   box(stroke: 0.75pt + black, inset: 6pt)[
     *Универсальный передаточный документ* \
-    Статус: *[1]* Счёт-фактура и передаточный документ
+    Статус: #doc.upd_status
   ],
   align(right)[
     #text(size: 11pt, weight: "bold")[УПД № #doc.doc_number] \
@@ -62,11 +62,11 @@
   ..doc.positions.map(p => (
     [#p.idx],
     [#p.sku],
-    [#p.name],
-    [#p.uom],
+    [#p.name#if p.tracking_codes != "" [ \ #emph[КИЗ: #p.tracking_codes]]],
+    [#p.uom (#p.uom_code)],
     [#p.qty],
     [#p.price_fmt],
-    [#p.vat_rate%],
+    [#p.vat_label],
     [#p.vat_fmt],
     [#p.sum_fmt],
   )).flatten(),
@@ -76,7 +76,8 @@
 )
 
 #v(8pt)
-*Всего наименований:* #doc.items_count, на сумму *#doc.total_fmt* (в т.ч. НДС *#doc.total_vat_fmt*).
+*Всего наименований:* #doc.items_count, на сумму *#doc.total_fmt* (в т.ч. НДС *#doc.total_vat_fmt*). \
+*Сумма прописью:* #doc.total_words.
 
 #v(16pt)
 #grid(

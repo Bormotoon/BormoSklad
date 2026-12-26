@@ -42,9 +42,10 @@ def test_r4_10_rust_pdf_returns_bytes_and_zpl_escapes_fh() -> None:
             ).stdout
         assert "1.24 USD" in text
 
-    zpl = bormosklad_core.build_zpl_label("Title", "01046_91\x1d92ABC")
-    assert "_5f" in zpl
-    assert "_1d" in zpl
+    zpl = bormosklad_core.build_zpl_label("Title", "01046\\~91\x1d92ABC")
+    assert "\\5C" in zpl
+    assert "\\7E" in zpl
+    assert "\\1D" in zpl
 
     with pytest.raises(bormosklad_core.BormoSkladPrintingError):
         bormosklad_core.build_zpl_label("T", "123", barcode_type="unknown_bc")
