@@ -240,6 +240,13 @@ async def _seed_tenant_data(
     )
     await conn.execute(
         """
+        INSERT INTO marketplace_channels (id, tenant_id, provider, name, warehouse_id)
+        VALUES (%s, %s, 'ozon', %s, %s)
+        """,
+        (channel_id, tenant_id, f"Ch-{slug[:8]}", wh_id),
+    )
+    await conn.execute(
+        """
         INSERT INTO stock_sync_state (
             tenant_id, channel_id, warehouse_id, assortment_id, external_sku, target_qty
         )
@@ -285,6 +292,7 @@ async def _cleanup_tenants(conn: AsyncConnection, tenant_ids: tuple[UUID, UUID])
         "bridge_connections",
         "entity_attribute_index",
         "stock_sync_state",
+        "marketplace_channels",
         "stock_lot_slot_balances",
         "stock_balances",
         "monthly_cost_checkpoints",
@@ -414,19 +422,39 @@ async def test_tenant_a_cannot_read_update_or_delete_tenant_b_in_all_15_tables(
                 f"Unexpected tenant rows visible in {table}: {visible_tenants}"
             )
 
-            # 3. UPDATE targeting Tenant B affects 0 rows
-            upd_cur = await conn.execute(
-                sql.SQL("UPDATE {} SET tenant_id = tenant_id WHERE tenant_id = %s").format(ident),
-                (seeded_two_tenants.tenant_b,),
-            )
-            assert upd_cur.rowcount == 0, f"Tenant A updated Tenant B rows in {table}"
+            # 3. UPDATE targeting Tenant B affects 0 rows (or InsufficientPrivilege on audit_events)
+            if table == "audit_events":
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    async with conn.transaction():
+                        await conn.execute(
+                            sql.SQL(
+                                "UPDATE {} SET tenant_id = tenant_id WHERE tenant_id = %s"
+                            ).format(ident),
+                            (seeded_two_tenants.tenant_b,),
+                        )
+            else:
+                upd_cur = await conn.execute(
+                    sql.SQL("UPDATE {} SET tenant_id = tenant_id WHERE tenant_id = %s").format(
+                        ident
+                    ),
+                    (seeded_two_tenants.tenant_b,),
+                )
+                assert upd_cur.rowcount == 0, f"Tenant A updated Tenant B rows in {table}"
 
-            # 4. DELETE targeting Tenant B affects 0 rows
-            del_cur = await conn.execute(
-                sql.SQL("DELETE FROM {} WHERE tenant_id = %s").format(ident),
-                (seeded_two_tenants.tenant_b,),
-            )
-            assert del_cur.rowcount == 0, f"Tenant A deleted Tenant B rows in {table}"
+            # 4. DELETE targeting Tenant B affects 0 rows (or InsufficientPrivilege on append-only)
+            if table in ("stock_ledger", "audit_events"):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    async with conn.transaction():
+                        await conn.execute(
+                            sql.SQL("DELETE FROM {} WHERE tenant_id = %s").format(ident),
+                            (seeded_two_tenants.tenant_b,),
+                        )
+            else:
+                del_cur = await conn.execute(
+                    sql.SQL("DELETE FROM {} WHERE tenant_id = %s").format(ident),
+                    (seeded_two_tenants.tenant_b,),
+                )
+                assert del_cur.rowcount == 0, f"Tenant A deleted Tenant B rows in {table}"
 
     # Verify Tenant B's rows are completely intact via superuser
     async with admin_pool.connection() as admin_conn:
@@ -624,3 +652,94 @@ async def test_all_schema_tenant_tables_have_force_rls_and_zero_rows_without_con
             assert row[0] == 0, (
                 f"Expected 0 rows without tenant context in {tbl_name}, got {row[0]}"
             )
+
+
+async def test_t2_3_composite_cross_tenant_fks_block_foreign_uuids(
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    """Tenant A knowing Tenant B's UUIDs MUST hit ForeignKeyViolation on composite FKs."""
+    t_a = uuid4()
+    t_b = uuid4()
+    wh_b = uuid4()
+    org_b = uuid4()
+    sku_b = uuid4()
+    wh_a = uuid4()
+    org_a = uuid4()
+    sku_a = uuid4()
+    chan_a = uuid4()
+    chan_b = uuid4()
+
+    async with admin_pool.connection() as conn, conn.transaction():
+        await conn.execute(
+            "INSERT INTO tenants (id, slug, name) VALUES (%s, %s, 'T23 A'), (%s, %s, 'T23 B')",
+            (t_a, f"t23-a-{t_a.hex[:8]}", t_b, f"t23-b-{t_b.hex[:8]}"),
+        )
+        await conn.execute(
+            "INSERT INTO warehouses (id, tenant_id, name) "
+            "VALUES (%s, %s, 'WH A'), (%s, %s, 'WH B')",
+            (wh_a, t_a, wh_b, t_b),
+        )
+        await conn.execute(
+            "INSERT INTO organizations (id, tenant_id, name) "
+            "VALUES (%s, %s, 'Org A'), (%s, %s, 'Org B')",
+            (org_a, t_a, org_b, t_b),
+        )
+        await conn.execute(
+            "INSERT INTO assortment (id, tenant_id, kind, name) "
+            "VALUES (%s, %s, 'product', 'SKU A'), (%s, %s, 'product', 'SKU B')",
+            (sku_a, t_a, sku_b, t_b),
+        )
+        await conn.execute(
+            "INSERT INTO marketplace_channels (id, tenant_id, provider, name, warehouse_id) "
+            "VALUES (%s, %s, 'ozon', 'Ch A', %s), (%s, %s, 'ozon', 'Ch B', %s)",
+            (chan_a, t_a, wh_a, chan_b, t_b, wh_b),
+        )
+
+    try:
+        async with tenant_tx(app_pool, t_a) as conn:
+            # 1. document referencing Tenant B's warehouse_id
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                async with conn.transaction():
+                    await conn.execute(
+                        "INSERT INTO documents "
+                        "(id, tenant_id, doc_type, doc_number, moment, "
+                        "organization_id, warehouse_id) "
+                        "VALUES (%s, %s, 'supply', 'X-WH', NOW(), %s, %s)",
+                        (uuid4(), t_a, org_a, wh_b),
+                    )
+            # 2. document referencing Tenant B's organization_id
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                async with conn.transaction():
+                    await conn.execute(
+                        "INSERT INTO documents "
+                        "(id, tenant_id, doc_type, doc_number, moment, "
+                        "organization_id, warehouse_id) "
+                        "VALUES (%s, %s, 'supply', 'X-ORG', NOW(), %s, %s)",
+                        (uuid4(), t_a, org_b, wh_a),
+                    )
+            # 3. stock_balances referencing Tenant B's assortment_id
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                async with conn.transaction():
+                    await conn.execute(
+                        "INSERT INTO stock_balances (tenant_id, warehouse_id, assortment_id) "
+                        "VALUES (%s, %s, %s)",
+                        (t_a, wh_a, sku_b),
+                    )
+            # 4. stock_sync_state referencing Tenant B's channel_id
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                async with conn.transaction():
+                    await conn.execute(
+                        "INSERT INTO stock_sync_state "
+                        "(tenant_id, channel_id, warehouse_id, assortment_id, external_sku) "
+                        "VALUES (%s, %s, %s, %s, 'EXT-1')",
+                        (t_a, chan_b, wh_a, sku_a),
+                    )
+    finally:
+        async with admin_pool.connection() as conn, conn.transaction():
+            for tbl in ("marketplace_channels", "assortment", "organizations", "warehouses"):
+                await conn.execute(
+                    sql.SQL("DELETE FROM {} WHERE tenant_id = ANY(%s)").format(sql.Identifier(tbl)),
+                    ([t_a, t_b],),
+                )
+            await conn.execute("DELETE FROM tenants WHERE id = ANY(%s)", ([t_a, t_b],))

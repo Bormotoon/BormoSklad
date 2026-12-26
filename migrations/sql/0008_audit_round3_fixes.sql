@@ -12,6 +12,7 @@ ALTER TABLE stock_ledger
 ALTER TABLE stock_ledger
     ADD COLUMN IF NOT EXISTS linked_ledger_seq BIGINT;
 
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_stock_ledger_tenant_orig_line ON stock_ledger (tenant_id, orig_doc_line_id)
     WHERE is_active = TRUE AND orig_doc_line_id IS NOT NULL;
 

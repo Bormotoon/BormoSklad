@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import psycopg
+from psycopg import sql
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "sql"
 CONCURRENT_RE = re.compile(r"\bCONCURRENTLY\b", re.IGNORECASE)
@@ -111,6 +112,19 @@ def apply_all(db_url: str) -> None:
             )
 
         print("Ensuring bormosklad_app privileges and partition isolation...", flush=True)
+        app_password = os.environ.get("BORMOSKLAD_APP_PASSWORD") or os.environ.get(
+            "APP_DB_PASSWORD"
+        )
+        if app_password:
+            role_exists = conn.execute(
+                "SELECT 1 FROM pg_roles WHERE rolname = 'bormosklad_app'"
+            ).fetchone()
+            if role_exists is not None:
+                conn.execute(
+                    sql.SQL("ALTER ROLE bormosklad_app WITH PASSWORD {}").format(
+                        sql.Literal(app_password)
+                    )
+                )
         conn.execute(
             """
             DO $$
@@ -122,6 +136,8 @@ def apply_all(db_url: str) -> None:
                     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO bormosklad_app;
                     GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO bormosklad_app;
                     REVOKE INSERT, UPDATE, DELETE ON TABLE tenants FROM bormosklad_app;
+                    REVOKE DELETE ON TABLE stock_ledger, audit_events FROM bormosklad_app;
+                    REVOKE UPDATE ON TABLE audit_events FROM bormosklad_app;
                     FOR part_rec IN
                         SELECT c.relname
                         FROM pg_inherits i

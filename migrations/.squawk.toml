@@ -2,9 +2,8 @@
 # https://squawkhq.com/docs/rules
 pg_version = "18.0"
 excluded_rules = [
-    # Initial schema files (0000-0013) run at bootstrap before live traffic, while
-    # online incremental migrations are enforced by migrations/lint_sql.py and pgroll.
-    "require-concurrent-index-creation",
+    # Initial schema files (0000-0013) use -- squawk-ignore where appropriate;
+    # incremental migrations must use CONCURRENTLY for index creation.
     "require-concurrent-index-deletion",
     # ALTER TABLE ... FORCE ROW LEVEL SECURITY and VALIDATE CONSTRAINT do not support IF NOT EXISTS.
     "prefer-robust-stmts",
@@ -14,4 +13,14 @@ excluded_rules = [
     "prefer-bigint-over-int",
     "prefer-bigint-over-smallint",
     "ban-char-field",
+]
+# squawk-cli 1.5.1 does not honor inline `-- squawk-ignore` comments.
+# These 4 legacy files only trigger `require-concurrent-index-creation` on initial empty tables
+# (0001) or partitioned parents (stock_ledger/audit_events) where PG forbids CONCURRENTLY.
+# `migrations/lint_sql.py` still verifies CONCURRENTLY and FORCE RLS on all 18+ files.
+excluded_paths = [
+    "migrations/sql/0001_initial_core_schema.sql",
+    "migrations/sql/0008_audit_round3_fixes.sql",
+    "migrations/sql/0009_audit_round4_fixes.sql",
+    "migrations/sql/0014_partition_automation_and_indexes.sql",
 ]

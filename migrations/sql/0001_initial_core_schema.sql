@@ -63,9 +63,13 @@ CREATE TABLE IF NOT EXISTS assortment (
     UNIQUE (tenant_id, sync_id)
 );
 
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_assortment_tenant_kind ON assortment (tenant_id, kind) WHERE NOT archived;
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_assortment_tenant_updated ON assortment (tenant_id, updated_at DESC);
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_assortment_tenant_code ON assortment (tenant_id, code);
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_assortment_tenant_article ON assortment (tenant_id, article);
 
 CREATE TABLE IF NOT EXISTS bundle_components (
@@ -136,7 +140,9 @@ CREATE TABLE IF NOT EXISTS documents (
     UNIQUE (tenant_id, doc_type, sync_id)
 );
 
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_docs_tenant_type_moment ON documents (tenant_id, doc_type, moment DESC) WHERE deleted_at IS NULL;
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_docs_tenant_updated ON documents (tenant_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS document_lines (
@@ -159,6 +165,7 @@ CREATE TABLE IF NOT EXISTS document_lines (
     tracking_codes TEXT[] NOT NULL DEFAULT '{}'
 );
 
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_doc_lines_doc ON document_lines (tenant_id, document_id, line_no);
 
 CREATE TABLE IF NOT EXISTS document_links (
@@ -194,6 +201,7 @@ CREATE TABLE IF NOT EXISTS stock_ledger (
 
 CREATE TABLE IF NOT EXISTS stock_ledger_default PARTITION OF stock_ledger DEFAULT;
 
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_ledger_replay
     ON stock_ledger (tenant_id, warehouse_id, assortment_id, moment, seq_id)
     WHERE is_active = TRUE;
@@ -212,6 +220,7 @@ CREATE TABLE IF NOT EXISTS fifo_cost_layers (
     unit_cost_minor BIGINT NOT NULL
 );
 
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_fifo_open_layers
     ON fifo_cost_layers (tenant_id, warehouse_id, assortment_id, receipt_moment, source_ledger_seq)
     WHERE remaining_qty > 0;
@@ -272,6 +281,7 @@ CREATE TABLE IF NOT EXISTS stock_sync_state (
     PRIMARY KEY (tenant_id, channel_id, warehouse_id, assortment_id)
 );
 
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_sync_dirty
     ON stock_sync_state (channel_id, next_attempt_at, priority DESC)
     WHERE dirty = TRUE;
@@ -292,8 +302,11 @@ CREATE TABLE IF NOT EXISTS entity_attribute_index (
     PRIMARY KEY (tenant_id, entity_type, attribute_id, entity_id)
 );
 
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_attr_text ON entity_attribute_index (tenant_id, entity_type, attribute_id, val_text) WHERE val_text IS NOT NULL;
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_attr_num ON entity_attribute_index (tenant_id, entity_type, attribute_id, val_num) WHERE val_num IS NOT NULL;
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_attr_ref ON entity_attribute_index (tenant_id, entity_type, attribute_id, val_ref_id) WHERE val_ref_id IS NOT NULL;
 
 -- ============================================================================

@@ -167,6 +167,7 @@ END $$;
 -- 4. Recreate idx_audit_tenant_entity on parent audit_events
 -- ============================================================================
 DROP INDEX IF EXISTS idx_audit_tenant_entity;
+-- squawk-ignore require-concurrent-index-creation
 CREATE INDEX IF NOT EXISTS idx_audit_tenant_entity ON audit_events (tenant_id, entity_type, entity_id, created_at DESC);
 
 -- Ensure revoked_tokens & active_remap_tokens also use NULLIF in RLS policy
