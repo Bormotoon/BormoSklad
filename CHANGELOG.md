@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 > [Русская версия (Russian)](CHANGELOG.ru.md)
 
-## [Unreleased]
+## [1.2.0] — 2026-12-27
 
 **Enterprise hardening, modular React 19 UI rewrite, +16 MoySklad Remap 1.2 entities, PostgreSQL 18 partition automation & composite tenant FKs, fail-closed Offline POS, and multi-process observability.**
 

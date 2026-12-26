@@ -193,7 +193,7 @@ async def discover_bridge() -> BridgeDiscoverResponse:
     settings = get_settings()
     return BridgeDiscoverResponse(
         product="bormosklad",
-        version="1.1.0",
+        version="1.2.0",
         bridge_protocol="v1",
         auto_link_ready=bool(settings.bormostats_peer_url.strip()),
     )

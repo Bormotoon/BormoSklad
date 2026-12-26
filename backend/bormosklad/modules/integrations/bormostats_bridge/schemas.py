@@ -30,7 +30,7 @@ class BridgeSyncOptions(BaseModel):
 
 class BridgeDiscoverResponse(BaseModel):
     product: Literal["bormosklad"] = "bormosklad"
-    version: str = "1.1.0"
+    version: str = "1.2.0"
     bridge_protocol: Literal["v1"] = "v1"
     auto_link_ready: bool = False
 

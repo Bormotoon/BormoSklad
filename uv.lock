@@ -65,7 +65,7 @@ wheels = [
 
 [[package]]
 name = "bormosklad"
-version = "1.1.0"
+version = "1.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "bormosklad-core" },
@@ -126,7 +126,7 @@ dev = [
 
 [[package]]
 name = "bormosklad-core"
-version = "1.1.0"
+version = "1.2.0"
 source = { editable = "crates/bormosklad-core" }
 
 [[package]]
