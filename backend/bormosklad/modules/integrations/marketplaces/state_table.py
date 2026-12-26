@@ -276,6 +276,7 @@ async def mark_sync_success(
         """
         UPDATE stock_sync_state AS s
         SET synced_version = GREATEST(s.synced_version, v.version),
+            consecutive_failures = 0,
             next_attempt_at = NOW(),
             last_error = NULL,
             updated_at = NOW()
@@ -296,7 +297,7 @@ async def mark_sync_cooldown(
     items: Sequence[DirtySyncItem],
     error_message: str,
 ) -> None:
-    """Apply 30-second cooldown on marketplace sync failure."""
+    """Apply exponential backoff (up to 1h circuit breaker at >=10 failures) on sync error."""
     if not items:
         return
     wh_ids = [it.warehouse_id for it in items]
@@ -304,8 +305,18 @@ async def mark_sync_cooldown(
     await conn.execute(
         """
         UPDATE stock_sync_state AS s
-        SET next_attempt_at = NOW() + INTERVAL '30 seconds',
-            last_error = %s,
+        SET consecutive_failures = s.consecutive_failures + 1,
+            next_attempt_at = NOW() + make_interval(
+                secs => CASE
+                    WHEN s.consecutive_failures + 1 >= 10 THEN 3600
+                    ELSE LEAST(3600, 30 * (1 << LEAST(s.consecutive_failures, 7)))
+                END
+            ),
+            last_error = CASE
+                WHEN s.consecutive_failures + 1 >= 10
+                    THEN 'CIRCUIT_OPEN (1h pause): ' || %s
+                ELSE %s
+            END,
             updated_at = NOW()
         FROM unnest(%s::uuid[], %s::uuid[]) AS v(wh_id, a_id)
         WHERE s.tenant_id = %s
@@ -313,5 +324,5 @@ async def mark_sync_cooldown(
           AND s.warehouse_id = v.wh_id
           AND s.assortment_id = v.a_id
         """,
-        (error_message, wh_ids, assort_ids, tenant_id, channel_id),
+        (error_message, error_message, wh_ids, assort_ids, tenant_id, channel_id),
     )

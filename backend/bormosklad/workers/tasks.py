@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import httpx
-from psycopg import sql
 from psycopg.rows import dict_row
 
 from bormosklad.core.config import get_settings
@@ -70,7 +69,12 @@ async def get_worker_pool() -> AsyncConnectionPool[AsyncConnection]:
     async with _pool_lock:
         if _worker_pool is None:
             settings = get_settings()
-            pool = create_db_pool(settings.database_url, min_size=1, max_size=8)
+            pool = create_db_pool(
+                settings.database_url,
+                min_size=1,
+                max_size=8,
+                prepare_threshold=settings.db_prepare_threshold,
+            )
             await pool.open()
             _worker_pool = pool
     return _worker_pool
@@ -91,6 +95,7 @@ async def repost_sku(
     warehouse_id: str,
     assortment_id: str,
     recalc_from: str | None = None,
+    cascade_depth: int = 0,
 ) -> int:
     """Async FIFO/AVCO/FEFO backdated replay task."""
     t_id = UUID(tenant_id)
@@ -105,7 +110,8 @@ async def repost_sku(
             await conn.execute(
                 """
                 UPDATE stock_balances
-                SET recalc_from = COALESCE(LEAST(recalc_from, %s), %s)
+                SET recalc_from = COALESCE(LEAST(recalc_from, %s), %s),
+                    recalc_version = recalc_version + 1
                 WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
                 """,
                 (mom, mom, t_id, w_id, a_id),
@@ -113,14 +119,29 @@ async def repost_sku(
             from bormosklad.modules.costing.repository import mark_checkpoints_dirty_from
 
             await mark_checkpoints_dirty_from(conn, t_id, w_id, a_id, mom)
-        replayed = await replay_sku_from_checkpoint(
-            conn,
-            tenant_id=t_id,
-            warehouse_id=w_id,
-            assortment_id=a_id,
-        )
+        replayed = 0
+        for _attempt in range(3):
+            replayed += await replay_sku_from_checkpoint(
+                conn,
+                tenant_id=t_id,
+                warehouse_id=w_id,
+                assortment_id=a_id,
+                cascade_depth=cascade_depth,
+            )
+            cur_chk = await conn.execute(
+                """
+                SELECT recalc_from
+                FROM stock_balances
+                WHERE tenant_id = %s AND warehouse_id = %s AND assortment_id = %s
+                """,
+                (t_id, w_id, a_id),
+            )
+            chk_row = await cur_chk.fetchone()
+            if chk_row is None or chk_row[0] is None:
+                break
         await maybe_enqueue_bridge_sku_sync(conn, t_id, [a_id])
     metrics_registry.observe_repost_sku_ms(max(1, (time.monotonic_ns() - t0) // 1_000_000))
+    metrics_registry.inc_worker_task("costing.repost_sku", "ok")
     return replayed
 
 
@@ -141,7 +162,8 @@ async def deliver_webhook(
         await cur.execute(
             """
             UPDATE webhook_deliveries AS wd
-            SET status = 'IN_PROGRESS'
+            SET status = 'IN_PROGRESS',
+                lease_until = NOW() + INTERVAL '5 minutes'
             FROM webhooks AS w
             WHERE wd.tenant_id = %s
               AND wd.id = %s
@@ -233,6 +255,7 @@ async def deliver_webhook(
             args={"tenant_id": str(t_id), "delivery_id": str(d_id)},
             scheduled_at=next_retry_at,
         )
+    metrics_registry.inc_worker_task("integrations.deliver_webhook", "error")
     return "RETRY"
 
 
@@ -331,7 +354,13 @@ async def sync_marketplace_channel_task(tenant_id: str, channel_id: str) -> int:
     if row is None or not bool(row["enabled"]):
         return 0
     adapter = _build_adapter_for_channel(row)
-    return await sync_channel_batch(pool, t_id, c_id, adapter)
+    try:
+        synced = await sync_channel_batch(pool, t_id, c_id, adapter)
+    except Exception:
+        metrics_registry.inc_worker_task("integrations.sync_marketplace_channel", "error")
+        raise
+    metrics_registry.inc_worker_task("integrations.sync_marketplace_channel", "ok")
+    return synced
 
 
 @worker_app.task(name="integrations.reconcile_marketplace_channel", queue="marketplaces")
@@ -356,7 +385,48 @@ async def reconcile_marketplace_channel_task(tenant_id: str, channel_id: str) ->
     return await reconcile_channel(pool, t_id, c_id, adapter)
 
 
-@worker_app.periodic(cron="0 * * * *")
+@worker_app.periodic(cron="*/5 * * * *")
+@worker_app.task(name="integrations.reap_stale_webhook_deliveries", queue="webhooks")
+async def reap_stale_webhook_deliveries(timestamp: int = 0) -> int:  # noqa: ARG001
+    """Reset stuck IN_PROGRESS webhook deliveries whose lease expired and re-enqueue."""
+    pool = await get_worker_pool()
+    async with pool.connection() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT id FROM tenants")
+        t_ids = [UUID(str(r[0])) for r in await cur.fetchall()]
+    reaped = 0
+    for t_id in t_ids:
+        try:
+            async with tenant_tx(pool, t_id) as conn:
+                cur = await conn.execute(
+                    """
+                    UPDATE webhook_deliveries
+                    SET status = 'PENDING', lease_until = NULL
+                    WHERE tenant_id = %s
+                      AND status = 'IN_PROGRESS'
+                      AND lease_until IS NOT NULL
+                      AND lease_until <= NOW()
+                    RETURNING id
+                    """,
+                    (t_id,),
+                )
+                rows = await cur.fetchall()
+                for (did,) in rows:
+                    await enqueue_task(
+                        conn,
+                        queue_name="webhooks",
+                        task_name="integrations.deliver_webhook",
+                        args={"tenant_id": str(t_id), "delivery_id": str(did)},
+                        queueing_lock=f"webhook_dlv:{t_id}:{did}",
+                    )
+                    reaped += 1
+        except Exception:
+            logger.exception("Failed reaping stale webhooks for tenant %s", t_id)
+            metrics_registry.inc_worker_task("integrations.reap_stale_webhook_deliveries", "error")
+    metrics_registry.inc_worker_task("integrations.reap_stale_webhook_deliveries", "ok")
+    return reaped
+
+
+@worker_app.periodic(cron="*/30 * * * *")
 @worker_app.task(name="iam.cleanup_expired_tokens", queue="default")
 async def cleanup_expired_tokens_task(
     timestamp: int = 0,  # noqa: ARG001
@@ -382,6 +452,8 @@ async def cleanup_expired_tokens_task(
     async with pool.connection() as conn, conn.transaction():
         res = await conn.execute("DELETE FROM vendor_jti_nonces WHERE expires_at <= NOW()")
         deleted += res.rowcount
+        res_rl = await conn.execute("DELETE FROM rate_limit_buckets WHERE expires_at <= NOW()")
+        deleted += res_rl.rowcount
     return deleted
 
 
@@ -446,46 +518,15 @@ async def ensure_future_partitions_task(
     months_ahead: int = 3,
     pool: AsyncConnectionPool[AsyncConnection] | None = None,
 ) -> int:
-    """Create monthly partitions for stock_ledger and audit_events up to N months ahead."""
+    """Create monthly partitions for stock_ledger and audit_events via SECURITY DEFINER."""
     active_pool = pool if pool is not None else await get_worker_pool()
-    base = datetime.now(UTC).date().replace(day=1)
-    created = 0
     async with active_pool.connection() as conn, conn.transaction():
-        for offset in range(months_ahead + 1):
-            total_months = (base.year * 12 + (base.month - 1)) + offset
-            yr, mo = divmod(total_months, 12)
-            mo += 1
-            start_dt = date(yr, mo, 1)
-            next_total = total_months + 1
-            nyr, nmo = divmod(next_total, 12)
-            nmo += 1
-            end_dt = date(nyr, nmo, 1)
-            start_lit = f"{start_dt.isoformat()}T00:00:00Z"
-            end_lit = f"{end_dt.isoformat()}T00:00:00Z"
-            suffix = f"{yr}_{mo:02d}"
-            for parent in ("stock_ledger", "audit_events"):
-                part_name = f"{parent}_{suffix}"
-                await conn.execute(
-                    sql.SQL(
-                        "CREATE TABLE IF NOT EXISTS {part} PARTITION OF {parent} "
-                        "FOR VALUES FROM ({start}) TO ({end})"
-                    ).format(
-                        part=sql.Identifier(part_name),
-                        parent=sql.Identifier(parent),
-                        start=sql.Literal(start_lit),
-                        end=sql.Literal(end_lit),
-                    )
-                )
-                await conn.execute(
-                    sql.SQL(
-                        "DO $$ BEGIN "
-                        "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bormosklad_app') THEN "
-                        "REVOKE ALL ON TABLE {part} FROM bormosklad_app; "
-                        "END IF; END $$;"
-                    ).format(part=sql.Identifier(part_name))
-                )
-                created += 1
-    return created
+        cur = await conn.execute(
+            "SELECT public.fn_ensure_future_partitions(%s)",
+            (months_ahead,),
+        )
+        row = await cur.fetchone()
+        return int(row[0]) if row is not None else 0
 
 
 async def sync_marketplace_orders_with_adapter(
@@ -664,28 +705,48 @@ async def execute_async_task(
                 """,
                 (str(exc), t_id, a_id),
             )
+        metrics_registry.inc_worker_task("ops.execute_async_task", "error")
         return "ERROR"
+
+
+@worker_app.task(name="catalog.sync_tenant_cbr_rates", queue="default")
+async def sync_tenant_cbr_rates_task(tenant_id: str, xml_b64: str) -> int:
+    """Per-tenant CBR FX sync task fanned out from periodic scheduler."""
+    import base64
+
+    active_pool = await get_worker_pool()
+    updated = await sync_cbr_rates(active_pool, UUID(tenant_id), base64.b64decode(xml_b64))
+    return len(updated)
 
 
 @worker_app.periodic(cron="0 6 * * *")
 @worker_app.task(name="catalog.sync_all_tenants_cbr_rates", queue="default")
 async def periodic_sync_all_tenants_cbr_rates(timestamp: int = 0) -> int:  # noqa: ARG001
-    """Fetch CBR daily FX XML once and sync rates for all active tenants."""
+    """Fetch CBR daily FX XML once and fan out per-tenant sync tasks."""
+    import base64
+
     active_pool = await get_worker_pool()
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
         resp = await client.get("https://www.cbr.ru/scripts/XML_daily.asp")
         resp.raise_for_status()
-        xml_bytes = resp.content
+        xml_b64 = base64.b64encode(resp.content).decode("ascii")
     async with active_pool.connection() as conn:
         rows = await (await conn.execute("SELECT id FROM tenants")).fetchall()
-    synced = 0
+    enqueued = 0
     for (t_id,) in rows:
         try:
-            await sync_cbr_rates(active_pool, UUID(str(t_id)), xml_bytes)
-            synced += 1
+            async with tenant_tx(active_pool, UUID(str(t_id))) as conn:
+                await enqueue_task(
+                    conn,
+                    queue_name="default",
+                    task_name="catalog.sync_tenant_cbr_rates",
+                    args={"tenant_id": str(t_id), "xml_b64": xml_b64},
+                    queueing_lock=f"q:cbr_sync:{t_id}",
+                )
+            enqueued += 1
         except Exception:
-            logger.exception("Failed CBR FX sync for tenant %s", t_id)
-    return synced
+            logger.exception("Failed CBR FX fan-out for tenant %s", t_id)
+    return enqueued
 
 
 @worker_app.task(name="integrations.bridge_push_cogs", queue="integrations")

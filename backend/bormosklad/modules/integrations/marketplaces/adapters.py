@@ -282,35 +282,44 @@ class OzonHttpAdapter:
         if since is not None:
             flt["since"] = since.astimezone(UTC).isoformat()
         try:
-            resp = await _request_with_retry_after(
-                http,
-                "POST",
-                f"{self.base_url}/v3/posting/fbs/list",
-                headers=headers,
-                json={"dir": "ASC", "filter": flt, "limit": 100},
-            )
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Ozon fetch_new_orders failed with HTTP {resp.status_code}")
-            data: dict[str, Any] = resp.json()
-            postings = data.get("result", {}).get("postings", [])
             orders: list[MarketplaceOrder] = []
-            for p in postings:
-                lines = [
-                    MarketplaceOrderLine(
-                        external_sku=str(pr.get("offer_id") or pr.get("sku", "")),
-                        quantity=Decimal(str(pr.get("quantity", 1))),
-                        price_minor=decimal_to_minor(Decimal(str(pr.get("price", "0")))),
-                    )
-                    for pr in p.get("products", [])
-                ]
-                orders.append(
-                    MarketplaceOrder(
-                        external_order_id=str(p["posting_number"]),
-                        doc_number=f"OZ-{p['posting_number']}",
-                        moment=datetime.now(UTC),
-                        lines=lines,
-                    )
+            offset = 0
+            max_pages = 50
+            for _ in range(max_pages):
+                resp = await _request_with_retry_after(
+                    http,
+                    "POST",
+                    f"{self.base_url}/v3/posting/fbs/list",
+                    headers=headers,
+                    json={"dir": "ASC", "filter": flt, "limit": 100, "offset": offset},
                 )
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Ozon fetch_new_orders failed with HTTP {resp.status_code}")
+                data: dict[str, Any] = resp.json()
+                result = data.get("result", {})
+                postings = result.get("postings", [])
+                if not postings:
+                    break
+                for p in postings:
+                    lines = [
+                        MarketplaceOrderLine(
+                            external_sku=str(pr.get("offer_id") or pr.get("sku", "")),
+                            quantity=Decimal(str(pr.get("quantity", 1))),
+                            price_minor=decimal_to_minor(Decimal(str(pr.get("price", "0")))),
+                        )
+                        for pr in p.get("products", [])
+                    ]
+                    orders.append(
+                        MarketplaceOrder(
+                            external_order_id=str(p["posting_number"]),
+                            doc_number=f"OZ-{p['posting_number']}",
+                            moment=datetime.now(UTC),
+                            lines=lines,
+                        )
+                    )
+                if not result.get("has_next") or len(postings) < 100:
+                    break
+                offset += len(postings)
             return orders
         finally:
             if own:
@@ -460,40 +469,50 @@ class WildberriesHttpAdapter:
     async def fetch_new_orders(self, since: datetime | None = None) -> list[MarketplaceOrder]:
         headers = {"Authorization": self.api_token}
         own = self._client is None
-        http = self._client or httpx.AsyncClient(timeout=15.0)
-        params: dict[str, Any] = {"limit": 100, "next": 0}
-        if since is not None:
-            params["dateFrom"] = int(since.timestamp())
+        http = self._client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
+        orders: list[MarketplaceOrder] = []
+        cursor_next: int | str = 0
+        max_pages = 50
         try:
-            resp = await _request_with_retry_after(
-                http,
-                "GET",
-                f"{self.base_url}/api/v3/orders/new",
-                headers=headers,
-                params=params,
-            )
-            if resp.status_code >= 400:
-                raise RuntimeError(
-                    f"Wildberries fetch_new_orders failed with HTTP {resp.status_code}"
+            for _page in range(max_pages):
+                params: dict[str, Any] = {"limit": 100, "next": cursor_next}
+                if since is not None:
+                    params["dateFrom"] = int(since.timestamp())
+                resp = await _request_with_retry_after(
+                    http,
+                    "GET",
+                    f"{self.base_url}/api/v3/orders/new",
+                    headers=headers,
+                    params=params,
                 )
-            data: dict[str, Any] = resp.json()
-            orders: list[MarketplaceOrder] = []
-            for o in data.get("orders", []):
-                price_kopeks = int(o.get("convertedPrice", o.get("price", 0)))
-                orders.append(
-                    MarketplaceOrder(
-                        external_order_id=str(o["id"]),
-                        doc_number=f"WB-{o['id']}",
-                        moment=datetime.now(UTC),
-                        lines=[
-                            MarketplaceOrderLine(
-                                external_sku=str(o.get("article") or o.get("nmId", "")),
-                                quantity=Decimal("1"),
-                                price_minor=MinorMoney(price_kopeks * 100),
-                            )
-                        ],
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"Wildberries fetch_new_orders failed with HTTP {resp.status_code}"
                     )
-                )
+                data: dict[str, Any] = resp.json()
+                page_orders = data.get("orders", [])
+                if not page_orders:
+                    break
+                for o in page_orders:
+                    price_kopeks = int(o.get("convertedPrice", o.get("price", 0)))
+                    orders.append(
+                        MarketplaceOrder(
+                            external_order_id=str(o["id"]),
+                            doc_number=f"WB-{o['id']}",
+                            moment=datetime.now(UTC),
+                            lines=[
+                                MarketplaceOrderLine(
+                                    external_sku=str(o.get("article") or o.get("nmId", "")),
+                                    quantity=Decimal("1"),
+                                    price_minor=MinorMoney(price_kopeks * 100),
+                                )
+                            ],
+                        )
+                    )
+                new_next = data.get("next")
+                if not new_next or new_next == cursor_next or len(page_orders) < 100:
+                    break
+                cursor_next = new_next
             return orders
         finally:
             if own:
@@ -652,36 +671,47 @@ class YandexMarketHttpAdapter:
         if since is not None:
             params["fromDate"] = since.astimezone(UTC).strftime("%d-%m-%Y")
         try:
-            resp = await _request_with_retry_after(
-                http,
-                "GET",
-                f"{self.base_url}/campaigns/{cid_q}/orders",
-                headers=headers,
-                params=params,
-            )
-            if resp.status_code >= 400:
-                raise RuntimeError(
-                    f"YandexMarket fetch_new_orders failed with HTTP {resp.status_code}"
-                )
-            data: dict[str, Any] = resp.json()
             orders: list[MarketplaceOrder] = []
-            for o in data.get("orders", []):
-                lines = [
-                    MarketplaceOrderLine(
-                        external_sku=str(it.get("offerId", "")),
-                        quantity=Decimal(str(it.get("count", 1))),
-                        price_minor=decimal_to_minor(Decimal(str(it.get("price", "0")))),
-                    )
-                    for it in o.get("items", [])
-                ]
-                orders.append(
-                    MarketplaceOrder(
-                        external_order_id=str(o["id"]),
-                        doc_number=f"YM-{o['id']}",
-                        moment=datetime.now(UTC),
-                        lines=lines,
-                    )
+            page_token: str | None = None
+            max_pages = 50
+            for _ in range(max_pages):
+                req_params = dict(params)
+                if page_token is not None:
+                    req_params["page_token"] = page_token
+                resp = await _request_with_retry_after(
+                    http,
+                    "GET",
+                    f"{self.base_url}/campaigns/{cid_q}/orders",
+                    headers=headers,
+                    params=req_params,
                 )
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"YandexMarket fetch_new_orders failed with HTTP {resp.status_code}"
+                    )
+                data: dict[str, Any] = resp.json()
+                page_orders = data.get("orders", [])
+                for o in page_orders:
+                    lines = [
+                        MarketplaceOrderLine(
+                            external_sku=str(it.get("offerId", "")),
+                            quantity=Decimal(str(it.get("count", 1))),
+                            price_minor=decimal_to_minor(Decimal(str(it.get("price", "0")))),
+                        )
+                        for it in o.get("items", [])
+                    ]
+                    orders.append(
+                        MarketplaceOrder(
+                            external_order_id=str(o["id"]),
+                            doc_number=f"YM-{o['id']}",
+                            moment=datetime.now(UTC),
+                            lines=lines,
+                        )
+                    )
+                next_token = data.get("paging", {}).get("nextPageToken")
+                if not next_token or next_token == page_token:
+                    break
+                page_token = str(next_token)
             return orders
         finally:
             if own:

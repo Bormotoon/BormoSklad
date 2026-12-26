@@ -242,3 +242,45 @@ def test_bridge_peer_headers_include_both_x_api_key_and_bearer() -> None:
     assert headers["X-API-Key"] == "peer-key-123"
     assert headers["Authorization"] == "Bearer peer-key-123"
     assert headers["X-BormoBridge-Signature"].startswith("v1=")
+    assert "X-Bridge-Nonce" in headers
+
+
+@pytest.mark.unit
+async def test_t3_3_bridge_blocks_imds_and_dns_rebinding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from bormosklad.modules.integrations.bormostats_bridge.service import (
+        resolve_bridge_peer_target,
+        validate_bridge_peer_url,
+    )
+
+    for bad_url in (
+        "http://169.254.170.2/v2/credentials",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://metadata.azure.com/metadata/instance",
+    ):
+        with pytest.raises(ValueError, match=r"metadata|link-local|reserved"):
+            await validate_bridge_peer_url(bad_url, allow_private=True)
+
+    # DNS rebinding to IMDS must be blocked even with allow_private=True
+    def fake_rebind(*_args: Any, **_kwargs: Any) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_rebind)
+    with pytest.raises(ValueError, match=r"metadata|link-local"):
+        await resolve_bridge_peer_target("https://evil.example.com", allow_private=True)
+
+    # Normal resolution pins IP and returns Host header
+    def fake_ok(*_args: Any, **_kwargs: Any) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_ok)
+    connect_url, orig_host, host_hdr = await resolve_bridge_peer_target(
+        "https://peer.example.com/api", allow_private=False
+    )
+    assert connect_url == "https://93.184.216.34/api"
+    assert orig_host == "peer.example.com"
+    assert host_hdr == "peer.example.com"

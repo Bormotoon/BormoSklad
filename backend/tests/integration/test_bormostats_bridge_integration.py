@@ -574,8 +574,11 @@ async def test_bridge_pairing_code_url_and_order_commitment_outbox_hooks(
         valid_peer_code = f"bbp_{b64_peer}.{valid_sig}"
         admin_token = issue_scoped_token(tenant_id=t_id, can_view_cost=True, scopes=("*",))
 
+        from bormosklad.core.config import reset_settings_cache
+
         prev_secret = os.environ.get("BORMO_BRIDGE_SHARED_SECRET")
         os.environ["BORMO_BRIDGE_SHARED_SECRET"] = shared_secret
+        reset_settings_cache()
         try:
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test"
@@ -600,5 +603,6 @@ async def test_bridge_pairing_code_url_and_order_commitment_outbox_hooks(
                 os.environ.pop("BORMO_BRIDGE_SHARED_SECRET", None)
             else:
                 os.environ["BORMO_BRIDGE_SHARED_SECRET"] = prev_secret
+            reset_settings_cache()
     finally:
         await _cleanup_bridge_tenant(admin_pool, t_id)

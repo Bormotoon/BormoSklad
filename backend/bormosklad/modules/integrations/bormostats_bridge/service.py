@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import ipaddress
 import json
+import socket
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -39,7 +41,24 @@ if TYPE_CHECKING:
     from psycopg import AsyncConnection
 
 _PAIRING_PREFIX = "bbp_"
-_CLOUD_METADATA_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal"})
+_CLOUD_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "100.100.100.200",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "metadata.azure.com",
+    }
+)
+
+
+def _is_blocked_imds_or_link_local(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True for IMDS, link-local, multicast, or unspecified IPs (always blocked)."""
+    v4 = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+    if str(v4) in _CLOUD_METADATA_HOSTS or str(ip) in _CLOUD_METADATA_HOSTS:
+        return True
+    return bool(v4.is_link_local or v4.is_multicast or v4.is_unspecified)
 
 
 def _resolve_pairing_secret(secret: str | None = None) -> str:
@@ -210,9 +229,16 @@ async def verify_and_consume_pairing_code(
     return tid, jti
 
 
-def compute_bridge_signature(hmac_secret: str, timestamp: int, body: bytes) -> str:
-    """Compute `v1=<hex>` HMAC-SHA256 signature over `<timestamp>.<body>`."""
-    msg = f"{timestamp}.".encode() + body
+def compute_bridge_signature(
+    hmac_secret: str,
+    timestamp: int,
+    body: bytes,
+    *,
+    nonce: str | None = None,
+) -> str:
+    """Compute `v1=<hex>` HMAC-SHA256 signature over `<ts>.<nonce>.<body>` (or `<ts>.<body>`)."""
+    prefix = f"{timestamp}.{nonce}." if nonce else f"{timestamp}."
+    msg = prefix.encode("utf-8") + body
     digest = hmac.new(hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return f"v1={digest}"
 
@@ -223,6 +249,7 @@ def verify_bridge_signature(
     body: bytes,
     signature: str,
     *,
+    nonce: str | None = None,
     max_skew_seconds: int = 300,
     now_ts: int | None = None,
 ) -> bool:
@@ -232,7 +259,7 @@ def verify_bridge_signature(
     current_ts = int(datetime.now(UTC).timestamp()) if now_ts is None else now_ts
     if abs(current_ts - timestamp) > max_skew_seconds:
         return False
-    expected = compute_bridge_signature(hmac_secret, timestamp, body)
+    expected = compute_bridge_signature(hmac_secret, timestamp, body, nonce=nonce)
     return hmac.compare_digest(expected, signature)
 
 
@@ -256,12 +283,8 @@ async def validate_bridge_peer_url(
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
-    if ip is not None:
-        v4 = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
-        if str(v4) in _CLOUD_METADATA_HOSTS:
-            raise ValueError("peer_base_url cannot target cloud metadata endpoints")
-        if v4.is_link_local or v4.is_multicast or v4.is_unspecified:
-            raise ValueError("peer_base_url cannot target link-local or reserved IP")
+    if ip is not None and _is_blocked_imds_or_link_local(ip):
+        raise ValueError("peer_base_url cannot target cloud metadata, link-local, or reserved IP")
 
     use_private = (
         get_settings().bridge_allow_private_targets if allow_private is None else allow_private
@@ -274,7 +297,66 @@ async def validate_bridge_peer_url(
             from bormosklad.modules.integrations.webhooks import validate_webhook_target_ip
 
             await validate_webhook_target_ip(cleaned, resolve_dns=False)
+    elif resolve_dns:
+        await resolve_bridge_peer_target(cleaned, allow_private=True)
     return cleaned
+
+
+async def resolve_bridge_peer_target(
+    url: str,
+    *,
+    allow_private: bool | None = None,
+) -> tuple[str, str, str]:
+    """Validate and DNS-pin a BormoBridge peer URL against TOCTOU DNS rebinding & IMDS.
+
+    Returns `(connect_url, original_host, host_header)`.
+    """
+    cleaned = url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("peer_base_url must use http or https scheme with a valid host")
+    original_host = parsed.hostname.lower()
+    if original_host in _CLOUD_METADATA_HOSTS:
+        raise ValueError("peer_base_url cannot target cloud metadata endpoints")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    default_port = 443 if parsed.scheme == "https" else 80
+    host_header = original_host if port == default_port else f"{original_host}:{port}"
+
+    use_private = (
+        get_settings().bridge_allow_private_targets if allow_private is None else allow_private
+    )
+
+    try:
+        literal_ip = ipaddress.ip_address(original_host)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if _is_blocked_imds_or_link_local(literal_ip):
+            raise ValueError("peer_base_url cannot target cloud metadata or link-local IP")
+        if not use_private and (literal_ip.is_private or literal_ip.is_loopback):
+            raise ValueError("peer_base_url cannot target private or loopback IP")
+        return cleaned, original_host, host_header
+
+    infos = await asyncio.to_thread(socket.getaddrinfo, original_host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError(f"Could not resolve peer host: {original_host}")
+    pinned_ip_str: str | None = None
+    for info in infos:
+        sockaddr = info[4]
+        raw_ip = str(sockaddr[0])
+        ip_obj = ipaddress.ip_address(raw_ip)
+        if _is_blocked_imds_or_link_local(ip_obj):
+            raise ValueError("peer_base_url resolved to blocked metadata/link-local IP")
+        if not use_private and (ip_obj.is_private or ip_obj.is_loopback):
+            raise ValueError("peer_base_url resolved to disallowed private/loopback IP")
+        if pinned_ip_str is None:
+            pinned_ip_str = raw_ip
+    assert pinned_ip_str is not None
+    ip_host = f"[{pinned_ip_str}]" if ":" in pinned_ip_str else pinned_ip_str
+    netloc = ip_host if port == default_port else f"{ip_host}:{port}"
+    connect_url = urlunparse(parsed._replace(netloc=netloc))
+    return connect_url, original_host, host_header
 
 
 def extract_bridge_credentials(record: BridgeConnectionRecord) -> dict[str, Any]:

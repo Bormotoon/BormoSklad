@@ -419,3 +419,100 @@ async def test_marketplace_realization_report_adapters() -> None:
         assert lines[0].gross_sales_minor == MinorMoney(3000_0000)
         assert lines[0].commission_minor == MinorMoney(600_0000)
         assert lines[0].logistics_minor == MinorMoney(150_0000)
+
+
+async def test_f5_ozon_ym_wb_orders_pagination() -> None:
+    import json
+
+    import httpx
+
+    from bormosklad.modules.integrations.marketplaces.adapters import (
+        OzonHttpAdapter,
+        WildberriesHttpAdapter,
+        YandexMarketHttpAdapter,
+    )
+
+    # WB: 2 pages (100 + 2 orders)
+    wb_calls = 0
+
+    def wb_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal wb_calls
+        wb_calls += 1
+        if wb_calls == 1:
+            orders = [{"id": i, "article": "WB-A", "convertedPrice": 10000} for i in range(1, 101)]
+            return httpx.Response(200, json={"orders": orders, "next": 100})
+        orders = [{"id": 101, "article": "WB-A", "convertedPrice": 10000}]
+        return httpx.Response(200, json={"orders": orders, "next": 0})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(wb_handler)) as client:
+        wb = WildberriesHttpAdapter(api_token="tok", warehouse_id="wh-1", client=client)
+        wb_orders = await wb.fetch_new_orders()
+        assert len(wb_orders) == 101
+        assert wb_calls == 2
+
+    # Ozon: 2 pages (100 + 1)
+    oz_offsets: list[int] = []
+
+    def oz_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        off = int(body.get("offset", 0))
+        oz_offsets.append(off)
+        if off == 0:
+            postings = [
+                {
+                    "posting_number": f"OZ-{i}",
+                    "products": [{"offer_id": "A", "quantity": 1, "price": "10.00"}],
+                }
+                for i in range(100)
+            ]
+            return httpx.Response(200, json={"result": {"postings": postings, "has_next": True}})
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "postings": [
+                        {
+                            "posting_number": "OZ-100",
+                            "products": [{"offer_id": "A", "quantity": 1, "price": "10.00"}],
+                        }
+                    ],
+                    "has_next": False,
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(oz_handler)) as client:
+        oz = OzonHttpAdapter(client_id="cid", api_key="key", client=client)
+        oz_orders = await oz.fetch_new_orders()
+        assert len(oz_orders) == 101
+        assert oz_offsets == [0, 100]
+
+    # YandexMarket: 2 pages via page_token
+    ym_tokens: list[str | None] = []
+
+    def ym_handler(request: httpx.Request) -> httpx.Response:
+        tok = request.url.params.get("page_token")
+        ym_tokens.append(tok)
+        if tok is None:
+            return httpx.Response(
+                200,
+                json={
+                    "orders": [
+                        {"id": 1, "items": [{"offerId": "Y1", "count": 1, "price": "20.00"}]}
+                    ],
+                    "paging": {"nextPageToken": "p2"},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "orders": [{"id": 2, "items": [{"offerId": "Y2", "count": 1, "price": "20.00"}]}],
+                "paging": {},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ym_handler)) as client:
+        ym = YandexMarketHttpAdapter(campaign_id="123", oauth_token="tok", client=client)
+        ym_orders = await ym.fetch_new_orders()
+        assert len(ym_orders) == 2
+        assert ym_tokens == [None, "p2"]

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import secrets
 import time
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -40,6 +41,7 @@ from bormosklad.modules.integrations.bormostats_bridge.service import (
     get_bridge_connection,
     list_bridge_sku_links,
     mark_bridge_sync_result,
+    resolve_bridge_peer_target,
     upsert_bridge_sku_links,
     validate_bridge_peer_url,
 )
@@ -1264,8 +1266,12 @@ def build_bridge_peer_headers(
     if organization_id:
         headers["X-Organization-Id"] = organization_id
     if hmac_secret:
+        nonce = secrets.token_hex(16)
         headers["X-BormoBridge-Timestamp"] = str(ts)
-        headers["X-BormoBridge-Signature"] = compute_bridge_signature(hmac_secret, ts, body)
+        headers["X-Bridge-Nonce"] = nonce
+        headers["X-BormoBridge-Signature"] = compute_bridge_signature(
+            hmac_secret, ts, body, nonce=nonce
+        )
     if peer_api_key:
         headers["X-API-Key"] = peer_api_key
         headers["Authorization"] = f"Bearer {peer_api_key}"
@@ -1285,7 +1291,13 @@ async def post_bridge_chunks_to_peer(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """POST items to BormoStats in bounded chunks with retry/backoff on transient failures."""
-    async with httpx.AsyncClient(timeout=15.0, transport=transport) as client:
+    if transport is None:
+        target_base, orig_host, host_hdr = await resolve_bridge_peer_target(peer_url)
+    else:
+        target_base, orig_host, host_hdr = peer_url.rstrip("/"), "", ""
+    async with httpx.AsyncClient(
+        timeout=15.0, transport=transport, follow_redirects=False
+    ) as client:
         for offset in range(0, len(serialized_items), chunk_size):
             chunk = serialized_items[offset : offset + chunk_size]
             body = orjson.dumps(
@@ -1302,11 +1314,16 @@ async def post_bridge_chunks_to_peer(
                     body,
                     organization_id=organization_id,
                 )
+                req_ext: dict[str, Any] = {}
+                if orig_host:
+                    headers["Host"] = host_hdr
+                    req_ext["sni_hostname"] = orig_host
                 try:
                     resp = await client.post(
-                        f"{peer_url}{endpoint_path}",
+                        f"{target_base}{endpoint_path}",
                         content=body,
                         headers=headers,
+                        extensions=req_ext or None,
                     )
                     if resp.status_code >= 500 and attempt < max_retries - 1:
                         last_exc = httpx.HTTPStatusError(
@@ -1437,10 +1454,20 @@ async def fetch_peer_catalog_cards_with_pool(
     peer_api_key = str(creds.get("peer_api_key") or "")
     headers = build_bridge_peer_headers(hmac_secret, peer_api_key, b"", organization_id=org_id)
     try:
-        async with httpx.AsyncClient(timeout=15.0, transport=transport) as client:
+        if transport is None:
+            target_base, orig_host, host_hdr = await resolve_bridge_peer_target(peer_url)
+            headers["Host"] = host_hdr
+            req_ext: dict[str, Any] | None = {"sni_hostname": orig_host}
+        else:
+            target_base = peer_url.rstrip("/")
+            req_ext = None
+        async with httpx.AsyncClient(
+            timeout=15.0, transport=transport, follow_redirects=False
+        ) as client:
             resp = await client.get(
-                f"{peer_url}/api/v1/bridge/catalog-cards",
+                f"{target_base}/api/v1/bridge/catalog-cards",
                 headers=headers,
+                extensions=req_ext,
             )
             resp.raise_for_status()
             data: Any = resp.json()

@@ -20,6 +20,7 @@ from bormosklad.api.auth import (
     AuthContext,
     is_token_revoked,
     issue_scoped_token,
+    revoke_token,
     verify_scoped_token,
 )
 from bormosklad.api.v2.deps import DbPoolDep, has_scope, require_scope
@@ -51,6 +52,7 @@ from bormosklad.modules.integrations.bormostats_bridge.service import (
     generate_pairing_code,
     get_bridge_connection,
     peek_pairing_code_payload,
+    resolve_bridge_peer_target,
     update_bridge_sync_options,
     upsert_bridge_connection,
     validate_bridge_peer_url,
@@ -112,6 +114,7 @@ async def _authenticate_bridge_peer(
     x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
     x_bridge_sig: Annotated[str | None, Header(alias="X-BormoBridge-Signature")] = None,
     x_bridge_ts: Annotated[str | None, Header(alias="X-BormoBridge-Timestamp")] = None,
+    x_bridge_nonce: Annotated[str | None, Header(alias="X-Bridge-Nonce")] = None,
 ) -> AuthContext:
     """Authenticate either via scoped Bearer token (not revoked) or valid bridge HMAC."""
     if authorization and authorization.startswith("Bearer "):
@@ -134,12 +137,15 @@ async def _authenticate_bridge_peer(
                 raise AuthenticationError("Bridge connection is not active")
             creds = extract_bridge_credentials(rec)
             hmac_secret = str(creds.get("hmac_secret") or "")
-            if not verify_bridge_signature(hmac_secret, ts, raw_body, x_bridge_sig):
+            if not verify_bridge_signature(
+                hmac_secret, ts, raw_body, x_bridge_sig, nonce=x_bridge_nonce
+            ):
                 raise AuthenticationError("Invalid bridge HMAC signature")
-            if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            if x_bridge_nonce or request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                nonce_part = x_bridge_nonce if x_bridge_nonce else x_bridge_sig
                 replay_jti = (
                     "hmac:"
-                    + hashlib.sha256(f"{tenant_id}:{ts}:{x_bridge_sig}".encode()).hexdigest()[:40]
+                    + hashlib.sha256(f"{tenant_id}:{ts}:{nonce_part}".encode()).hexdigest()[:40]
                 )
                 nonce_exp = datetime.now(UTC) + timedelta(seconds=310)
                 await conn.execute("DELETE FROM vendor_jti_nonces WHERE expires_at <= NOW()")
@@ -193,6 +199,65 @@ async def discover_bridge() -> BridgeDiscoverResponse:
     )
 
 
+@router.post("/rotate-token", response_model=BridgeConnectResponse)
+async def rotate_bridge_token(
+    pool: DbPoolDep,
+    auth: Annotated[AuthContext, Depends(require_scope("integrations:write"))],
+) -> BridgeConnectResponse:
+    """Rotate bridge_token and hmac_secret, revoking the old local_token_jti."""
+    if not auth.can_view_cost:
+        raise PermissionDeniedError("can_view_cost is required to rotate BormoBridge credentials")
+    new_jti = str(uuid7())
+    new_hmac_secret = secrets.token_hex(32)
+    async with tenant_tx(pool, auth.tenant_id) as conn:
+        rec = await get_bridge_connection(conn, auth.tenant_id)
+        if rec is None or rec.status != "ACTIVE":
+            raise AuthenticationError("Bridge connection is not active")
+        old_jti = rec.local_token_jti
+        old_creds = extract_bridge_credentials(rec)
+        new_creds = dict(old_creds)
+        new_creds["hmac_secret"] = new_hmac_secret
+        new_token = issue_scoped_token(
+            tenant_id=auth.tenant_id,
+            can_view_cost=True,
+            scopes=(
+                "integrations:read",
+                "integrations:write",
+                "docs:read",
+                "docs:write",
+                "inventory:read",
+                "finance:read",
+                "mrp:write",
+            ),
+            ttl_seconds=365 * 86_400,
+            token_id=new_jti,
+        )
+        await upsert_bridge_connection(
+            conn,
+            auth.tenant_id,
+            peer_base_url=rec.peer_base_url,
+            peer_organization_id=rec.peer_organization_id,
+            local_token_jti=new_jti,
+            credentials=new_creds,
+            sync_options=BridgeSyncOptions.model_validate(rec.sync_options_json),
+        )
+        status_read = await _build_status_read(conn, auth.tenant_id)
+    if old_jti:
+        await revoke_token(
+            pool,
+            auth.tenant_id,
+            old_jti,
+            datetime.now(UTC) + timedelta(days=366),
+        )
+    return BridgeConnectResponse(
+        **status_read.model_dump(),
+        tenant_id=auth.tenant_id,
+        bridge_token=new_token,
+        hmac_secret=new_hmac_secret,
+        local_token_jti=new_jti,
+    )
+
+
 @router.get("/status", response_model=BridgeStatusRead)
 async def get_bridge_status(
     pool: DbPoolDep,
@@ -229,6 +294,8 @@ async def connect_bridge(
             raise AuthenticationError("Token was revoked")
         if not has_scope(ctx, "integrations:write"):
             raise PermissionDeniedError("Missing required scope: integrations:write")
+        if not ctx.can_view_cost:
+            raise PermissionDeniedError("can_view_cost is required to connect BormoBridge")
         tenant_id = ctx.tenant_id
     elif (x_tenant_id is not None and settings.allow_dev_tenant_header) or (
         x_bridge_shared_secret
@@ -356,17 +423,19 @@ async def update_bridge_options(
     if peer_notify is not None:
         peer_url, org_id, hmac_secret, peer_api_key = peer_notify
         try:
-            validated_url = await validate_bridge_peer_url(peer_url)
+            validated_url, orig_host, host_hdr = await resolve_bridge_peer_target(peer_url)
             body = orjson.dumps(payload.model_dump())
             headers = build_bridge_peer_headers(
                 hmac_secret, peer_api_key, body, organization_id=org_id
             )
             headers["X-BormoBridge-Origin"] = "bormosklad"
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            headers["Host"] = host_hdr
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
                 await client.put(
                     f"{validated_url}/api/v1/bridge/options",
                     content=body,
                     headers=headers,
+                    extensions={"sni_hostname": orig_host},
                 )
         except Exception as exc:
             logger.warning("Bridge peer options sync failed: %s", exc)
@@ -413,15 +482,20 @@ async def ping_bridge_peer(
         return {"ok": False, "error": "BormoStats peer URL is not configured"}
     t0 = time.perf_counter()
     try:
-        validated = await validate_bridge_peer_url(peer_url)
+        validated, orig_host, host_hdr = await resolve_bridge_peer_target(peer_url)
         headers = build_bridge_peer_headers(
             str(creds.get("hmac_secret") or ""),
             str(creds.get("peer_api_key") or ""),
             b"",
             organization_id=org_id or None,
         )
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.get(f"{validated}/api/v1/bridge/discover", headers=headers)
+        headers["Host"] = host_hdr
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+            resp = await client.get(
+                f"{validated}/api/v1/bridge/discover",
+                headers=headers,
+                extensions={"sni_hostname": orig_host},
+            )
             resp.raise_for_status()
             data = resp.json()
         return {"ok": True, "latency_ms": round((time.perf_counter() - t0) * 1000, 1), "peer": data}
@@ -459,17 +533,19 @@ async def disconnect_bridge(
     if peer_notify is not None:
         peer_url, org_id, hmac_secret, peer_api_key = peer_notify
         try:
-            validated_url = await validate_bridge_peer_url(peer_url)
+            validated_url, orig_host, host_hdr = await resolve_bridge_peer_target(peer_url)
             body = orjson.dumps({"tenant_id": str(auth.tenant_id)})
             headers = build_bridge_peer_headers(
                 hmac_secret, peer_api_key, body, organization_id=org_id
             )
             headers["X-BormoBridge-Origin"] = "bormosklad"
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            headers["Host"] = host_hdr
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
                 await client.post(
                     f"{validated_url}/api/v1/bridge/disconnect",
                     content=body,
                     headers=headers,
+                    extensions={"sni_hostname": orig_host},
                 )
         except Exception as exc:
             logger.warning("Bridge peer disconnect notify failed: %s", exc)

@@ -45,7 +45,7 @@ class BridgeConnectRequest(BaseModel):
     pairing_code: str | None = None
     peer_organization_id: str = "default"
     peer_api_key: str | None = None
-    hmac_secret: str | None = None
+    hmac_secret: str | None = Field(default=None, min_length=32)
     sync_options: BridgeSyncOptions = Field(default_factory=BridgeSyncOptions)
 
 
