@@ -46,7 +46,7 @@ If you add database migrations, verify zero-downtime compliance with `make migra
 
 - Clearly describe the user-visible or operator-visible change.
 - Include unit, property-based (`Hypothesis` / `proptest`), or integration tests covering new behavior.
-- Update documentation (`README.md`, `README.en.md`, `docs/`) alongside code changes.
+- Update documentation (`README.md`, `README.ru.md`, `CHANGELOG.md`, `CHANGELOG.ru.md`, `docs/`) alongside code changes.
 - Follow Conventional Commits (e.g., `feat(costing): ...`, `fix(remap12): ...`, `docs(readme): ...`).
 - By submitting a contribution, you agree that it is licensed under the repository's license (AGPL-3.0 for core/UI; Apache-2.0 / MIT for SDK & MCP specifications).
 
