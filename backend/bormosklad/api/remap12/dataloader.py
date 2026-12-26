@@ -19,6 +19,7 @@ from bormosklad.modules.catalog.tables import (
     warehouses_table,
 )
 from bormosklad.modules.docs.tables import document_states_table
+from bormosklad.modules.iam.rbac import employees_table
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -73,6 +74,7 @@ async def batch_expand_entities(
         "contract": (contracts_table, "contract"),
         "project": (projects_table, "project"),
         "state": (document_states_table, "state"),
+        "owner": (employees_table, "employee"),
     }
     field_scope_map: dict[str, str] = {
         "agent": "catalog:read",
@@ -83,6 +85,7 @@ async def batch_expand_entities(
         "contract": "catalog:read",
         "project": "catalog:read",
         "state": "docs:read",
+        "owner": "iam:read",
     }
 
     for level in range(MAX_EXPAND_DEPTH):
@@ -166,10 +169,23 @@ async def batch_expand_entities(
             if not query_ids:
                 continue
 
-            stmt = sa.select(tbl).where(
-                tbl.c.tenant_id == tenant_id,
-                tbl.c.id == sa.any_(sa.literal(query_ids)),
-            )
+            if field == "owner":
+                stmt = sa.select(
+                    employees_table.c.id,
+                    employees_table.c.name,
+                    employees_table.c.email,
+                    employees_table.c.login,
+                    employees_table.c.department_id,
+                    employees_table.c.archived,
+                ).where(
+                    employees_table.c.tenant_id == tenant_id,
+                    employees_table.c.id == sa.any_(sa.literal(query_ids)),
+                )
+            else:
+                stmt = sa.select(tbl).where(
+                    tbl.c.tenant_id == tenant_id,
+                    tbl.c.id == sa.any_(sa.literal(query_ids)),
+                )
             fetched = await fetch_all_sa(conn, stmt)
 
             for item in fetched:
@@ -182,6 +198,14 @@ async def batch_expand_entities(
                     "id": str(eid),
                     "name": item.get("name"),
                 }
+                if field == "owner":
+                    payload["email"] = item.get("email")
+                    payload["uid"] = item.get("login")
+                    payload["archived"] = bool(item.get("archived", False))
+                    if item.get("department_id") is not None:
+                        payload["group"] = {
+                            "meta": build_meta(base_url, "group", item["department_id"])
+                        }
                 if "code" in item and item["code"] is not None:
                     payload["code"] = item["code"]
                 if field == "assortment" and can_view_cost and "buy_price_minor" in item:

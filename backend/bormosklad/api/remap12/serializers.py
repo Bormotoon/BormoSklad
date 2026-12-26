@@ -17,9 +17,10 @@ from bormosklad.core.money import MinorMoney
 
 
 def format_remap_dt(dt: datetime, tz_name: str = "Europe/Moscow") -> str:
-    """Format a UTC datetime as `"YYYY-MM-DD HH:MM:SS"` in the tenant's timezone."""
+    """Format a UTC datetime as Remap 1.2 `"YYYY-MM-DD HH:MM:SS.mmm"` in tenant timezone."""
     local = dt.astimezone(ZoneInfo(tz_name))
-    return local.strftime("%Y-%m-%d %H:%M:%S")
+    ms = local.microsecond // 1000
+    return f"{local.strftime('%Y-%m-%d %H:%M:%S')}.{ms:03d}"
 
 
 def parse_remap_dt(raw: str, tz_name: str = "Europe/Moscow") -> datetime:

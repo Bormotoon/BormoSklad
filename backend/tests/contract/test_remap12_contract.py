@@ -50,13 +50,13 @@ async def test_remap12_full_contract_flow(
                 login="admin",
                 role_id=admin_role.id,
                 can_view_cost=True,
-                password="secret",
+                password="secret123",
             ),
         )
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             # 1. Basic Auth -> /security/token
-            basic_b64 = base64.b64encode(f"admin@{slug}:secret".encode()).decode()
+            basic_b64 = base64.b64encode(f"admin@{slug}:secret123".encode()).decode()
             tok_r = await client.post(
                 "/api/remap/1.2/security/token",
                 headers={"Authorization": f"Basic {basic_b64}"},
@@ -202,7 +202,7 @@ async def test_remap12_full_contract_flow(
             restricted_token = issue_scoped_token(tenant_id=tenant.id, can_view_cost=False)
             masked_r = await client.get(
                 "/api/remap/1.2/entity/demand",
-                params={"expand": "agent"},
+                params={"expand": "agent,positions"},
                 headers={"Authorization": f"Bearer {restricted_token}"},
             )
             assert masked_r.status_code == 200
@@ -474,3 +474,179 @@ async def test_remap12_full_contract_flow(
         await conn.execute("DELETE FROM employees WHERE tenant_id = %s", (tenant_id,))
         await conn.execute("DELETE FROM roles WHERE tenant_id = %s", (tenant_id,))
         await conn.execute("DELETE FROM tenants WHERE id = %s", (tenant_id,))
+
+
+@pytest.mark.contract
+async def test_f7_remap12_16_entities_search_gzip_metaarray(
+    app_pool: AsyncConnectionPool[AsyncConnection],
+    admin_pool: AsyncConnectionPool[AsyncConnection],
+) -> None:
+    tenant = await create_tenant(
+        admin_pool,
+        TenantCreate(name="F7 Remap Corp", slug=f"f7-rm-{uuid7().hex[-8:]}"),
+    )
+    t_id = tenant.id
+    tok = issue_scoped_token(tenant_id=t_id, scopes=("*",))
+    headers = {"Authorization": f"Bearer {tok}", "Accept-Encoding": "gzip"}
+    app = create_app()
+    app.state.db_pool = app_pool
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        # 1. Core reference entities: folder, pricetype, project, group, customentity, emp
+        r_folder = await client.post(
+            "/api/remap/1.2/entity/productfolder", headers=headers, json={"name": "Фрукты"}
+        )
+        assert r_folder.status_code == 200
+        r_pt = await client.post(
+            "/api/remap/1.2/entity/pricetype", headers=headers, json={"name": "Опт"}
+        )
+        assert r_pt.status_code == 200
+        r_proj = await client.post(
+            "/api/remap/1.2/entity/project", headers=headers, json={"name": "Альфа"}
+        )
+        assert r_proj.status_code == 200
+        r_grp = await client.post(
+            "/api/remap/1.2/entity/group", headers=headers, json={"name": "Отдел продаж"}
+        )
+        assert r_grp.status_code == 200
+        r_ce = await client.post(
+            "/api/remap/1.2/entity/customentity", headers=headers, json={"name": "Цвет"}
+        )
+        assert r_ce.status_code == 200
+        r_emp = await client.post(
+            "/api/remap/1.2/entity/employee",
+            headers=headers,
+            json={"name": "Иван", "uid": f"ivan-{uuid7().hex[-4:]}", "email": "i@example.com"},
+        )
+        assert r_emp.status_code == 200
+        assert "password_hash" not in r_emp.json()
+
+        # 2. Create org, store, cp, product, contract, retailstore, retailshift, processingplan
+        r_org = await client.post(
+            "/api/remap/1.2/entity/organization", headers=headers, json={"name": "ООО F7"}
+        )
+        assert r_org.status_code == 200
+        org_ref = {"meta": r_org.json()["meta"]}
+
+        r_st = await client.post(
+            "/api/remap/1.2/entity/store", headers=headers, json={"name": "Склад F7"}
+        )
+        assert r_st.status_code == 200
+        st_ref = {"meta": r_st.json()["meta"]}
+
+        r_cp = await client.post(
+            "/api/remap/1.2/entity/counterparty",
+            headers=headers,
+            json={"name": "УникальныйПокупатель777", "inn": "7799887766"},
+        )
+        assert r_cp.status_code == 200
+        cp_ref = {"meta": r_cp.json()["meta"]}
+
+        r_ctr = await client.post(
+            "/api/remap/1.2/entity/contract",
+            headers=headers,
+            json={"name": "Договор F7", "ownAgent": org_ref, "agent": cp_ref},
+        )
+        assert r_ctr.status_code == 200
+
+        r_rs = await client.post(
+            "/api/remap/1.2/entity/retailstore",
+            headers=headers,
+            json={"name": "Касса 1", "store": st_ref, "organization": org_ref},
+        )
+        assert r_rs.status_code == 200
+        rs_ref = {"meta": r_rs.json()["meta"]}
+
+        r_sh = await client.post(
+            "/api/remap/1.2/entity/retailshift",
+            headers=headers,
+            json={"retailStore": rs_ref, "openingCash": 100000},
+        )
+        assert r_sh.status_code == 200
+
+        r_pp = await client.post(
+            "/api/remap/1.2/entity/processingplan",
+            headers=headers,
+            json={"name": "Техкарта 1", "materials": [], "products": []},
+        )
+        assert r_pp.status_code == 200
+
+        # 3. Finance entities: paymentin, paymentout, cashin, cashout
+        for fin_et in ("paymentin", "paymentout", "cashin", "cashout"):
+            r_fin = await client.post(
+                f"/api/remap/1.2/entity/{fin_et}",
+                headers=headers,
+                json={
+                    "name": f"{fin_et}-1",
+                    "organization": org_ref,
+                    "agent": cp_ref,
+                    "sum": 50000,
+                },
+            )
+            assert r_fin.status_code == 200, f"{fin_et} create failed: {r_fin.text}"
+            r_flist = await client.get(f"/api/remap/1.2/entity/{fin_et}", headers=headers)
+            assert r_flist.status_code == 200
+            assert len(r_flist.json()["rows"]) >= 1
+
+        # 4. ?search= on counterparty + lightweight MetaArray on demand list
+        r_srch = await client.get(
+            "/api/remap/1.2/entity/counterparty",
+            params={"search": "УникальныйПокупатель777"},
+            headers=headers,
+        )
+        assert r_srch.status_code == 200
+        assert len(r_srch.json()["rows"]) == 1
+
+        r_prod = await client.post(
+            "/api/remap/1.2/entity/product",
+            headers=headers,
+            json={"name": "Товар F7", "code": "F7-CODE", "article": "F7-ART"},
+        )
+        assert r_prod.status_code == 200
+        p_ref = {"meta": r_prod.json()["meta"]}
+
+        r_bnd = await client.post(
+            "/api/remap/1.2/entity/bundle",
+            headers=headers,
+            json={"name": "Комплект F7"},
+        )
+        assert r_bnd.status_code == 200
+        bnd_id = r_bnd.json()["id"]
+        r_bc = await client.post(
+            f"/api/remap/1.2/entity/bundle/{bnd_id}/components",
+            headers=headers,
+            json={"rows": [{"quantity": 2, "assortment": p_ref}]},
+        )
+        assert r_bc.status_code == 200
+        assert len(r_bc.json()["rows"]) == 1
+
+        r_dem = await client.post(
+            "/api/remap/1.2/entity/demand",
+            headers=headers,
+            json={
+                "name": "DEM-F7-META",
+                "applicable": False,
+                "organization": org_ref,
+                "store": st_ref,
+                "agent": cp_ref,
+                "positions": [{"quantity": 1, "price": 10000, "assortment": p_ref}],
+            },
+        )
+        assert r_dem.status_code == 200
+        # List WITHOUT expand=positions -> MetaArray has meta + size, NO rows!
+        r_list = await client.get("/api/remap/1.2/entity/demand", headers=headers)
+        assert r_list.status_code == 200
+        assert r_list.headers.get("content-encoding") == "gzip"
+        row0 = r_list.json()["rows"][0]
+        assert "rows" not in row0["positions"]
+        assert row0["positions"]["meta"]["size"] == 1
+        # List WITH expand=positions -> rows included!
+        r_list_exp = await client.get(
+            "/api/remap/1.2/entity/demand",
+            params={"expand": "positions"},
+            headers=headers,
+        )
+        assert r_list_exp.status_code == 200
+        assert len(r_list_exp.json()["rows"][0]["positions"]["rows"]) == 1

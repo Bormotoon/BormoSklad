@@ -14,7 +14,7 @@ from bormosklad.api.auth import AuthContext
 from bormosklad.api.remap12.meta import build_meta_array
 from bormosklad.api.remap12.router import (
     DOC_TYPES,
-    check_rate_limit,
+    check_rate_limit_db,
     get_remap_auth,
     remap_error_response,
 )
@@ -50,7 +50,7 @@ async def remap_trash_entity(
     req_scope = f"{'docs' if entity_type in DOC_TYPES else 'catalog'}:delete"
     if not has_scope(auth, req_scope):
         raise PermissionDeniedError(f"Missing required scope: {req_scope}")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
     pool = request.app.state.db_pool
     async with tenant_tx(pool, auth.tenant_id) as conn:
@@ -101,7 +101,7 @@ async def remap_restore_entity(
     req_scope = f"{'docs' if entity_type in DOC_TYPES else 'catalog'}:write"
     if not has_scope(auth, req_scope):
         raise PermissionDeniedError(f"Missing required scope: {req_scope}")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     async with tenant_tx(pool, auth.tenant_id) as conn:
         doc_cur = await conn.execute(
@@ -156,7 +156,7 @@ async def remap_list_audit(
 ) -> JSONResponse:
     if not has_scope(auth, "iam:read"):
         raise PermissionDeniedError("Missing required scope: iam:read")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     entity_type_filter: str | None = None
     actor_id_filter: UUID | None = None
@@ -212,7 +212,7 @@ async def remap_get_async_task(
         or has_scope(auth, "iam:read")
     ):
         raise PermissionDeniedError("Missing required read scope for async task")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     task = await get_async_task(pool, auth.tenant_id, task_id)
     if task is None:
@@ -224,9 +224,10 @@ async def remap_get_async_task(
 
 @ops_router.get("/context/employee")
 async def remap_context_employee(
+    request: Request,
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> JSONResponse:
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     return JSONResponse(
         content={
             "id": str(auth.actor_id) if auth.actor_id else str(auth.tenant_id),
@@ -249,7 +250,7 @@ async def remap_context_company_settings(
         or has_scope(auth, "docs:read")
     ):
         raise PermissionDeniedError("Missing required scope for companysettings")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     async with pool.connection() as conn, conn.transaction():
         tenant = await iam_service.get_tenant_by_id(conn, auth.tenant_id)
@@ -277,7 +278,7 @@ async def remap_list_webhooks(
 ) -> JSONResponse:
     if not has_scope(auth, "integrations:read"):
         raise PermissionDeniedError("Missing required scope: integrations:read")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     hooks = await list_webhooks(pool, auth.tenant_id)
     if request.url.path.endswith("/webhookstock"):
@@ -297,7 +298,7 @@ async def remap_create_webhook(
 ) -> JSONResponse:
     if not has_scope(auth, "integrations:write"):
         raise PermissionDeniedError("Missing required scope: integrations:write")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     eff_payload = (
         WebhookCreate(

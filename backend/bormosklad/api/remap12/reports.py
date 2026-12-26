@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request, Response
 
 from bormosklad.api.auth import AuthContext
-from bormosklad.api.remap12.router import check_rate_limit, get_remap_auth
+from bormosklad.api.remap12.router import check_rate_limit_db, get_remap_auth
 from bormosklad.api.remap12.serializers import (
     mask_cost_fields,
     minor_to_kopeks,
@@ -84,7 +84,7 @@ async def report_stock_all(
     _require_reporting_scope(auth)
     if group_by is not None and group_by not in ("product", "variant", "consignment"):
         raise BormoSkladError(f"Unsupported groupBy value: {group_by}", code=1005)
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     allowed_wh = await _get_allowed_warehouses(pool, auth)
     rows = await get_stock_report(pool, auth.tenant_id, can_view_cost=auth.can_view_cost)
@@ -145,7 +145,7 @@ async def report_stock_bystore(
     store_id: Annotated[UUID | None, Query()] = None,
 ) -> Response:
     _require_reporting_scope(auth)
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     allowed_wh = await _get_allowed_warehouses(pool, auth, warehouse_id=store_id)
     rows = await get_stock_report(
@@ -186,7 +186,7 @@ async def report_turnover_all(
     moment_to: Annotated[str | None, Query(alias="momentTo")] = None,
 ) -> Response:
     _require_reporting_scope(auth)
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     allowed_wh = await _get_allowed_warehouses(pool, auth)
     from bormosklad.api.remap12.router import get_tenant_tz
@@ -222,9 +222,9 @@ async def report_profit(
     moment_to: Annotated[str | None, Query(alias="momentTo")] = None,
 ) -> Response:
     _require_reporting_scope(auth)
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
-    await _get_allowed_warehouses(pool, auth)
+    allowed_wh = await _get_allowed_warehouses(pool, auth)
     from bormosklad.api.remap12.router import get_tenant_tz
 
     tz_name = await get_tenant_tz(pool, auth.tenant_id)
@@ -249,6 +249,7 @@ async def report_profit(
         dt_to,
         group_by=mode,
         can_view_cost=auth.can_view_cost,
+        allowed_warehouse_ids=allowed_wh,
     )
     out = [
         {
@@ -279,7 +280,7 @@ async def report_counterparty_settlements(
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> Response:
     _require_reporting_scope(auth)
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     await _get_allowed_warehouses(pool, auth)
     rows = await get_counterparty_settlements_report(pool, auth.tenant_id)

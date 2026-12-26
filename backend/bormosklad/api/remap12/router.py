@@ -238,6 +238,20 @@ def check_rate_limit(auth: AuthContext) -> dict[str, str]:
     return headers
 
 
+async def check_rate_limit_db(request: Request, auth: AuthContext) -> dict[str, str]:
+    pool = getattr(request.app.state, "db_pool", None)
+    key = f"api:{auth.token_id}"
+    decision = (
+        await default_rate_limiter.check_db(pool, key)
+        if pool is not None
+        else default_rate_limiter.check(key)
+    )
+    headers = default_rate_limiter.headers(decision)
+    if not decision.allowed:
+        raise RateLimitExceededError(headers)
+    return headers
+
+
 class RateLimitExceededError(Exception):
     def __init__(self, headers: dict[str, str]) -> None:
         super().__init__("Rate limit exceeded")
@@ -246,16 +260,28 @@ class RateLimitExceededError(Exception):
 
 def _register_subrouters_early() -> None:
     from bormosklad.api.remap12.context_and_ops import ops_router
+    from bormosklad.api.remap12.extended_entities import extended_router
     from bormosklad.api.remap12.reports import reports_router
 
     remap12_router.include_router(reports_router)
     remap12_router.include_router(ops_router)
+    remap12_router.include_router(extended_router)
 
 
 _register_subrouters_early()
 
 
 _login_rate_limiter = TokenRateLimiter(limit=20, window_ms=60_000)
+
+
+def _extract_client_ip(request: Request) -> str:
+    peer_ip = request.client.host if request.client else "unknown"
+    trusted = get_settings().trusted_proxies
+    if trusted and peer_ip in trusted:
+        xff = request.headers.get("X-Forwarded-For", "").strip()
+        if xff:
+            return xff.split(",", 1)[0].strip() or peer_ip
+    return peer_ip
 
 
 @remap12_router.post("/security/token")
@@ -270,13 +296,19 @@ async def remap_security_token(
             "Basic Authorization required",
             code=1056,
         )
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _extract_client_ip(request)
     raw_basic = authorization.removeprefix("Basic ").strip()
     try:
         login_part = base64.b64decode(raw_basic).decode("utf-8").split(":", 1)[0]
     except Exception:
         login_part = "invalid"
-    rl_decision = _login_rate_limiter.check(f"login:{client_ip}:{login_part}")
+    pool = getattr(request.app.state, "db_pool", None)
+    rl_key = f"login:{client_ip}:{login_part}"
+    rl_decision = (
+        await _login_rate_limiter.check_db(pool, rl_key)
+        if pool is not None
+        else _login_rate_limiter.check(rl_key)
+    )
     if not rl_decision.allowed:
         raise RateLimitExceededError(_login_rate_limiter.headers(rl_decision))
     ctx = await _resolve_basic_auth(request, raw_basic)
@@ -413,7 +445,7 @@ async def remap_list_entities(
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> Response:
     _require_remap_scope(auth, entity_type, "read")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     base_url = get_settings().base_url
     tz_name = await _get_tenant_tz(pool, auth.tenant_id)
@@ -764,6 +796,15 @@ async def remap_list_entities(
                     allowed_wh=allowed_wh,
                     can_view_cost=auth.can_view_cost,
                 )
+            want_positions_rows = fields == "stock" or (
+                expand is not None
+                and any(seg.strip().startswith("positions") for seg in expand.split(","))
+            )
+            if not want_positions_rows:
+                for out_row in rows_out:
+                    pos_obj = out_row.get("positions")
+                    if isinstance(pos_obj, dict):
+                        cast("dict[str, Any]", pos_obj).pop("rows", None)
         else:
             return remap_error_response(
                 status.HTTP_404_NOT_FOUND,
@@ -826,7 +867,7 @@ async def remap_entity_metadata(
     auth: Annotated[AuthContext, Depends(get_remap_auth)],
 ) -> Response:
     _require_remap_scope(auth, entity_type, "read")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     base_url = get_settings().base_url
     pool = request.app.state.db_pool
     async with tenant_tx(pool, auth.tenant_id) as conn, conn.cursor(row_factory=dict_row) as cur:
@@ -870,7 +911,7 @@ async def remap_get_entity(
     fields: Annotated[str | None, Query()] = None,
 ) -> Response:
     _require_remap_scope(auth, entity_type, "read")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     base_url = get_settings().base_url
     tz_name = await _get_tenant_tz(pool, auth.tenant_id)
@@ -1073,7 +1114,7 @@ async def remap_get_document_positions(
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> Response:
     _require_remap_scope(auth, entity_type, "read")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     if entity_type not in DOC_TYPES:
         return remap_error_response(
             status.HTTP_404_NOT_FOUND,
@@ -1448,7 +1489,7 @@ async def remap_create_entity(
     ] = None,
 ) -> Response:
     _require_remap_scope(auth, entity_type, "write")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
     raw_body = await request.body()
     if len(raw_body) > MAX_BODY_BYTES:
@@ -1795,7 +1836,7 @@ async def remap_update_entity(
     ] = None,
 ) -> Response:
     _require_remap_scope(auth, entity_type, "write")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
     raw_body = await request.body()
     if len(raw_body) > MAX_BODY_BYTES:
@@ -1868,7 +1909,7 @@ async def remap_delete_entity(
     ] = None,
 ) -> Response:
     _require_remap_scope(auth, entity_type, "delete")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
     pool = request.app.state.db_pool
     if entity_type in DOC_TYPES:
@@ -1919,7 +1960,7 @@ async def remap_export_document(
     format: Annotated[str | None, Query()] = None,
 ) -> Response:
     _require_remap_scope(auth, entity_type, "read")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     if entity_type not in DOC_TYPES:
         return remap_error_response(
             status.HTTP_404_NOT_FOUND,
@@ -1984,7 +2025,7 @@ async def remap_list_entity_attachments(
     if attach_kind not in ("images", "files"):
         return remap_error_response(status.HTTP_404_NOT_FOUND, "Not found", code=1001)
     _require_remap_scope(auth, entity_type, "read")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     pool = request.app.state.db_pool
     base_url = str(request.base_url).rstrip("/")
     db_entity_type = (
@@ -2043,7 +2084,7 @@ async def remap_upload_entity_attachment(
     if attach_kind not in ("images", "files"):
         return remap_error_response(status.HTTP_404_NOT_FOUND, "Not found", code=1001)
     _require_remap_scope(auth, entity_type, "write")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     payload = orjson.loads(await request.body())
     pool = request.app.state.db_pool
     base_url = str(request.base_url).rstrip("/")
@@ -2089,7 +2130,7 @@ async def remap_bulk_delete_entities(
     ] = None,
 ) -> Response:
     _require_remap_scope(auth, entity_type, "delete")
-    rl_headers = check_rate_limit(auth)
+    rl_headers = await check_rate_limit_db(request, auth)
     disable_webhooks = (x_lognex_webhook_disable or "").lower() == "true"
     if entity_type not in DOC_TYPES:
         return remap_error_response(
