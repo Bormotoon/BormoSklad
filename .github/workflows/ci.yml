@@ -133,6 +133,16 @@ jobs:
           DATABASE_ADMIN_URL: postgresql://postgres@localhost:5432/bormosklad
           PROCRASTINATE_APP: bormosklad.workers.app.worker_app
         run: uv run python migrations/apply_all.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build Web Frontend SPA for E2E smoke test
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
       - name: Run pytest suite
         env:
           PGHOST: localhost

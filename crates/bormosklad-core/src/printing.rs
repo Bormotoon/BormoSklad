@@ -467,13 +467,12 @@ fn build_typst_position(
     let tracking_codes = pos
         .get("tracking_codes")
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_else(String::new, |arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")
-        })
-        .unwrap_or_default();
+        });
     let val = json!({
         "idx": idx + 1,
         "sku": sku,
