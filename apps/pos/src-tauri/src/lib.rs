@@ -769,6 +769,13 @@ impl SqliteWalStore {
 }
 
 #[cfg(feature = "tauri-app")]
+#[allow(
+    clippy::needless_pass_by_value,
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate,
+    clippy::wildcard_imports
+)]
 pub mod tauri_app {
     use super::*;
 

@@ -1,3 +1,5 @@
+#![allow(clippy::doc_markdown)]
+
 use std::time::{Duration, Instant};
 
 use bormosklad_core::costing::{
