@@ -156,7 +156,7 @@ jobs:
           push: false
           load: true
           tags: bormosklad:ci
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - name: Helm lint & template
         run: |
           helm lint deploy/helm/bormosklad
