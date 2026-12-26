@@ -1,147 +1,147 @@
 <div align="center">
 
-<img src="docs/images/logo.png" alt="BormoSklad Logo" width="128" height="128" />
+<img src="docs/images/logo.png" alt="Логотип BormoSklad" width="128" height="128" />
 
 # BormoSklad
 
-**Self-hosted, open-source ERP, Warehouse Management (WMS), Inventory, Retail POS & Light MRP platform**  
-*Drop-in **MoySklad Remap 1.2** alternative powered by **Python 3.13/3.14**, **Rust (PyO3)**, and **PostgreSQL 18+***
+**Свободная self-hosted платформа для товароучёта, склада (WMS), торговли, розничной кассы (POS) и лёгкого производства (MRP)**  
+*Открытая drop-in альтернатива **МойСклад (Remap 1.2)** на базе **Python 3.13/3.14**, **Rust (PyO3)** и **PostgreSQL 18+***
 
-**English** · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
+**Русский** · [English](README.en.md) · [Журнал изменений](CHANGELOG.ru.md)
 
 [![CI](https://github.com/Bormotoon/BormoSklad/actions/workflows/ci.yml/badge.svg)](https://github.com/Bormotoon/BormoSklad/actions/workflows/ci.yml)
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-10B981.svg)](LICENSE)
+[![Лицензия: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-10B981.svg)](LICENSE)
 [![Python 3.13+](https://img.shields.io/badge/Python-3.13%20%7C%203.14-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Rust 2024](https://img.shields.io/badge/Rust-PyO3%20%2F%20Maturin-F97316?logo=rust&logoColor=white)](Cargo.toml)
 [![PostgreSQL 18+](https://img.shields.io/badge/PostgreSQL-18%2B%20FORCE%20RLS-336791?logo=postgresql&logoColor=white)](migrations/)
 [![React 19](https://img.shields.io/badge/Web%20UI-React%2019%20%2B%20TanStack-61DAFB?logo=react&logoColor=0F172A)](frontend/)
 [![Tauri v2 POS](https://img.shields.io/badge/Offline%20POS-Tauri%20v2%20%2B%20SQLite-24C8DB?logo=tauri&logoColor=white)](apps/pos/)
-[![MoySklad Remap 1.2](https://img.shields.io/badge/API-MoySklad%20Remap%201.2-6366F1)](#5-protocol-surfaces--api)
-[![MCP Server](https://img.shields.io/badge/AI%20Agents-MCP%20Built--in-8B5CF6)](#5-protocol-surfaces--api)
-[![Support the Project](https://img.shields.io/badge/%E2%9D%A4-Support%20the%20Project-E53935)](https://www.donationalerts.com/r/bormotoon)
+[![МойСклад Remap 1.2](https://img.shields.io/badge/API-%D0%9C%D0%BE%D0%B9%D0%A1%D0%BA%D0%BB%D0%B0%D0%B4%20Remap%201.2-6366F1)](#5-протоколов-и-api)
+[![MCP-сервер](https://img.shields.io/badge/%D0%98%D0%98--%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D1%8B-MCP%20%D0%B2%D1%81%D1%82%D1%80%D0%BE%D0%B5%D0%BD-8B5CF6)](#5-протоколов-и-api)
+[![Поддержать проект](https://img.shields.io/badge/%E2%9D%A4-%D0%9F%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-E53935)](https://www.donationalerts.com/r/bormotoon)
 
-[Quick Start](#-5-minute-quick-start) · [Features](#-key-features) · [Screenshots](#-interface--pos-screenshots) · [Architecture](#-architecture) · [Benchmarks](#-verified-benchmarks) · [MoySklad Migration](#-migrating-from-moysklad) · [API & MCP](#-5-protocol-surfaces--api) · [Deployment](#-production-deployment) · [FAQ](#-faq) · [Support](#-support-the-project)
+[Быстрый старт](#-быстрый-старт-за-5-минут) · [Возможности](#-ключевые-возможности) · [Скриншоты](#-скриншоты-интерфейса-и-кассы) · [Архитектура](#-архитектура) · [Бенчмарки](#-подтверждённые-бенчмарки) · [Переезд с МойСклад](#-переезд-с-мойсклад) · [API и MCP](#-5-протоколов-и-api) · [Продакшен](#-развёртывание-в-продакшене) · [FAQ](#-частые-вопросы-faq) · [Поддержать](#-поддержать-проект)
 
 </div>
 
 ---
 
-## What Is BormoSklad?
+## Что такое BormoSklad?
 
-**BormoSklad** is a complete, free, self-hosted inventory, warehouse, trade, retail, and light manufacturing platform that runs on your own server with **zero per-user fees, zero vendor lock-in, and zero external message brokers** (no Redis, no Kafka — just PostgreSQL 18+).
+**BormoSklad** — это полноценная, бесплатная, self-hosted ERP-система для складского учёта, оптовой и розничной торговли, работы с маркетплейсами и лёгкого производства. Она работает на вашем собственном сервере **без платы за пользователей, без привязки к облачному провайдеру и без лишних брокеров** (никакого Redis или Kafka — только PostgreSQL 18+).
 
-Whether you are a **small shop owner** looking for a fast, transparent replacement for cloud SaaS, a **marketplace seller** syncing stock across Wildberries, Ozon, and Yandex Market, or a **systems engineer** who demands exact integer accounting, row-level tenant isolation, and sub-20 ms FIFO costing — BormoSklad is built to scale cleanly from a single laptop to Kubernetes.
+Система одинаково удобна для **владельца магазина или селлера на маркетплейсах** (Wildberries, Ozon, Яндекс Маркет), которому нужна простая и прозрачная замена облачному учёту, и для **архитектора или DevOps-инженера**, которому критичны точная целочисленная бухгалтерия без `float`, изоляция тенантов через `FORCE RLS` и пересчёт FIFO за миллисекунды.
 
-> **Core Engineering Principle:**  
-> **Python** owns orchestration and business domain · **Rust** owns hot computational paths (FIFO/AVCO/FEFO replay, filter AST, PDF & thermal labels) · **PostgreSQL 18+** owns transactional truth.
+> **Главный инженерный принцип:**  
+> **Python** отвечает за оркестрацию и бизнес-домен · **Rust** отвечает за горячие вычисления (FIFO/AVCO/FEFO, AST фильтров, PDF и термоэтикетки) · **PostgreSQL 18+** хранит транзакционную истину.
 
-### Why Choose BormoSklad?
+### Почему выбирают BormoSklad?
 
-| Capability | Typical Cloud ERP / SaaS | **BormoSklad (Self-Hosted)** |
+| Критерий | Облачные ERP / SaaS | **BormoSklad (Self-Hosted)** |
 | :--- | :--- | :--- |
-| **Ownership & Cost** | Per-seat monthly subscription, paid add-ons | **100% open-source (AGPL-3.0)**, unlimited users & warehouses |
-| **Financial Precision** | Often floats or hidden rounding drift | **Strict Zero-Float** (`BIGINT` 1/10,000 currency, `NUMERIC(18,6)` qty) |
-| **Audit & History** | Mutable rows, hard to trace backdated edits | **Append-only `stock_ledger`** with revision history & monthly checkpoints |
-| **Costing Speed** | Slow batch recalculations | **19.74 ms** for 20,000 SKU moves in native GIL-free Rust |
-| **MoySklad Compatibility** | Proprietary lock-in | **Built-in Remap 1.2 API + `bormosklad-migrate` CLI** |
-| **Retail Offline Resilience** | Stops selling when internet drops | **Native Tauri v2 + SQLite WAL POS** with 1.5s Local Module fallback |
-| **AI & Automation** | Bolted-on chatbots | **Native MCP Server (`/mcp`)** with RBAC & cost-price masking |
-| **Infrastructure Footprint** | Complex microservices + Redis + Kafka | **Single stack: App + Worker + PostgreSQL 18+** |
+| **Владение и стоимость** | Ежемесячная подписка за сотрудников и модули | **100% Open Source (AGPL-3.0)**, без лимитов на пользователей и склады |
+| **Точность расчётов** | Нередко `float` и скрытые копеечные расхождения | **Строгий Zero-Float** (`BIGINT` 1/10 000 валюты, `NUMERIC(18,6)` для штук) |
+| **Аудит и история** | Перезапись строк, сложно расследовать правки задним числом | **Неизменяемый `append-only` регистр `stock_ledger`** с ревизиями и чекпоинтами |
+| **Скорость себестоимости** | Долгие ночные пересчёты | **19,74 мс** на 20 000 движений по SKU в нативном Rust без GIL |
+| **Совместимость с МойСклад** | Привязка к вендору | **Встроенный фасад Remap 1.2 + утилита `bormosklad-migrate`** |
+| **Офлайн-розница** | Пропал интернет — касса встала | **Нативная касса Tauri v2 + SQLite WAL** с фолбэком 1,5 с на Локальный модуль |
+| **ИИ и автоматизация** | Внешние обёртки без контроля прав | **Встроенный MCP-сервер (`/mcp`)** с RBAC и скрытием закупочных цен |
+| **Инфраструктура** | Сложные микросервисы + Redis + Kafka | **Простой стек: App + Worker + PostgreSQL 18+** |
 
 ---
 
-## 🚀 5-Minute Quick Start
+## 🚀 Быстрый старт за 5 минут
 
-You only need **Docker** and **Docker Compose** (v2+). No Python, Rust, or Node.js installation required to run!
+Для запуска нужны только **Docker** и **Docker Compose** (v2+). Устанавливать Python, Rust или Node.js вручную не требуется!
 
 ```bash
-# 1. Clone the repository
+# 1. Скачайте репозиторий
 git clone https://github.com/Bormotoon/BormoSklad.git
 cd BormoSklad
 
-# 2. Create your environment file
+# 2. Создайте файл настроек окружения
 cp .env.example .env
 
-# 3. Start PostgreSQL 18, migrations, API + Web UI, and background worker
+# 3. Запустите PostgreSQL 18, миграции, API + веб-интерфейс и воркер
 docker compose up -d --build
 ```
 
-Once the containers are healthy (usually ~15–30 seconds on first build):
+Через 15–30 секунд (при первой сборке) все сервисы будут готовы к работе:
 
-| Service | URL | Description |
+| Сервис | Адрес | Описание |
 | :--- | :--- | :--- |
-| **Web ERP UI** | `http://localhost:8000` | Full React 19 interface (Catalog, Documents, Reports, Finance, MRP, Labels) |
-| **Interactive API Docs** | `http://localhost:8000/docs` | OpenAPI 3.1 Swagger UI for `/api/v2/` |
-| **Health & Readiness** | `http://localhost:8000/healthz` | Liveness & PostgreSQL connectivity probe |
-| **Prometheus Metrics** | `http://localhost:8000/metrics` | Multi-process HTTP & Procrastinate worker metrics |
+| **Веб-интерфейс ERP** | `http://localhost:8000` | Полноценный интерфейс на React 19 (Каталог, Документы, Отчёты, Финансы, MRP, Этикетки) |
+| **Документация API** | `http://localhost:8000/docs` | Интерактивный OpenAPI 3.1 Swagger UI для `/api/v2/` |
+| **Проверка здоровья** | `http://localhost:8000/healthz` | Проба доступности сервиса и подключения к PostgreSQL |
+| **Метрики Prometheus** | `http://localhost:8000/metrics` | Мультипроцессные HTTP-метрики и счётчики задач Procrastinate |
 
 > [!TIP]
-> **Need Office/DOCX/XLSX print templates via Gotenberg?**  
-> Start with the optional Gotenberg profile: `docker compose --profile gotenberg up -d`. Standard PDF forms (UPD, TORG-12, Invoice, Act, Picking List) and ZPL/TSPL thermal labels work **out of the box** via embedded Rust Typst — no extra containers needed!
+> **Нужны печатные шаблоны DOCX/XLSX через Gotenberg?**  
+> Запустите дополнительный профиль: `docker compose --profile gotenberg up -d`. Все базовые печатные формы PDF (УПД, ТОРГ-12, Счёт, Акт, Лист сборки) и термоэтикетки ZPL/TSPL работают **из коробки** через встроенный в Rust движок Typst — без лишних контейнеров!
 
 <details>
-<summary><b>🛠 Local Developer Setup (Python 3.13/3.14 + Rust + Node 22)</b></summary>
+<summary><b>🛠 Локальная среда для разработчиков (Python 3.13/3.14 + Rust + Node 22)</b></summary>
 
-Prerequisites: [`uv`](https://docs.astral.sh/uv/), Rust stable (edition 2024), Node.js 22+, Docker.
+Требования: [`uv`](https://docs.astral.sh/uv/), Rust stable (edition 2024), Node.js 22+, Docker.
 
 ```bash
 cp .env.example .env
-make setup          # uv sync --group dev + compile crates/bormosklad-core via Maturin
-make db-up          # start local PostgreSQL 18 container
-make migrate-up     # apply all 18 SQL migrations (with FORCE RLS)
+make setup          # uv sync --group dev + сборка crates/bormosklad-core через Maturin
+make db-up          # запуск локального контейнера PostgreSQL 18
+make migrate-up     # применение всех 18 SQL-миграций (с FORCE RLS)
 
-# Run backend API (terminal 1) & Procrastinate worker (terminal 2)
+# Запуск API (терминал 1) и воркера Procrastinate (терминал 2)
 uv run granian --interface asgi bormosklad.api.app:app --host 0.0.0.0 --port 8000 --reload
 uv run python -m bormosklad.workers.app
 
-# Run React 19 dev server (terminal 3)
+# Запуск dev-сервера фронтенда React 19 (терминал 3)
 cd frontend && npm ci && npm run dev
 ```
 
-Run the full local CI quality gate at any time:
+Полная локальная проверка перед коммитом или PR:
 
 ```bash
 make check               # ruff, clippy -D warnings, basedpyright --strict, import-linter, Squawk, cargo test, pytest -m unit
-make test-integration    # PostgreSQL 18 FORCE RLS, concurrency & E2E tests
-make bench               # Reproduce SLA benchmarks (scripts/bench_sla.py)
+make test-integration    # интеграционные тесты PostgreSQL 18 (FORCE RLS, конкурентность, E2E)
+make bench               # воспроизведение SLA-бенчмарков (scripts/bench_sla.py)
 ```
 
 </details>
 
 ---
 
-## ✨ Key Features
+## ✨ Ключевые возможности
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-### 📦 Catalog, Pricing & Documents
-- **Complete Assortment**: products, variants, bundles (kits with components), services, lots, serial numbers, and custom attributes.
-- **21 Document Types**: Customer/Purchase Orders, Supplies, Demands, Moves, Enters, Losses, Inventory Counts, Returns, Processing, Invoices, Retail Sales, Commission Reports, and Price Lists.
-- **Safe Editing & History**: post/unpost revisions, linked document chains, `/trash` + `/restore`, closed accounting periods, and **Excel paste (`Ctrl+V`)** directly into document tables.
-- **Multicurrency & Discounts**: automatic **CBR** exchange rate sync (direct & indirect quotes with multiplicity), price types, bps discounts, and loyalty bonuses.
+### 📦 Каталог, цены и документооборот
+- **Полный справочник номенклатуры**: товары, модификации, комплекты (с компонентами), услуги, партии, серийные номера и пользовательские поля.
+- **21 тип документов**: заказы покупателей и поставщикам, приёмки, отгрузки, перемещения, оприходования, списания, инвентаризации, возвраты, техоперации, счета, розничные продажи, отчёты комиссионеров и прайс-листы.
+- **Безопасная работа и история**: проведение/распроведение с версионированием, цепочки связанных документов, корзина (`/trash` + `/restore`), даты запрета редактирования и **вставка табличной части из Excel (`Ctrl+V`)**.
+- **Мультивалютность и скидки**: автозагрузка курсов **ЦБ РФ** (прямые и обратные котировки с кратностью), типы цен, скидки в базисных пунктах (`bps`) и бонусные программы.
 
-### 🏭 Warehouse (WMS) & Light MRP
-- **Address Storage**: warehouse zones and bin slots with slot-level inventory counts (including accurate backdated inventory as of `doc.moment`).
-- **3 Accounting Planes**: strict separation of `reserve_qty`, `intransit_qty`, and `available_qty`.
-- **Wave Picking & Auto-Reorder**: batched FEFO lot picking (`build_wave_picking_list`) and **Min-Max** replenishment that accounts for open purchase orders, moves, and manufacturing tasks.
-- **Light Manufacturing (MRP)**: Bills of Materials (tech cards), production stages, production tasks, and unified `processing` completions.
+### 🏭 Склад (WMS) и лёгкое производство (MRP)
+- **Адресное хранение**: зоны и ячейки склада, ячеечная инвентаризация (включая точный расчёт остатков задним числом на `doc.moment`).
+- **Три учётных контура**: строгое разделение `reserve_qty` (резерв), `intransit_qty` (в пути) и `available_qty` (доступно).
+- **Волновая сборка и автозаказ**: батчевый подбор партий FEFO (`Wave Picking`) и автопополнение **Min-Max**, учитывающее открытые закупки, перемещения и производственные задания.
+- **Лёгкое производство (MRP)**: техкарты (BOM), этапы производства, производственные задания и единые документы выпуска `processing`.
 
 </td>
 <td width="50%" valign="top">
 
-### 💰 Finance, Costing & Analytics
-- **Exact Costing Engine (Rust)**: deterministic **FIFO**, **AVCO**, and **FEFO** replay with monthly `monthly_cost_checkpoints` and cascade recalculation for warehouse moves.
-- **Financial Accounting**: incoming/outgoing payments, cash orders, cashflow articles, counterparty settlements, **P&L (OPIU)**, and **Cashflow (DDS)**.
-- **Bank Exchange**: native import/export for **`1CClientBankExchange v1.02 / v1.03`**.
-- **Analytics & OLAP**: stock aging, turnover, profitability, **ABC/XYZ** analysis with stockout forecasting, and OLAP marts — all respecting warehouse ABAC and multicurrency rates.
+### 💰 Финансы, себестоимость и аналитика
+- **Точный движок себестоимости (Rust)**: детерминированный пересчёт **FIFO**, **AVCO** и **FEFO** с помесячными чекпоинтами (`monthly_cost_checkpoints`) и каскадным пересчётом перемещений.
+- **Финансовый учёт**: входящие и исходящие платежи, кассовые ордера, статьи ДДС, взаиморасчёты с контрагентами, **ОПиУ (P&L)** и **ДДС (Cashflow)**.
+- **Обмен с банками**: нативный импорт и экспорт выписок **`1CClientBankExchange v1.02 / v1.03`**.
+- **Аналитика и OLAP**: остатки с aging, оборачиваемость, прибыльность, **ABC/XYZ-анализ** с прогнозом вымывания и OLAP-витрины — с учётом прав ABAC по складам и точных валютных курсов.
 
-### 🛒 Retail POS, Marketplaces & Printing
-- **Offline Desktop POS (`apps/pos/`)**: native **Tauri v2 + SQLite WAL + React** app with cashier auth, shift open/close, returns, **Chestny ZNAK** verification (GIS MT CDN + 1.5s Local Module fallback, `expireDate` check, fail-closed), Fiscal API 1.0, and **LAN ESC/POS TCP** printing.
-- **Marketplaces & BormoBridge**: 1-click bidirectional sync with **BormoStats** (COGS, FBO mirror warehouses, realization reports, OPEX, PIM), plus **Wildberries, Ozon, and Yandex Market** FBS/FBO adapters.
-- **EDI & 1C**: formalized **UPD 5.03 XML** (`ON_NSCHFDOPPR` with KIZ/OSU) and **1C CommerceML 2.0**.
-- **Embedded PDF & Thermal Labels**: native Rust **Typst PDF** (UPD, TORG-12, Invoice, Act, Picking List in ~244 ms) and **ZPL II (`^CI28` UTF-8) / TSPL** label designer (GS1 DataMatrix, GS1-128, EAN-13).
+### 🛒 Офлайн-касса (POS), маркетплейсы и печать
+- **Нативная офлайн-касса (`apps/pos/`)**: десктоп-приложение на **Tauri v2 + SQLite WAL + React** с авторизацией кассира, открытием/закрытием смены, возвратами, проверкой **«Честного ЗНАКа»** (CDN ГИС МТ + фолбэк 1,5 с на Локальный модуль, проверка `expireDate`, fail-closed), Fiscal API 1.0 и печатью на сетевой принтер **ESC/POS по TCP**.
+- **Маркетплейсы и BormoBridge**: подключение к **BormoStats** в 1 клик (передача FIFO/AVCO себестоимости, FBO-зеркала складов, отчёты реализации, OPEX, PIM-каталог), а также коннекторы **Wildberries, Ozon и Яндекс Маркет** (FBS/FBO).
+- **ЭДО и 1С**: формализованный **УПД 5.03 XML** (`ON_NSCHFDOPPR` с КИЗ/ОСУ) и **1С CommerceML 2.0**.
+- **Встроенный PDF и термоэтикетки**: нативный рендер **Typst PDF** в Rust (УПД, ТОРГ-12, Счёт, Акт, Лист сборки за ~244 мс) и студия этикеток **ZPL II (`^CI28` UTF-8) / TSPL** (GS1 DataMatrix, GS1-128, EAN-13).
 
 </td>
 </tr>
@@ -149,66 +149,66 @@ make bench               # Reproduce SLA benchmarks (scripts/bench_sla.py)
 
 ---
 
-## 📸 Interface & POS Screenshots
+## 📸 Скриншоты интерфейса и кассы
 
-Modern **React 19 + Tailwind CSS 4 + TanStack Router & Query** interface with lazy-loaded feature modules, cursor pagination, live SSE background-job updates, and a native **Tauri v2** desktop POS.
+Современный веб-интерфейс на **React 19 + Tailwind CSS 4 + TanStack Router & Query** с ленивой загрузкой модулей, курсорной пагинацией, живыми SSE-уведомлениями о фоновых задачах и нативной кассой **Tauri v2**.
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/catalog.png" alt="Catalog & Inventory Screen" width="100%" />
-      <br /><sub><b>Catalog & Inventory</b> — Products, variants, bundles, stock planes, and detail editor</sub>
+      <img src="docs/screenshots/catalog.png" alt="Каталог и остатки" width="100%" />
+      <br /><sub><b>Каталог и остатки</b> — товары, модификации, комплекты, контуры остатков и карточка товара</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/docs.png" alt="Documents & Operations Screen" width="100%" />
-      <br /><sub><b>Documents & Posting</b> — 21 document types, Excel paste, VAT/discounts, PDF & UPD XML</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/finance.png" alt="Finance & Settlements Screen" width="100%" />
-      <br /><sub><b>Finance & Analytics</b> — Payments, P&amp;L, Cashflow, Bank 1C exchange, settlements</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/mrp.png" alt="Light Manufacturing MRP Screen" width="100%" />
-      <br /><sub><b>Light MRP</b> — Bills of Materials (BOM), production stages, tasks &amp; completions</sub>
+      <img src="docs/screenshots/docs.png" alt="Документы и операции" width="100%" />
+      <br /><sub><b>Документы и проведение</b> — 21 тип документов, вставка из Excel, НДС/скидки, PDF и УПД XML</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/pos.png" alt="Offline Tauri v2 POS App" width="100%" />
-      <br /><sub><b>Offline POS (Tauri v2)</b> — SQLite WAL queue, shifts, Chestny ZNAK, LAN ESC/POS</sub>
+      <img src="docs/screenshots/finance.png" alt="Финансы и взаиморасчёты" width="100%" />
+      <br /><sub><b>Финансы и аналитика</b> — платежи, ОПиУ, ДДС, обмен с банками 1С, взаиморасчёты</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/labels.png" alt="Thermal Labels Designer ZPL/TSPL" width="100%" />
-      <br /><sub><b>Thermal Labels Studio</b> — ZPL II (^CI28) &amp; TSPL with GS1 DataMatrix / EAN-13</sub>
+      <img src="docs/screenshots/mrp.png" alt="Лёгкое производство MRP" width="100%" />
+      <br /><sub><b>Лёгкое производство (MRP)</b> — техкарты (BOM), этапы, задания и акты выпуска</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/pos.png" alt="Офлайн-касса Tauri v2" width="100%" />
+      <br /><sub><b>Офлайн-касса (Tauri v2)</b> — очередь SQLite WAL, смены, Честный ЗНАК, печать ESC/POS TCP</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/labels.png" alt="Редактор термоэтикеток ZPL и TSPL" width="100%" />
+      <br /><sub><b>Студия термоэтикеток</b> — ZPL II (^CI28) и TSPL с GS1 DataMatrix / EAN-13</sub>
     </td>
   </tr>
 </table>
 
 <details>
-<summary><b>🖼 View More Screenshots (Retail, Integrations & BormoBridge, IAM/RBAC, References)</b></summary>
+<summary><b>🖼 Показать остальные скриншоты (Розница, Интеграции и BormoBridge, Права IAM/RBAC, Справочники)</b></summary>
 <br />
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/retail.png" alt="Retail Stores & Shifts" width="100%" />
-      <br /><sub><b>Retail & Shifts</b> — Points of sale, shifts, cash drawers, and fiscal receipts</sub>
+      <img src="docs/screenshots/retail.png" alt="Розница и смены" width="100%" />
+      <br /><sub><b>Розница и смены</b> — торговые точки, смены, кассовые операции и фискальные чеки</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/integrations.png" alt="Marketplaces & BormoBridge" width="100%" />
-      <br /><sub><b>Integrations & BormoBridge</b> — 1-click BormoStats sync, WB/Ozon/YM, webhooks DLQ</sub>
+      <img src="docs/screenshots/integrations.png" alt="Интеграции и BormoBridge" width="100%" />
+      <br /><sub><b>Интеграции и BormoBridge</b> — синхронизация с BormoStats в 1 клик, WB/Ozon/YM, вебхуки DLQ</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/iam.png" alt="IAM, Roles & Cost Masking" width="100%" />
-      <br /><sub><b>IAM & Access Control</b> — RBAC permissions, warehouse ABAC, <code>can_view_cost</code> masking</sub>
+      <img src="docs/screenshots/iam.png" alt="Права доступа IAM и RBAC" width="100%" />
+      <br /><sub><b>IAM и контроль доступа</b> — роли RBAC, ABAC по складам, скрытие закупки <code>can_view_cost</code></sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/refs.png" alt="Reference Dictionaries" width="100%" />
-      <br /><sub><b>References & Settings</b> — Organizations, warehouses, currencies (CBR), custom fields</sub>
+      <img src="docs/screenshots/refs.png" alt="Справочники и настройки" width="100%" />
+      <br /><sub><b>Справочники и настройки</b> — юрлица, склады, валюты (ЦБ РФ), доп. поля</sub>
     </td>
   </tr>
 </table>
@@ -217,24 +217,24 @@ Modern **React 19 + Tailwind CSS 4 + TanStack Router & Query** interface with la
 
 ---
 
-## 🏗 Architecture
+## 🏗 Архитектура
 
-BormoSklad is engineered as a **strictly isolated modular monolith** paired with a **native Rust computational core** and **PostgreSQL 18+** as the single source of transactional truth — eliminating the operational tax of distributed microservices, Redis, and Kafka while delivering C-class performance where it matters.
+BormoSklad построен как **строго изолированный модульный монолит** с **нативным вычислительным ядром на Rust** и **PostgreSQL 18+** в роли единого источника транзакционной истины. Это избавляет от накладных расходов микросервисов, Redis и Kafka, обеспечивая при этом скорость уровня C/Rust на горячих путях.
 
 <p align="center">
-  <img src="docs/images/architecture_en.svg" alt="BormoSklad System Architecture Infographic" width="100%" />
+  <img src="docs/images/architecture_ru.svg" alt="Инфографика архитектуры BormoSklad" width="100%" />
 </p>
 
 <details>
-<summary><b>🔬 Technical Deep Dive: Document Posting & Transactional Outbox Flow (Mermaid)</b></summary>
+<summary><b>🔬 Техническая схема: проведение документа и транзакционный Outbox (Mermaid)</b></summary>
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Client as Web UI / POS / Remap 1.2
+    participant Client as Web UI / Касса / Remap 1.2
     participant API as FastAPI + Granian
     participant PG as PostgreSQL 18+ (FORCE RLS)
-    participant Worker as Procrastinate Worker
+    participant Worker as Воркер Procrastinate
     participant Rust as bormosklad_core (Rust PyO3)
 
     Client->>API: POST /api/v2/documents/{id}/post
@@ -242,76 +242,76 @@ sequenceDiagram
     API->>PG: SELECT stock_balances ORDER BY (wh_id, sku_id) FOR UPDATE
     API->>PG: INSERT append-only stock_ledger (doc_revision + 1)
     API->>PG: UPDATE stock_balances + counterparty_balances
-    API->>PG: Enqueue costing.repost_sku & webhooks (same TX!)
-    PG-->>API: COMMIT (atomic — rollback cancels jobs too)
-    API-->>Client: 200 OK + SSE event notification
+    API->>PG: Постановка costing.repost_sku и вебхуков (в той же TX!)
+    PG-->>API: COMMIT (атомарно — откат отменяет и задачи)
+    API-->>Client: 200 OK + SSE-уведомление в реальном времени
 
-    Worker->>PG: Claim costing.repost_sku job
-    Worker->>PG: Load monthly_cost_checkpoint + ledger slice
-    Worker->>Rust: replay_fifo_batch(slice) [GIL released]
-    Rust-->>Worker: Exact i64/i128 layers & COGS (19.74 ms / 20k)
-    Worker->>PG: Persist fifo_cost_layers & COGS updates
+    Worker->>PG: Забирает задачу costing.repost_sku
+    Worker->>PG: Загружает monthly_cost_checkpoint + срез регистра
+    Worker->>Rust: replay_fifo_batch(slice) [GIL освобождён]
+    Rust-->>Worker: Точные слои и COGS в i64/i128 (19,74 мс / 20k)
+    Worker->>PG: Сохраняет fifo_cost_layers и себестоимость
 ```
 
 </details>
 
 <details>
-<summary><b>🛡 10 Non-Negotiable Engineering Invariants (For Architects & Auditors)</b></summary>
+<summary><b>🛡 10 нерушимых инженерных инвариантов (для архитекторов и аудиторов)</b></summary>
 
-Every commit is verified by automated CI gates (`ruff`, `basedpyright --strict`, `cargo clippy -D warnings`, `import-linter`, `squawk-cli`, `cargo audit`, `proptest`, `Hypothesis`, and live PostgreSQL 18 integration suites):
+Каждый коммит проходит автоматические ворота CI (`ruff`, `basedpyright --strict`, `cargo clippy -D warnings`, `import-linter`, `squawk-cli`, `cargo audit`, `proptest`, `Hypothesis` и живые интеграционные тесты PostgreSQL 18):
 
-1. **Zero-Float Arithmetic:** Money is stored as `BIGINT` in `1/10,000` currency units (`MinorMoney`); quantities as `NUMERIC(18,6)` (`Decimal` in Python, `10^6`-scaled `i64` in Rust). Rust enforces `#![deny(clippy::float_arithmetic)]` and `#![forbid(unsafe_code)]`.
-2. **Append-Only Ledger:** Posted `stock_ledger` rows are never destructively updated. Unposting marks the prior revision `is_active = FALSE` and inserts `doc_revision + 1`.
-3. **Deterministic Lock Ordering:** Affected `(warehouse_id, assortment_id)` pairs are sorted lexicographically by UUID before a single `SELECT ... FOR UPDATE`, eliminating deadlocks by construction.
-4. **Mandatory `FORCE RLS` + `SET LOCAL`:** Every tenant-scoped table enables `FORCE ROW LEVEL SECURITY` with composite tenant foreign keys. Every query executes inside `tenant_tx()` using transaction-local `set_config('app.tenant_id', ..., true)` (PgBouncer transaction-pooling safe).
-5. **No ORM on Hot Paths:** `psycopg 3` + SQLAlchemy **Core** only — zero ORM lazy-loading or unit-of-work overhead.
-6. **Batch-First, GIL-Free Rust FFI:** Full SKU slices and documents cross the PyO3 boundary in batches with `py.allow_threads(...)` releasing the GIL. `.pyi` type stubs stay strictly in sync.
-7. **Modular Monolith Boundaries:** 11 isolated domains under `backend/bormosklad/modules/` cannot import each other's internals (enforced by `import-linter`).
-8. **Transactional Outbox (Procrastinate):** Costing jobs, webhooks, and marketplace sync tasks are enqueued on the **same `psycopg 3` connection** inside `tenant_tx` so rollbacks atomically cancel jobs.
-9. **Remap 1.2 Protocol Fidelity:** `PUT` distinguishes omitted fields vs explicit `null` (`model_fields_set`), `POST` with repeated `syncId` is idempotent, and `can_view_cost = False` masks `buyPrice`, `cost`, and margin at every nesting level (including `expand`, reports, print forms, and MCP).
-10. **Strict Typing & Property-Based Testing:** `basedpyright --strict` with 0 errors, plus `proptest` (Rust) and `Hypothesis` (Python) verifying conservation of inventory and costing invariants.
+1. **Zero-Float арифметика:** деньги хранятся в `BIGINT` в `1/10 000` единицы валюты (`MinorMoney`), количества — в `NUMERIC(18,6)` (`Decimal` в Python, `i64 × 10^6` в Rust). В Rust действуют `#![deny(clippy::float_arithmetic)]` и `#![forbid(unsafe_code)]`.
+2. **Append-Only регистр:** проведённые строки `stock_ledger` никогда не перезаписываются `UPDATE`. Распроведение помечает прежнюю ревизию `is_active = FALSE` и вставляет `doc_revision + 1`.
+3. **Детерминированный порядок блокировок:** затронутые пары `(warehouse_id, assortment_id)` сортируются лексикографически по UUID перед единым `SELECT ... FOR UPDATE` — взаимные блокировки исключены конструктивно.
+4. **Обязательный `FORCE RLS` + `SET LOCAL`:** каждая тенантная таблица защищена `FORCE ROW LEVEL SECURITY` и составными внешними ключами. Все запросы выполняются внутри `tenant_tx()` через транзакционный `set_config('app.tenant_id', ..., true)` (безопасно для PgBouncer transaction pooling).
+5. **Никакого ORM на горячих путях:** только `psycopg 3` + SQLAlchemy **Core** — без lazy-loading и накладных расходов Unit-of-Work.
+6. **Батчевый Rust FFI без GIL:** в `bormosklad_core` передаются целые срезы SKU и документы целиком с освобождением GIL (`py.allow_threads(...)`), а `.pyi`-стабы строго синхронизированы.
+7. **Границы модульного монолита:** 11 доменов в `backend/bormosklad/modules/` не имеют права импортировать внутренности друг друга (проверяется `import-linter`).
+8. **Транзакционный Outbox (Procrastinate):** задачи пересчёта, вебхуки и синхронизация ставятся в очередь через **то же соединение `psycopg 3`** внутри `tenant_tx`, поэтому откат транзакции атомарно отменяет задачи.
+9. **Точность протокола Remap 1.2:** в `PUT` пропущенное поле ≠ `null` (`model_fields_set`), `POST` с повторным `syncId` идемпотентен, а при `can_view_cost = False` поля `buyPrice`, `cost` и маржа маскируются на всех уровнях вложенности (включая `expand`, отчёты, печатные формы и MCP).
+10. **Строгая типизация и PBT:** `basedpyright --strict` с 0 ошибок + property-based тесты `proptest` (Rust) и `Hypothesis` (Python) для проверки законов сохранения остатков и себестоимости.
 
-See full Architecture Decision Records in [`docs/adr/`](docs/adr/) and [`AGENTS.md`](AGENTS.md).
+Подробные архитектурные решения описаны в [`docs/adr/`](docs/adr/) и [`AGENTS.md`](AGENTS.md).
 
 </details>
 
 ---
 
-## ⚡ Verified Benchmarks
+## ⚡ Подтверждённые бенчмарки
 
-All metrics are reproducible locally via `make bench` (`uv run python scripts/bench_sla.py`). Full raw `EXPLAIN (ANALYZE, BUFFERS)` output is published in [`docs/architecture/BENCHMARKS.md`](docs/architecture/BENCHMARKS.md).
+Все замеры воспроизводятся локально командой `make bench` (`uv run python scripts/bench_sla.py`). Полный вывод `EXPLAIN (ANALYZE, BUFFERS)` опубликован в [`docs/architecture/BENCHMARKS.md`](docs/architecture/BENCHMARKS.md).
 
 <p align="center">
-  <img src="docs/images/benchmarks_en.svg" alt="BormoSklad Verified SLA Benchmarks Infographic" width="100%" />
+  <img src="docs/images/benchmarks_ru.svg" alt="Инфографика SLA-бенчмарков BormoSklad" width="100%" />
 </p>
 
 ---
 
-## 🔌 5 Protocol Surfaces & API
+## 🔌 5 протоколов и API
 
-BormoSklad exposes five cleanly separated protocol surfaces from a single ASGI server:
+Один ASGI-сервер BormoSklad обслуживает пять чётко разделённых протокольных контуров:
 
-| Surface | Base Path | Auth | Highlights |
+| Контур | Базовый путь | Авторизация | Ключевые возможности |
 | :--- | :--- | :--- | :--- |
-| **Native REST v2** | `/api/v2/` | Bearer / Basic / API Key | OpenAPI 3.1, cursor pagination, stateless HMAC-ticket **SSE** (`/events/stream`), full ERP & BormoBridge |
-| **MoySklad Remap 1.2** | `/api/remap/1.2/` | Basic / Bearer Token | 30+ entities, Rust AST `?filter=`, `?search=`, `expand=`, lightweight `MetaArray`, `syncId` idempotency, PG rate limiter |
-| **POS API 1.0** | `/api/posap/1.0/` | Bearer Token | Retail stores, shifts, cash-in/out, offline receipt sync, Chestny ZNAK & Fiscal API 1.0 |
-| **Vendor API 1.0** | `/api/vendor/1.0/` | JWT + JTI Nonce | MoySklad-compatible embedded iframe widget lifecycle & SDK |
-| **AI MCP Server** | `/mcp` | Scoped Token | Native Model Context Protocol tools for AI agents with full RBAC & `can_view_cost` masking |
+| **Нативный REST v2** | `/api/v2/` | Bearer / Basic / API Key | OpenAPI 3.1, курсорная пагинация, stateless HMAC-тикеты **SSE** (`/events/stream`), полный ERP и BormoBridge |
+| **МойСклад Remap 1.2** | `/api/remap/1.2/` | Basic / Bearer Token | 30+ сущностей, Rust AST `?filter=`, `?search=`, `expand=`, облегчённый `MetaArray`, идемпотентный `syncId`, PG rate limiter |
+| **POS API 1.0** | `/api/posap/1.0/` | Bearer Token | Торговые точки, смены, внесения/выплаты, офлайн-чеки, Честный ЗНАК и Fiscal API 1.0 |
+| **Vendor API 1.0** | `/api/vendor/1.0/` | JWT + JTI Nonce | Совместимость со встраиваемыми iframe-виджетами МойСклад и SDK |
+| **ИИ MCP-сервер** | `/mcp` | Scoped Token | Нативные инструменты Model Context Protocol для ИИ-агентов с RBAC и скрытием закупочных цен |
 
 <details>
-<summary><b>📋 Quick API Examples (curl)</b></summary>
+<summary><b>📋 Быстрые примеры запросов к API (curl)</b></summary>
 
 ```bash
-# 1. Obtain a Bearer token
+# 1. Получить Bearer-токен
 TOKEN=$(curl -s -X POST http://localhost:8000/api/v2/iam/tokens \
   -u "admin@example.com:your-password" | jq -r '.access_token')
 
-# 2. Query products via MoySklad-compatible Remap 1.2 API (with search & filter)
+# 2. Запросить товары через совместимый API МойСклад Remap 1.2 (с поиском и фильтром)
 curl -s -H "Authorization: Bearer $TOKEN" \
-  "http://localhost:8000/api/remap/1.2/entity/product?search=coffee&limit=20" | jq .
+  "http://localhost:8000/api/remap/1.2/entity/product?search=кофе&limit=20" | jq .
 
-# 3. Fetch real-time stock balances (reserve / intransit / available)
+# 3. Получить актуальные остатки (резерв / в пути / доступно)
 curl -s -H "Authorization: Bearer $TOKEN" \
   "http://localhost:8000/api/v2/inventory/balances" | jq .
 ```
@@ -320,13 +320,13 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 ---
 
-## 🔄 Migrating from MoySklad
+## 🔄 Переезд с МойСклад
 
-Switching from MoySklad does not require rewriting your integrations or re-entering your catalog. BormoSklad includes **`bormosklad-migrate`** — a resumable, idempotent CLI migrator tested end-to-end against live PostgreSQL 18:
+Переход с МойСклад не требует переписывать существующие интеграции или вручную переносить каталог. В BormoSklad встроена CLI-утилита **`bormosklad-migrate`** — возобновляемый, идемпотентный мигратор, проверенный сквозным E2E-тестом на живом PostgreSQL 18:
 
 ```bash
-# Migrate currencies, organizations, warehouses, folders, counterparties,
-# contracts, projects, products, bundles (with components), opening stock & open orders
+# Перенос валют, юрлиц, складов, папок, контрагентов, договоров, проектов,
+# товаров, комплектов (включая компоненты), начальных остатков и открытых заказов
 uv run bormosklad-migrate \
   --source-url https://api.moysklad.ru/api/remap/1.2 \
   --source-token "$MOYSKLAD_TOKEN" \
@@ -335,23 +335,23 @@ uv run bormosklad-migrate \
   --state-file ./migration_state.json
 ```
 
-- **Resumable**: interrupted runs pick up cleanly from `--state-file`.
-- **Idempotent**: re-running safely skips already-migrated entities via `syncId` mapping.
-- **Drop-in Integrations**: point existing MoySklad scripts/connectors to `https://your-host/api/remap/1.2/`.
+- **Возобновляемость**: при обрыве связи запуск продолжается с места остановки через `--state-file`.
+- **Идемпотентность**: повторный прогон безопасно пропускает уже перенесённые сущности по `syncId`.
+- **Drop-in переключение интеграций**: достаточно поменять базовый URL в ваших скриптах на `https://your-host/api/remap/1.2/`.
 
 ---
 
-## ☸️ Production Deployment
+## ☸️ Развёртывание в продакшене
 
-BormoSklad ships with production-hardened deployment manifests out of the box:
+BormoSklad поставляется с готовыми манифестами для промышленной эксплуатации:
 
-- **Docker & Docker Compose**: multi-stage `Dockerfile` (Python + Rust Maturin wheel + React 19 Vite bundle) and `docker-compose.yml`.
-- **Kubernetes Helm Chart**: [`deploy/helm/bormosklad/`](deploy/helm/bormosklad/) with API Deployment, Procrastinate Worker Deployment, deadlock-free migration `Job`, HPA, PDB, Ingress, and Prometheus `ServiceMonitor`.
-- **PgBouncer Ready**: `DB_PREPARE_THRESHOLD` defaults to `None` (no broken prepared-statement state across pooled connections), and every request uses `SET LOCAL app.tenant_id`.
-- **Observability**: structured JSON logs (`structlog`) with automatic secret masking, `X-Request-Id` tracing, and multi-process Prometheus `/metrics` (`PROMETHEUS_MULTIPROC_DIR`).
+- **Docker и Docker Compose**: многоступенчатый `Dockerfile` (Python + нативное колесо Rust Maturin + собранный бандл React 19) и `docker-compose.yml`.
+- **Kubernetes Helm Chart**: [`deploy/helm/bormosklad/`](deploy/helm/bormosklad/) с деплоями API и воркеров Procrastinate, `Job` миграций без дедлоков, HPA, PDB, Ingress и `ServiceMonitor` для Prometheus.
+- **Готовность к PgBouncer**: `DB_PREPARE_THRESHOLD` по умолчанию равен `None` (исключены конфликты prepared statements при transaction pooling), а каждый запрос изолируется через `SET LOCAL app.tenant_id`.
+- **Наблюдаемость**: структурированные JSON-логи (`structlog`) с маскированием секретов, трассировка `X-Request-Id` и мультипроцессный экспорт метрик Prometheus `/metrics` (`PROMETHEUS_MULTIPROC_DIR`).
 
 <details>
-<summary><b>☸️ Helm Install Example & Repository Map</b></summary>
+<summary><b>☸️ Пример установки через Helm и структура репозитория</b></summary>
 
 ```bash
 helm upgrade --install bormosklad ./deploy/helm/bormosklad \
@@ -363,78 +363,78 @@ helm upgrade --install bormosklad ./deploy/helm/bormosklad \
 
 ```text
 BormoSklad/
-├── backend/bormosklad/   # Python 3.13/3.14 modular monolith (core, 11 modules, api, workers, cli)
-├── crates/bormosklad-core/ # Native Rust PyO3/Maturin engine (costing, filter AST, Typst PDF, ZPL)
-├── frontend/             # React 19 + Tailwind CSS 4 + TanStack Router & Query Web ERP
-├── apps/pos/             # Offline Desktop POS (Tauri v2 + SQLite WAL + React)
-├── migrations/           # 18 Squawk-verified PostgreSQL 18+ SQL migrations with FORCE RLS
-├── deploy/helm/          # Production Kubernetes Helm Chart
-└── docs/                 # ADRs, benchmarks, setup guide, screenshots & infographics
+├── backend/bormosklad/     # Модульный монолит Python 3.13/3.14 (core, 11 доменов, api, workers, cli)
+├── crates/bormosklad-core/ # Нативное ядро Rust PyO3/Maturin (FIFO/AVCO, filter AST, Typst PDF, ZPL)
+├── frontend/               # Веб-ERP на React 19 + Tailwind CSS 4 + TanStack Router & Query
+├── apps/pos/               # Офлайн-касса для ПК (Tauri v2 + SQLite WAL + React)
+├── migrations/             # 18 SQL-миграций PostgreSQL 18+ с FORCE RLS (проверены Squawk)
+├── deploy/helm/            # Продакшен-чарт Kubernetes Helm
+└── docs/                   # ADR, бенчмарки, гайд установки, скриншоты и инфографика
 ```
 
 </details>
 
 ---
 
-## ❓ FAQ
+## ❓ Частые вопросы (FAQ)
 
 <details>
-<summary><b>Do I need Redis, RabbitMQ, or Kafka to run BormoSklad?</b></summary>
+<summary><b>Нужны ли Redis, RabbitMQ или Kafka для работы BormoSklad?</b></summary>
 
-**No.** BormoSklad uses **PostgreSQL 18+** for everything — transactional data, multi-tenant `FORCE RLS`, API rate limiting, SSE JTI nonces, `LISTEN/NOTIFY` events, and the **Procrastinate** background job queue. One database to back up, monitor, and scale.
+**Нет.** BormoSklad использует **PostgreSQL 18+** для всего — транзакционного учёта, мультитенантности `FORCE RLS`, лимитов API, одноразовых SSE-тикетов, событий `LISTEN/NOTIFY` и очереди фоновых задач **Procrastinate**. Одна база данных для бэкапов, мониторинга и масштабирования.
 
 </details>
 
 <details>
-<summary><b>Is BormoSklad really free and open-source? Are there paid "Enterprise" features?</b></summary>
+<summary><b>BormoSklad действительно бесплатен и открыт? Есть ли платная «Enterprise»-версия?</b></summary>
 
-**Yes — 100% open-source with zero paywalled `ee/` features.** The core platform and Web/POS UI are licensed under **AGPL-3.0**, and SDK / MCP specifications under **Apache-2.0 / MIT**. Unlimited users, unlimited warehouses, full RBAC/ABAC, multi-tenancy, and Kubernetes Helm charts are all included.
-
-</details>
-
-<details>
-<summary><b>Can I use BormoSklad together with BormoStats for Wildberries, Ozon, and Yandex Market?</b></summary>
-
-**Yes!** Built-in **BormoBridge v1** connects BormoSklad and BormoStats in 1 click (signed pairing code + HMAC replay protection), syncing FIFO/AVCO COGS, mirrored FBO warehouses, realization reports, OPEX, replenishment drafts, and PIM catalog cards automatically.
+**Да — 100% Open Source без закрытых директорий `ee/` и платных ограничений.** Ядро, веб-интерфейс и офлайн-касса распространяются под лицензией **AGPL-3.0**, а SDK и спецификации MCP — под **Apache-2.0 / MIT**. Неограниченное число пользователей, складов, полные RBAC/ABAC и Helm-чарты доступны сразу.
 
 </details>
 
 <details>
-<summary><b>What happens if the internet goes down at a retail cash register?</b></summary>
+<summary><b>Можно ли связать BormoSklad с BormoStats для Wildberries, Ozon и Яндекс Маркета?</b></summary>
 
-The native **`apps/pos/`** desktop app (Tauri v2 + SQLite WAL) continues scanning barcodes, validating Chestny ZNAK codes via the Local Module (1.5s timeout fallback), printing receipts to LAN ESC/POS printers, and safely syncing queued sales once connectivity returns.
+**Да!** Встроенный протокол **BormoBridge v1** связывает BormoSklad и BormoStats в 1 клик (подписанный pairing-код + защита от HMAC-replay), автоматически обмениваясь себестоимостью FIFO/AVCO, зеркальными FBO-складами, отчётами реализации, расходами OPEX, черновиками пополнения и карточками PIM.
+
+</details>
+
+<details>
+<summary><b>Что произойдёт, если на розничной точке пропадёт интернет?</b></summary>
+
+Нативная касса **`apps/pos/`** (Tauri v2 + SQLite WAL) продолжит сканировать штрихкоды, проверять маркировку «Честный ЗНАК» через Локальный модуль (автоматический фолбэк за 1,5 с), печатать чеки на сетевой принтер ESC/POS и безопасно синхронизирует очередь продаж сразу после восстановления связи.
 
 </details>
 
 ---
 
-## 🤝 Contributing, Security & Community
+## 🤝 Участие, безопасность и сообщество
 
-Contributions, bug reports, feature ideas, and documentation improvements are warmly welcomed!
+Мы рады любым улучшениям, отчётам об ошибках, идеям и помощи с документацией!
 
-- **Contributing Guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md)
-- **Code of Conduct:** [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
-- **Security Policy:** [`SECURITY.md`](SECURITY.md) *(please use GitHub Private Vulnerability Reporting — never post secrets or vulnerabilities in public issues)*
-- **Changelog:** [`CHANGELOG.md`](CHANGELOG.md) · [`CHANGELOG.ru.md`](CHANGELOG.ru.md)
-- **Architecture & ADRs:** [`docs/adr/`](docs/adr/) · [`AGENTS.md`](AGENTS.md)
+- **Руководство контрибьютора:** [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- **Кодекс поведения:** [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
+- **Политика безопасности:** [`SECURITY.md`](SECURITY.md) *(сообщайте об уязвимостях приватно через GitHub Security Advisories — никогда не публикуйте пароли и токены в открытых Issue)*
+- **Журнал изменений:** [`CHANGELOG.ru.md`](CHANGELOG.ru.md) · [`CHANGELOG.md`](CHANGELOG.md)
+- **Архитектура и ADR:** [`docs/adr/`](docs/adr/) · [`AGENTS.md`](AGENTS.md)
 
 ---
 
-## ❤️ Support the Project
+## ❤️ Поддержать проект
 
-BormoSklad is developed as a free, independent open-source project with **no venture lock-in and no per-seat subscriptions**. If BormoSklad saves your business money or hours of engineering work, consider supporting ongoing development — every coffee helps keep the project fast, secure, and open for everyone!
+BormoSklad разрабатывается как свободный независимый open-source проект **без подписок за каждого сотрудника и без привязки к облакам**. Если BormoSklad экономит вашему бизнесу бюджет или часы инженерной работы, вы можете поддержать дальнейшее развитие — каждая чашка кофе помогает делать проект ещё быстрее, надёжнее и доступнее!
 
 <div align="center">
 
-[![Support BormoSklad on DonationAlerts](docs/images/donate_banner_en.png)](https://www.donationalerts.com/r/bormotoon)
+[![Поддержать BormoSklad на DonationAlerts](docs/images/donate_banner_ru.png)](https://www.donationalerts.com/r/bormotoon)
 
-⭐ **Star this repository on GitHub** · [☕ Buy the author a coffee on DonationAlerts](https://www.donationalerts.com/r/bormotoon)
+⭐ **Поставьте звёздочку репозиторию на GitHub** · [☕ Угостить автора кофе на DonationAlerts](https://www.donationalerts.com/r/bormotoon)
 
 </div>
 
 ---
 
-## 📄 License
+## 📄 Лицензия
 
-- **Core backend, Rust engine, Web UI & Offline POS:** [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)
-- **SDK & MCP specifications:** Apache-2.0 / MIT
+- **Ядро бэкенда, Rust-движок, Веб-интерфейс и Офлайн-касса:** [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)
+- **SDK и спецификации MCP:** Apache-2.0 / MIT
